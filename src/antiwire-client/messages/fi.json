@@ -794,6 +794,7 @@
   "records_lookup_failed": "Haku ei valmistunut: {message}",
   "records_lookup_invalid_domain": "Tässä tietueessa ei ole haettavaa verkkotunnusta.",
   "records_lookup_not_public": "{domain} ei ole julkinen verkkotunnus, joten mikään rekisteri ei hallinnoi sitä.",
+  "records_domain_inferred": "{domain} (päätelty)",
   "records_lookup_inferred": "Nimi pääteltiin DNS-liikenteestä eikä sitä nähty pyydettävän, joten yhteys on voinut mennä toiselle sivustolle.",
   "records_lookup_group_domain": "Verkkotunnus",
   "records_lookup_group_dns": "DNS",

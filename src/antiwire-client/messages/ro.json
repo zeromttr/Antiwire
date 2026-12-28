@@ -794,6 +794,7 @@
   "records_lookup_failed": "Căutarea nu s-a încheiat: {message}",
   "records_lookup_invalid_domain": "Această înregistrare nu conține un domeniu care poate fi căutat.",
   "records_lookup_not_public": "{domain} nu este un nume de domeniu public, deci niciun registru nu îl deține.",
+  "records_domain_inferred": "{domain} (dedus)",
   "records_lookup_inferred": "Acest nume a fost dedus din traficul DNS, nu văzut într-o cerere, așa că conexiunea poate să fi mers către alt site.",
   "records_lookup_group_domain": "Domeniu",
   "records_lookup_group_dns": "DNS",

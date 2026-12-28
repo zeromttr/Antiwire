@@ -794,6 +794,7 @@
   "records_lookup_failed": "Otsing ei lõppenud: {message}",
   "records_lookup_invalid_domain": "Selles kirjes pole otsitavat domeeni.",
   "records_lookup_not_public": "{domain} ei ole avalik domeeninimi, seega ükski register seda ei halda.",
+  "records_domain_inferred": "{domain} (tuletatud)",
   "records_lookup_inferred": "See nimi tuletati DNS-liiklusest, mitte ei nähtud päringus, seega võis ühendus minna teisele saidile.",
   "records_lookup_group_domain": "Domeen",
   "records_lookup_group_dns": "DNS",

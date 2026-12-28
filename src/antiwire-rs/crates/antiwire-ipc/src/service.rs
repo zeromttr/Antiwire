@@ -71,7 +71,7 @@ mod tests {
             src_port: 12_345,
             dst_ip: "203.0.113.1".to_owned(),
             dst_port: 443,
-            dst_domain: String::new(),
+            dst_domain: antiwire_store::RemoteName::default(),
             bytes_sent: 0,
             bytes_received: 0,
             action_taken: "ALLOWED".to_owned(),

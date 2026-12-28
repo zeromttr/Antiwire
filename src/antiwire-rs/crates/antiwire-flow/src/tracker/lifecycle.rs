@@ -248,7 +248,7 @@ impl<S: FlowStore> FlowTracker<S> {
             byte_saves: ByteSaves::default(),
             db_row_created: false,
             persisted_app_id: owner.app_id,
-            persisted_domain: String::new(),
+            persisted_domain: antiwire_store::RemoteName::default(),
             geo: None,
             name_lookup: NameLookup::default(),
             traffic_template: None,

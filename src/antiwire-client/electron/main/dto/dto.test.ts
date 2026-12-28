@@ -76,6 +76,7 @@ const event: TrafficEvent = {
   dstIp: '1.1.1.1',
   dstPort: 443,
   dstDomain: 'example.com',
+  dstDomainInferred: false,
   bytesSent: 1,
   bytesReceived: 2,
   action: 'ALLOWED',
@@ -126,10 +127,10 @@ describe('connection logs', () => {
     };
     const lines = logsToCsv([log]).split('\n');
     expect(lines[0]).toBe(
-      'application,domain,source_ip,destination_ip,port,protocol,action,bytes_sent,bytes_received,timestamp,country',
+      'application,domain,source_ip,destination_ip,port,protocol,action,bytes_sent,bytes_received,timestamp,country,domain_inferred',
     );
     expect(lines[1]).toBe(
-      '"evil"",1,""x","\'=HYPERLINK(""http://e"")",10.0.0.1,1.1.1.1,443,TCP,allow,1,2,3,US',
+      '"evil"",1,""x","\'=HYPERLINK(""http://e"")",10.0.0.1,1.1.1.1,443,TCP,allow,1,2,3,US,false',
     );
   });
 
@@ -142,6 +143,7 @@ describe('connection logs', () => {
       'applicationName',
       'applicationPath',
       'domain',
+      'domainInferred',
       'sourceIp',
       'destinationIp',
       'port',

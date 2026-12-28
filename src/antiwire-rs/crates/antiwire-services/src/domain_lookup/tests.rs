@@ -1,12 +1,5 @@
-use super::{DomainLookupService, lookup_name};
+use super::DomainLookupService;
 use crate::lookup_fakes::LookupHarness;
-
-#[test]
-fn the_inferred_marker_is_not_part_of_the_name() {
-    assert_eq!(lookup_name("cdn.example.com (inferred)"), "cdn.example.com");
-    assert_eq!(lookup_name(" cdn.example.com "), "cdn.example.com");
-    assert_eq!(lookup_name("cdn.example.com"), "cdn.example.com");
-}
 
 #[tokio::test]
 async fn a_registration_is_saved_only_when_the_setting_is_on() {
@@ -19,10 +12,7 @@ async fn a_registration_is_saved_only_when_the_setting_is_on() {
             antiwire_dns::UpstreamAddresses::default(),
         );
 
-        let found = lookups
-            .registration("example.com (inferred)")
-            .await
-            .expect("record");
+        let found = lookups.registration(" example.com ").await.expect("record");
 
         assert_eq!(found.record.domain, "example.com");
         let saved = h

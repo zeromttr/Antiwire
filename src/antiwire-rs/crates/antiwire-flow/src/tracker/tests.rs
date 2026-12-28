@@ -543,7 +543,10 @@ fn late_domain_still_backfills_an_already_persisted_active_flow() {
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
         .expect("query logs");
     assert_eq!(page.logs.len(), 1);
-    assert_eq!(page.logs[0].dst_domain, "late.example (inferred)");
+    assert_eq!(
+        page.logs[0].dst_domain.to_string(),
+        "late.example (inferred)"
+    );
 }
 
 /// Builds a tracker with one attributed, already-persisted active flow.
@@ -654,7 +657,7 @@ fn single_persisted_domain(store: &Store) -> String {
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
         .expect("query logs");
     assert_eq!(page.logs.len(), 1, "one connection must map to one row");
-    page.logs[0].dst_domain.clone()
+    page.logs[0].dst_domain.to_string()
 }
 
 #[test]
@@ -942,7 +945,7 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
         .expect("query logs")
         .logs
         .into_iter()
-        .map(|log| log.dst_domain)
+        .map(|log| log.dst_domain.to_string())
         .collect();
     assert!(
         domains.contains(&"just-asked.example (inferred)".to_owned()),
@@ -1019,7 +1022,7 @@ fn domain_of(store: &Store, key: &FlowKey) -> String {
         .filter(|log| log.dst_ip == key.remote_addr.to_string())
         .collect();
     assert_eq!(rows.len(), 1, "one connection must map to one row");
-    rows.remove(0).dst_domain
+    rows.remove(0).dst_domain.to_string()
 }
 
 /// The regression this guards: a flow is looked up within a tenth of a second
@@ -1334,7 +1337,7 @@ fn domain_upgrade_without_new_bytes_preserves_observed_allowed_action() {
         .expect("query logs");
     assert_eq!(page.logs.len(), 1);
     let log = &page.logs[0];
-    assert_eq!(log.dst_domain, "upgrade-blocked.example");
+    assert_eq!(log.dst_domain.to_string(), "upgrade-blocked.example");
     assert_eq!(log.blocklist_names, "upgrade_test");
     assert_eq!((log.bytes_sent, log.bytes_received), (64, 128));
     assert_eq!(
@@ -2552,7 +2555,7 @@ async fn the_event_loop_names_closed_and_open_flows_from_hints_that_arrive_late(
                     .logs
                     .into_iter()
                     .filter(|log| log.dst_ip == key.remote_addr.to_string())
-                    .map(|log| log.dst_domain)
+                    .map(|log| log.dst_domain.to_string())
                     .collect();
                 if found == [wanted] {
                     return;
@@ -3214,7 +3217,7 @@ fn the_pending_backlog_is_capped() {
             src_port: 40_000,
             dst_ip: format!("203.0.113.{}", index % 250),
             dst_port: 443,
-            dst_domain: String::new(),
+            dst_domain: RemoteName::default(),
             bytes_sent: 1,
             bytes_received: 1,
             action_taken: "ALLOWED".to_owned(),
@@ -3978,42 +3981,6 @@ fn closing_after_an_active_flush_does_not_double_count() {
     assert_eq!(writes[1].conn_id, writes[0].conn_id);
 }
 
-#[test]
-fn prefer_dst_domain_keeps_strength_ordering() {
-    assert_eq!(
-        antiwire_store::prefer_dst_domain("a.example", "b.example"),
-        "a.example"
-    );
-    assert_eq!(
-        antiwire_store::prefer_dst_domain("203.0.113.5", "b.example"),
-        "b.example",
-        "a resolved name replaces an IP placeholder"
-    );
-    assert_eq!(
-        antiwire_store::prefer_dst_domain("a.example", ""),
-        "a.example"
-    );
-    assert_eq!(
-        antiwire_store::prefer_dst_domain("", "a.example"),
-        "a.example"
-    );
-    assert_eq!(
-        antiwire_store::prefer_dst_domain("a.example (inferred)", "a.example"),
-        "a.example",
-        "confirmed evidence upgrades an inferred name"
-    );
-    assert_eq!(
-        antiwire_store::prefer_dst_domain("a.example", "a.example (inferred)"),
-        "a.example",
-        "inferred evidence never downgrades a confirmed name"
-    );
-    assert_eq!(
-        antiwire_store::prefer_dst_domain("a.example (inferred)", "b.example (inferred)"),
-        "a.example (inferred)",
-        "an inferred name does not replace another inferred name"
-    );
-}
-
 /// How long the tests of the idle sweep have a flow be quiet: a host that has only just
 /// started cannot say an `Instant` from the real [`FLOW_IDLE_TIMEOUT`] ago.
 const TEST_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -4482,7 +4449,7 @@ fn queued_log(conn_id: i64) -> NewConnectionLog {
         src_port: 40_000,
         dst_ip: "203.0.113.9".to_owned(),
         dst_port: 443,
-        dst_domain: String::new(),
+        dst_domain: RemoteName::default(),
         bytes_sent: 1,
         bytes_received: 1,
         action_taken: "ALLOWED".to_owned(),
@@ -4847,7 +4814,7 @@ fn active_flow() -> ActiveFlow {
         db_row_created: false,
         cookie: None,
         persisted_app_id: 0,
-        persisted_domain: String::new(),
+        persisted_domain: RemoteName::default(),
         geo: None,
         name_lookup: NameLookup::default(),
         traffic_template: None,

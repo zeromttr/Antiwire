@@ -315,7 +315,11 @@ export const RecordInspector = memo(function RecordInspector({
           </div>
         </dl>
 
-        <RecordDomainLookup domain={record.domain} connected={connected} />
+        <RecordDomainLookup
+          domain={record.domain}
+          inferred={record.domainInferred}
+          connected={connected}
+        />
         <RecordDnsRecords
           domain={record.domain}
           address={record.destinationIp}

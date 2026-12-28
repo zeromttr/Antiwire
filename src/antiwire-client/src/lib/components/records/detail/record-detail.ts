@@ -1,4 +1,5 @@
 import { formatBlocklistNames } from '#lib/models/blocklists.ts';
+import { recordDomainLabel } from '#lib/models/record-domain.ts';
 import { applicationFileName } from '#lib/utils/application-path.ts';
 import { cachedIntl } from '#lib/utils/intl-cache.ts';
 import type { ConnectionLog } from '#lib/types/index.ts';
@@ -13,7 +14,7 @@ function firstNonEmpty(...values: string[]): string {
 
 /** Headline for the record popup: domain first, then destination IP, then app. */
 export function recordDetailTitle(record: ConnectionLog): string {
-  return firstNonEmpty(record.domain, record.destinationIp, record.applicationName);
+  return firstNonEmpty(recordDomainLabel(record), record.destinationIp, record.applicationName);
 }
 
 /** File name only, e.g. `brave.exe` from a full application path. */
@@ -29,7 +30,7 @@ export function recordExecutableName(record: ConnectionLog): string {
 /** Header line: executable and domain, or IP when the record has no domain. */
 export function recordDetailSubtitle(record: ConnectionLog): string {
   const app = recordExecutableName(record);
-  const host = firstNonEmpty(record.domain, record.destinationIp);
+  const host = firstNonEmpty(recordDomainLabel(record), record.destinationIp);
   if (app && host) return `${app} · ${host}`;
   return app || host;
 }

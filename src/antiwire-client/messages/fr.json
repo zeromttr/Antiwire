@@ -794,6 +794,7 @@
   "records_lookup_failed": "La consultation n'a pas abouti : {message}",
   "records_lookup_invalid_domain": "Cet enregistrement ne contient aucun nom de domaine consultable.",
   "records_lookup_not_public": "{domain} n'est pas un nom de domaine public, aucun registre ne le détient.",
+  "records_domain_inferred": "{domain} (déduit)",
   "records_lookup_inferred": "Ce nom a été déduit du trafic DNS et non observé dans une requête : la connexion a pu viser un autre site.",
   "records_lookup_group_domain": "Domaine",
   "records_lookup_group_dns": "DNS",

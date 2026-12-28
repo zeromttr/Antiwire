@@ -298,7 +298,7 @@ pub fn test_log(key: &FlowKey) -> NewConnectionLog {
         src_port: i32::from(key.local_port),
         dst_ip: key.remote_addr.to_string(),
         dst_port: i32::from(key.remote_port),
-        dst_domain: "example.com".to_owned(),
+        dst_domain: antiwire_store::RemoteName::confirmed("example.com"),
         bytes_sent: 128,
         bytes_received: 64,
         action_taken: "ALLOWED".to_owned(),

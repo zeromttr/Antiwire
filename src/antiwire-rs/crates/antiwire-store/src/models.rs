@@ -3,6 +3,7 @@ use antiwire_secrets::SecretBytes;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::error::{Result, StoreError};
+use crate::remote_name::RemoteName;
 
 /// Known application executable on this host, identified by `app_path`.
 ///
@@ -90,7 +91,7 @@ pub struct ConnectionLog {
     pub src_port: i32,
     pub dst_ip: String,
     pub dst_port: i32,
-    pub dst_domain: String,
+    pub dst_domain: RemoteName,
     pub bytes_sent: i64,
     pub bytes_received: i64,
     pub action_taken: String,
@@ -620,7 +621,7 @@ pub struct NewConnectionLog {
     pub src_port: i32,
     pub dst_ip: String,
     pub dst_port: i32,
-    pub dst_domain: String,
+    pub dst_domain: RemoteName,
     pub bytes_sent: i64,
     pub bytes_received: i64,
     pub action_taken: String,
@@ -717,7 +718,7 @@ pub struct ConnectionDomainUpgrade {
     /// Connection start instant (pinned identity component).
     pub conn_start: OffsetDateTime,
     /// The domain to prefer over the row's current one.
-    pub dst_domain: String,
+    pub dst_domain: RemoteName,
     /// Sets the row's domain to `dst_domain` outright, as
     /// [`NewConnectionLog::replace_domain`] does, where the row's own would
     /// otherwise be kept.

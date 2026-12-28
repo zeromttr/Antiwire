@@ -3,7 +3,7 @@ use crate::Result;
 use crate::processor::{FlowProcessor, NameRequest, Naming, Opening};
 use crate::store::FlowStore;
 use antiwire_events::CollectorHealth;
-use antiwire_store::{ConnectionLogAttribution, NewConnectionLog};
+use antiwire_store::{ConnectionLogAttribution, NewConnectionLog, RemoteName};
 #[cfg(test)]
 use antiwire_tuning::{
     FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, UNOWNED_FLOW_WRITE_DELAY,
@@ -120,7 +120,7 @@ struct ActiveFlow {
     /// Application identity used by the row already in `connection_logs`.
     persisted_app_id: i32,
     /// Last `dst_domain` written for this active session.
-    persisted_domain: String,
+    persisted_domain: RemoteName,
     /// Cached `GeoIP` result for this flow's remote address so periodic flushes
     /// do not repeat `MaxMind` lookups.
     geo: Option<CachedGeo>,
@@ -520,7 +520,7 @@ impl<S: FlowStore> FlowTracker<S> {
                 let destination = if flow.persisted_domain.is_empty() {
                     flow_key.remote_addr.to_string()
                 } else {
-                    flow.persisted_domain.clone()
+                    flow.persisted_domain.as_str().to_owned()
                 };
                 let bytes = flow.bytes_sent.saturating_add(flow.bytes_received);
                 let slot = acc.destinations.entry(destination).or_default();

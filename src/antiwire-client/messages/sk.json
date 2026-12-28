@@ -794,6 +794,7 @@
   "records_lookup_failed": "Vyhľadanie sa nedokončilo: {message}",
   "records_lookup_invalid_domain": "Tento záznam neobsahuje doménu, ktorú možno vyhľadať.",
   "records_lookup_not_public": "{domain} nie je verejný názov domény, preto ho nevedie žiadny register.",
+  "records_domain_inferred": "{domain} (odvodené)",
   "records_lookup_inferred": "Tento názov bol odvodený z prevádzky DNS, nie videný v dopyte, takže spojenie mohlo smerovať na iný web.",
   "records_lookup_group_domain": "Doména",
   "records_lookup_group_dns": "DNS",

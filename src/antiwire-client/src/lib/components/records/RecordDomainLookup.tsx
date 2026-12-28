@@ -17,10 +17,8 @@ import {
   type DomainRegistration,
   isExpired,
   isHoldStatus,
-  isInferredDomain,
   isNewlyRegistered,
   lookupHostname,
-  INFERRED_SUFFIX,
   type DomainLookupResult,
 } from '#lib/models/domain-lookup.ts';
 import RecordReputationMenu from './RecordReputationMenu';
@@ -32,6 +30,8 @@ import styles from './RecordDomainLookup.module.css';
 interface Props {
   /** The record's domain; IP-only records cannot be looked up. */
   domain: string;
+  /** The domain may not be the one the app asked for. */
+  inferred: boolean;
   connected: boolean;
 }
 
@@ -88,13 +88,11 @@ function scrollIntoScroller(el: HTMLElement) {
   scroller.scrollTo({ top, behavior: reduce ? 'auto' : 'smooth' });
 }
 
-export function RecordDomainLookup({ domain, connected }: Props) {
+export function RecordDomainLookup({ domain, inferred, connected }: Props) {
   const titleId = useId();
   const host = lookupHostname(domain);
-  const inferred = isInferredDomain(domain);
   // A name that exists but no public registry holds, e.g. `router.lan`.
-  const privateName =
-    domain.replace(INFERRED_SUFFIX, '').trim() && !/^[\d.:]+$/.test(domain.trim());
+  const privateName = domain.trim() && !/^[\d.:]+$/.test(domain.trim());
   const entry = useSelector(domainLookups, (c) => (host ? c.get(host) : undefined));
   const registration =
     entry?.state === 'done' && entry.result.outcome === 'found' ? entry.result.registration : null;
@@ -443,9 +441,7 @@ export function RecordDomainLookup({ domain, connected }: Props) {
     body = (
       <p className={styles.note}>
         {privateName
-          ? m.records_lookup_not_public({
-              domain: displayText(domain.replace(INFERRED_SUFFIX, '').trim()),
-            })
+          ? m.records_lookup_not_public({ domain: displayText(domain.trim()) })
           : m.records_lookup_no_domain()}
       </p>
     );

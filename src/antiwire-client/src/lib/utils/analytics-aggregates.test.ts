@@ -10,6 +10,7 @@ function log(partial: Partial<ConnectionLog>): ConnectionLog {
     applicationName: 'app',
     applicationPath: '',
     domain: '',
+    domainInferred: false,
     sourceIp: '10.0.0.1',
     sourcePort: 0,
     destinationIp: '1.1.1.1',

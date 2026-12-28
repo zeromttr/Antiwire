@@ -438,6 +438,9 @@ message TrafficEvent {
   // closed. Close evidence wins over this flag.
   bool is_active = 19;
   TrafficEventKind kind = 20;
+  // `dst_domain` comes from DNS answers that do not say which process asked, so the
+  // connection may have gone to a different site.
+  bool dst_domain_inferred = 21;
 }
 
 message ExplainDomainBlockRequest {
@@ -649,7 +652,6 @@ message AdvancedAiDecisionRequest {
 
 message LookupDomainRequest {
   // Hostname as observed; the registry is asked for it, then its parents.
-  // A record's " (inferred)" marker is ignored.
   string domain = 1;
 }
 
@@ -721,7 +723,7 @@ message NameserverGlue {
 }
 
 message DnsRecordsRequest {
-  // Hostname as observed; a record's " (inferred)" marker is ignored.
+  // Hostname as observed.
   string host = 1;
   // Registered domain when known, e.g. from LookupDomain. When empty or not
   // a parent of host, the daemon uses the zone the upstream reports.
@@ -759,7 +761,7 @@ message DnsRecordsResponse {
 }
 
 message SeenSubdomainsRequest {
-  // Hostname as observed; a record's " (inferred)" marker is ignored.
+  // Hostname as observed.
   string host = 1;
   // Registered domain when known. When empty or not a parent of host, the
   // daemon uses the zone the DNS upstream reports.

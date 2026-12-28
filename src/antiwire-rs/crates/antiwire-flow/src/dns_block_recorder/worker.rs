@@ -617,7 +617,7 @@ impl DnsBlockWorker {
             src_port: 0,
             dst_ip: String::new(),
             dst_port: 0,
-            dst_domain: item.domain.clone(),
+            dst_domain: antiwire_store::RemoteName::confirmed(item.domain.clone()),
             bytes_sent: 0,
             bytes_received: 0,
             action_taken: "BLOCKED".to_owned(),

@@ -8,15 +8,12 @@
 mod crypto;
 mod db;
 mod dns_front;
-mod domain_evidence;
 mod error;
 mod models;
+mod remote_name;
 mod store;
 
 pub use dns_front::dns_inference_eligible;
-pub use domain_evidence::{
-    DomainEvidence, INFERRED_SUFFIX, domain_evidence, domain_is_inferred, prefer_dst_domain,
-};
 
 pub use antiwire_secrets::SecretBytes;
 pub use error::{Result, StoreError};
@@ -31,6 +28,7 @@ pub use models::{
     NewConnectionLog, activity_bucket_start, clamp_ai_confidence, decode_blocklist_names,
     encode_blocklist_names,
 };
+pub use remote_name::{DomainEvidence, RemoteName};
 pub use store::{
     DeletionFence, OutcomeRevision, Resident, ResidentDecision, SeenSubdomain, Store,
     normalize_domain_key,

@@ -128,6 +128,8 @@ export interface ConnectionLog {
   applicationName: string;
   applicationPath: string;
   domain: string;
+  /** The domain comes from DNS traffic that does not say which app asked for it. */
+  domainInferred: boolean;
   sourceIp: string;
   /** The local port the connection left from. 0 when unknown. */
   sourcePort: number;

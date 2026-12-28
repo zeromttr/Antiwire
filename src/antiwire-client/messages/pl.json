@@ -794,6 +794,7 @@
   "records_lookup_failed": "Sprawdzanie nie zostało ukończone: {message}",
   "records_lookup_invalid_domain": "Ten wpis nie zawiera domeny, którą można sprawdzić.",
   "records_lookup_not_public": "{domain} nie jest publiczną nazwą domeny, więc nie prowadzi jej żaden rejestr.",
+  "records_domain_inferred": "{domain} (wywnioskowane)",
   "records_lookup_inferred": "Ta nazwa została wywnioskowana z ruchu DNS, a nie zaobserwowana w zapytaniu, więc połączenie mogło dotyczyć innej witryny.",
   "records_lookup_group_domain": "Domena",
   "records_lookup_group_dns": "DNS",

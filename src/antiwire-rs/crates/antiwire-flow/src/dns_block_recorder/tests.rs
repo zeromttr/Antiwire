@@ -690,11 +690,14 @@ fn shutdown_sheds_many_unresolved_records_without_delaying_known_record() {
         .query_connection_logs(&ConnectionLogQuery::default())
         .expect("query logs");
     assert_eq!(page.total_count, 1, "only the known record should persist");
-    assert_eq!(page.logs[0].dst_domain, "shutdown-budget-known.example");
+    assert_eq!(
+        page.logs[0].dst_domain.as_str(),
+        "shutdown-budget-known.example"
+    );
     assert!(
         page.logs
             .iter()
-            .all(|log| { !log.dst_domain.starts_with("shutdown-budget-bad-") })
+            .all(|log| { !log.dst_domain.as_str().starts_with("shutdown-budget-bad-") })
     );
     assert!(shed.reported.load(Ordering::Relaxed));
     drop(publisher);
@@ -1061,7 +1064,7 @@ fn failed_application_write_retries_before_dedup_and_fans_out_once_after_recover
     assert_eq!(
         page.logs
             .iter()
-            .filter(|log| log.dst_domain == domain)
+            .filter(|log| log.dst_domain.as_str() == domain)
             .count(),
         1,
         "the recovered application write must produce one DNS row"
@@ -1149,7 +1152,7 @@ fn failed_application_write_keeps_captured_identity_after_pid_reuse() {
     let log = page
         .logs
         .iter()
-        .find(|log| log.dst_domain == domain)
+        .find(|log| log.dst_domain.as_str() == domain)
         .expect("recovered DNS row");
     let app = store
         .list_applications()
@@ -1216,14 +1219,14 @@ fn assert_mixed_shutdown_results(store: &Store, siem_path: &Path, shed: &ShedRep
     assert_eq!(
         page.logs
             .iter()
-            .map(|log| log.dst_domain.clone())
+            .map(|log| log.dst_domain.to_string())
             .collect::<Vec<_>>(),
         expected_domains
     );
     assert!(
         page.logs
             .iter()
-            .all(|log| log.dst_domain != "mixed-unresolved.example")
+            .all(|log| log.dst_domain.as_str() != "mixed-unresolved.example")
     );
 
     let alerts = store.list_alerts().expect("alerts");
@@ -1461,7 +1464,7 @@ async fn records_blocked_dns_query_in_connection_logs() {
         .expect("query");
     assert_eq!(page.total_count, 1);
     assert_eq!(page.logs[0].protocol, "DNS");
-    assert_eq!(page.logs[0].dst_domain, "blocked.ads");
+    assert_eq!(page.logs[0].dst_domain.as_str(), "blocked.ads");
     assert_eq!(page.logs[0].action_taken, "BLOCKED");
     assert_eq!(page.logs[0].blocklist_names, "hagezi_light");
 
@@ -1666,7 +1669,7 @@ fn the_queries_of_one_lookup_are_recorded_once() {
                 .expect("persisted app");
             (
                 app.app_name.clone(),
-                log.dst_domain,
+                log.dst_domain.to_string(),
                 (log.timestamp - asked).whole_milliseconds(),
             )
         })
@@ -1788,7 +1791,11 @@ fn wait_for_domain_log(store: &Store, domain: &str) {
         let page = store
             .query_connection_logs(&ConnectionLogQuery::default())
             .expect("query logs");
-        if page.logs.iter().any(|log| log.dst_domain == domain) {
+        if page
+            .logs
+            .iter()
+            .any(|log| log.dst_domain.as_str() == domain)
+        {
             return;
         }
         assert!(
@@ -1815,7 +1822,7 @@ async fn shutdown_flushes_queued_blocks_and_is_idempotent() {
     assert!(
         page.logs
             .iter()
-            .any(|log| log.dst_domain == "shutdown-flush.example"),
+            .any(|log| log.dst_domain.as_str() == "shutdown-flush.example"),
         "shutdown must flush queued blocks before stopping"
     );
     assert!(
@@ -1948,7 +1955,7 @@ async fn blocked_dns_names_and_labels_are_sanitized() {
         .query_connection_logs(&ConnectionLogQuery::default())
         .expect("query logs");
     let log = page.logs.first().expect("log");
-    assert_eq!(log.dst_domain, "evilexample.com");
+    assert_eq!(log.dst_domain.as_str(), "evilexample.com");
     assert_eq!(log.blocklist_names, "listinjected");
 
     let event = loop {

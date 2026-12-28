@@ -8,13 +8,13 @@ use antiwire_tuning::{DEFAULT_LOG_PAGE_SIZE, LOG_RETENTION_PURGE_BATCH_SIZE, MAX
 use rusqlite::{OptionalExtension, params_from_iter, types::Value};
 use time::OffsetDateTime;
 
-use crate::domain_evidence::prefer_dst_domain;
 use crate::error::Result;
 use crate::models::{
     ApplicationLogSummary, ApplicationLogSummaryQuery, ConnectionDomainUpgrade, ConnectionLog,
     ConnectionLogAttribution, ConnectionLogPage, ConnectionLogQuery, NewConnectionLog,
     activity_bucket_start, format_timestamp, parse_timestamp,
 };
+use crate::remote_name::RemoteName;
 
 use super::activity::{ActivityDelta, apply_activity_deltas};
 use crate::store::Store;
@@ -84,15 +84,16 @@ impl Store {
                     dst_domain = ?5,
                     country_code = CASE WHEN country_code = '' THEN ?6 ELSE country_code END,
                     isp = CASE WHEN isp = '' THEN ?7 ELSE isp END,
-                    blocklist_names = CASE WHEN ?8 = '' THEN blocklist_names ELSE ?8 END
+                    blocklist_names = CASE WHEN ?8 = '' THEN blocklist_names ELSE ?8 END,
+                    dst_domain_inferred = ?10
                  WHERE id = ?9",
             )?;
             let insert = tx.prepare_cached(
                 "INSERT INTO connection_logs (
                     timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port, dst_domain,
                     bytes_sent, bytes_received, action_taken, last_seen, country_code, isp,
-                    blocklist_names, conn_id, conn_pid, app_path
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    blocklist_names, conn_id, conn_pid, app_path, dst_domain_inferred
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             )?;
             let close = tx.prepare_cached(
                 "UPDATE connection_logs SET
@@ -193,7 +194,7 @@ impl Store {
     /// Applies domains to closed connections' rows, which no later log for
     /// the connection updates.
     ///
-    /// Each domain goes through [`prefer_dst_domain`], so a confirmed domain is
+    /// Each domain goes through [`RemoteName::or_stronger`], so a confirmed domain is
     /// never replaced, unless the upgrade says it replaces the row's own.
     ///
     /// Returns, per upgrade, whether its connection's row was there to take
@@ -214,13 +215,14 @@ impl Store {
         }
         self.db.transaction_with(|tx| {
             let mut find = tx.prepare_cached(
-                "SELECT id, dst_domain FROM connection_logs
+                "SELECT id, dst_domain, dst_domain_inferred FROM connection_logs
                   WHERE conn_id = ?1 AND conn_pid = ?2 AND timestamp = ?3
                     AND closed_at != ''
                   ORDER BY id DESC LIMIT 1",
             )?;
-            let mut update =
-                tx.prepare_cached("UPDATE connection_logs SET dst_domain = ?1 WHERE id = ?2")?;
+            let mut update = tx.prepare_cached(
+                "UPDATE connection_logs SET dst_domain = ?1, dst_domain_inferred = ?2 WHERE id = ?3",
+            )?;
             let mut found = Vec::with_capacity(upgrades.len());
             for upgrade in upgrades {
                 let row = find
@@ -230,7 +232,7 @@ impl Store {
                             upgrade.conn_pid,
                             format_timestamp(upgrade.conn_start),
                         ],
-                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                        |row| Ok((row.get::<_, i64>(0)?, remote_name(row, 1, 2)?)),
                     )
                     .optional()?;
                 let Some((id, existing)) = row else {
@@ -238,12 +240,16 @@ impl Store {
                     continue;
                 };
                 let chosen = if upgrade.replace {
-                    upgrade.dst_domain.clone()
+                    &upgrade.dst_domain
                 } else {
-                    prefer_dst_domain(&existing, &upgrade.dst_domain)
+                    existing.or_stronger(&upgrade.dst_domain)
                 };
-                if chosen != existing {
-                    update.execute(rusqlite::params![chosen, id])?;
+                if *chosen != existing {
+                    update.execute(rusqlite::params![
+                        chosen.as_str(),
+                        chosen.is_inferred(),
+                        id
+                    ])?;
                 }
                 found.push(true);
             }
@@ -297,7 +303,7 @@ impl Store {
              )
              SELECT id, timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port,
                     dst_domain, bytes_sent, bytes_received, action_taken, last_seen, country_code, isp,
-                    blocklist_names, conn_id, conn_pid, closed_at, app_path
+                    blocklist_names, conn_id, conn_pid, closed_at, app_path, dst_domain_inferred
              FROM connection_logs
              WHERE id IN (SELECT id FROM page)
              ORDER BY {order_clause}"
@@ -444,18 +450,19 @@ fn upsert_connection_log(
                 let dst_domain = if log.replace_domain {
                     log.dst_domain.clone()
                 } else {
-                    prefer_dst_domain(&row.dst_domain, &log.dst_domain)
+                    row.dst_domain.or_stronger(&log.dst_domain).clone()
                 };
                 statements.update.execute(rusqlite::params![
                     log.bytes_sent,
                     log.bytes_received,
                     last_seen,
                     log.action_taken,
-                    dst_domain,
+                    dst_domain.as_str(),
                     log.country_code,
                     log.isp,
                     log.blocklist_names,
                     row.id,
+                    dst_domain.is_inferred(),
                 ])?;
                 if log.is_close {
                     statements
@@ -491,7 +498,7 @@ fn upsert_connection_log(
         log.src_port,
         log.dst_ip,
         log.dst_port,
-        log.dst_domain,
+        log.dst_domain.as_str(),
         log.bytes_sent,
         log.bytes_received,
         log.action_taken,
@@ -502,6 +509,7 @@ fn upsert_connection_log(
         log.conn_id,
         log.conn_pid,
         log.app_path,
+        log.dst_domain.is_inferred(),
     ])?;
     // Legacy rows (`conn_id == 0`) never match another row.
     let Some(triple) = triple else {
@@ -528,7 +536,7 @@ fn upsert_connection_log(
 #[derive(Clone)]
 struct ExistingConnection {
     id: i32,
-    dst_domain: String,
+    dst_domain: RemoteName,
     closed: bool,
 }
 
@@ -561,7 +569,7 @@ where
     static SQL: LazyLock<String> = LazyLock::new(|| {
         let placeholders = vec!["(?, ?, ?)"; CHUNK_SIZE].join(", ");
         format!(
-            "SELECT id, dst_domain, conn_id, conn_pid, timestamp, closed_at
+            "SELECT id, dst_domain, conn_id, conn_pid, timestamp, closed_at, dst_domain_inferred
               FROM connection_logs
               WHERE (conn_id, conn_pid, timestamp) IN ({placeholders})
               ORDER BY (closed_at = '') ASC, id ASC"
@@ -598,7 +606,7 @@ where
                     ),
                     ExistingConnection {
                         id: row.get(0)?,
-                        dst_domain: row.get(1)?,
+                        dst_domain: remote_name(row, 1, 6)?,
                         closed: !row.get::<_, String>(5)?.is_empty(),
                     },
                 ))
@@ -611,6 +619,18 @@ where
     }
 
     Ok(found)
+}
+
+/// Reads a `dst_domain` column and its `dst_domain_inferred`.
+fn remote_name(
+    row: &rusqlite::Row<'_>,
+    name: usize,
+    inferred: usize,
+) -> rusqlite::Result<RemoteName> {
+    Ok(RemoteName::new(
+        row.get::<_, String>(name)?,
+        row.get(inferred)?,
+    ))
 }
 
 fn clamp_log_limit(limit: u32) -> i32 {
@@ -841,7 +861,8 @@ row_mapper!(map_connection_log(row) -> ConnectionLog {
     is_active: (false),
     id: 0,
     timestamp: (get_timestamp(row, 1)?),
-    app_id: 2, protocol: 3, src_ip: 4, src_port: 5, dst_ip: 6, dst_port: 7, dst_domain: 8,
+    app_id: 2, protocol: 3, src_ip: 4, src_port: 5, dst_ip: 6, dst_port: 7,
+    dst_domain: (remote_name(row, 8, 20)?),
     bytes_sent: 9, bytes_received: 10, action_taken: 11,
     last_seen: (get_timestamp(row, 12)?),
     country_code: 13, isp: 14, blocklist_names: 15, conn_id: 16, conn_pid: 17,

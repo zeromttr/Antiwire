@@ -50,6 +50,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         7,
         include_str!("../migrations/007_drop_wazuh_transport.sql"),
     ),
+    (8, include_str!("../migrations/008_inferred_domains.sql")),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.

@@ -85,12 +85,6 @@ const OUTCOMES: readonly DomainLookupOutcome[] = [
   'invalid_domain',
 ];
 
-/**
- * The daemon appends this to a domain it inferred from shared DNS traffic
- * rather than saw requested (`antiwire_store::INFERRED_SUFFIX`).
- */
-export const INFERRED_SUFFIX = ' (inferred)';
-
 function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
@@ -183,11 +177,6 @@ export function normalizeDomainLookup(raw: unknown): DomainLookupResult {
   };
 }
 
-/** A record's domain was inferred from shared DNS traffic, not seen requested. */
-export function isInferredDomain(domain: string): boolean {
-  return domain.trim().endsWith(INFERRED_SUFFIX.trim());
-}
-
 /** The label rule `antiwire-lookup` enforces: LDH, 1–63 characters, no edge hyphen. */
 const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const LOCAL_SUFFIXES = ['local', 'arpa', 'localhost', 'internal', 'home', 'lan'];
@@ -200,11 +189,7 @@ const LOCAL_SUFFIXES = ['local', 'arpa', 'localhost', 'internal', 'home', 'lan']
  * dropped, since the registration belongs to the name beneath them.
  */
 export function lookupHostname(domain: string): string {
-  let host = domain.trim();
-  if (host.endsWith(INFERRED_SUFFIX.trim())) {
-    host = host.slice(0, -INFERRED_SUFFIX.trim().length);
-  }
-  host = host.trim().replace(/\.$/, '').toLowerCase();
+  const host = domain.trim().replace(/\.$/, '').toLowerCase();
   if (!host || host.length > 253) return '';
   const labels = host.split('.');
   const tld = labels[labels.length - 1];

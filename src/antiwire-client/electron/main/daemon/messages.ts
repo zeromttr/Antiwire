@@ -56,6 +56,7 @@ export interface TrafficEvent {
   dstIp: string;
   dstPort: number;
   dstDomain: string;
+  dstDomainInferred: boolean;
   bytesSent: number;
   bytesReceived: number;
   action: string;

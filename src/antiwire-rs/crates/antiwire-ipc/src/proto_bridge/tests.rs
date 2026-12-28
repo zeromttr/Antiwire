@@ -82,7 +82,7 @@ fn a_records_own_path_wins_over_the_applications_current_path() {
         src_port: 0,
         dst_ip: String::new(),
         dst_port: 0,
-        dst_domain: String::new(),
+        dst_domain: antiwire_store::RemoteName::default(),
         bytes_sent: 0,
         bytes_received: 0,
         action_taken: "ALLOWED".to_owned(),

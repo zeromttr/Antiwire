@@ -794,6 +794,7 @@
   "records_lookup_failed": "Die Abfrage wurde nicht abgeschlossen: {message}",
   "records_lookup_invalid_domain": "Dieser Eintrag enthält keinen abfragbaren Domainnamen.",
   "records_lookup_not_public": "{domain} ist kein öffentlicher Domainname, daher führt ihn keine Registry.",
+  "records_domain_inferred": "{domain} (abgeleitet)",
   "records_lookup_inferred": "Dieser Name wurde aus DNS-Verkehr abgeleitet, nicht direkt angefragt gesehen. Die Verbindung kann zu einer anderen Seite gegangen sein.",
   "records_lookup_group_domain": "Domain",
   "records_lookup_group_dns": "DNS",

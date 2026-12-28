@@ -38,7 +38,7 @@ mod system_attribution;
 
 use closed_names::{ClosedNames, ReadyUpgrade};
 use dns_answers::DnsAnswerBuffer;
-use domain_names::{needs_dns_sanitization, strip_inferred_suffix};
+use domain_names::needs_dns_sanitization;
 use hint_scopes::HintScopes;
 pub(crate) use hint_scopes::Opening;
 pub(crate) use newly_named::NewlyNamed;
@@ -396,7 +396,7 @@ impl FlowProcessor {
         }
 
         let engine = self.rule_engine.read();
-        let eval_domain = strip_inferred_suffix(&log.dst_domain);
+        let eval_domain = log.dst_domain.as_str();
         // Nothing reports which side opened a flow, so it is judged as an outbound one. The
         // verdict only decides for a flow that moved no bytes, and a refused one of those is
         // an attempt to connect out: a refused inbound connection never reaches a socket.
@@ -510,7 +510,7 @@ impl FlowProcessor {
             return;
         }
         let app_name = sanitize::trimmed(app_name, sanitize::MAX_NAME_CHARS);
-        let domain = sanitize::text(log.dst_domain.trim(), sanitize::MAX_NAME_CHARS);
+        let domain = sanitize::text(&log.dst_domain.to_string(), sanitize::MAX_NAME_CHARS);
         let message = if domain.is_empty() {
             format!(
                 "Blocked connection to {ip}:{port} from {app_name}.",
@@ -606,7 +606,8 @@ fn traffic_event_from_log(app_name: &str, app_path: &str, log: &NewConnectionLog
         src_port: i32_to_u32(log.src_port),
         dst_ip: log.dst_ip.clone(),
         dst_port: i32_to_u32(log.dst_port),
-        dst_domain: log.dst_domain.clone(),
+        dst_domain: log.dst_domain.as_str().to_owned(),
+        dst_domain_inferred: log.dst_domain.is_inferred(),
         bytes_sent: i64_to_u64(log.bytes_sent),
         bytes_received: i64_to_u64(log.bytes_received),
         action: log.action_taken.clone(),

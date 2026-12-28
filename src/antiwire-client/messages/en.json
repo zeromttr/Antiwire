@@ -794,6 +794,7 @@
   "records_lookup_failed": "The lookup did not finish: {message}",
   "records_lookup_invalid_domain": "This record does not name a domain that can be looked up.",
   "records_lookup_not_public": "{domain} is not a public domain name, so no registry holds it.",
+  "records_domain_inferred": "{domain} (inferred)",
   "records_lookup_inferred": "This name was inferred from DNS traffic rather than seen requested, so the connection may have gone to a different site.",
   "records_lookup_group_domain": "Domain",
   "records_lookup_group_dns": "DNS",

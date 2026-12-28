@@ -794,6 +794,7 @@
   "records_lookup_failed": "Opslaget blev ikke færdigt: {message}",
   "records_lookup_invalid_domain": "Denne post indeholder ikke et domæne, der kan slås op.",
   "records_lookup_not_public": "{domain} er ikke et offentligt domænenavn, så intet register har det.",
+  "records_domain_inferred": "{domain} (udledt)",
   "records_lookup_inferred": "Navnet er udledt af DNS-trafik og ikke set forespurgt, så forbindelsen kan være gået til et andet websted.",
   "records_lookup_group_domain": "Domæne",
   "records_lookup_group_dns": "DNS",

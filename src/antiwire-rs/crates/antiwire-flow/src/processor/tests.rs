@@ -10,7 +10,8 @@ use crate::timestamps::unix_ms;
 use antiwire_events::NotificationHub;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_policy::{RuleDirection, RuleSnapshot, TargetType, normalize_rule};
-use antiwire_store::{ConnectionDomainUpgrade, DnsCacheEntry, Store};
+use antiwire_store::test_support::remote_name;
+use antiwire_store::{ConnectionDomainUpgrade, DnsCacheEntry, RemoteName, Store};
 use antiwire_tuning::{FLOW_DNS_ANSWER_HARD_CAP, FLOW_DNS_ANSWER_WRITE_AT};
 use netmetrics_core::test_support::{at, moment};
 use netmetrics_core::{DnsHintAt, FlowMeta, ProcessIdentity, Protocol, Timestamp};
@@ -210,7 +211,7 @@ fn dns_resolution_updates_cache_for_enrichment() {
 
     let mut log = NewConnectionLog {
         is_close: false,
-        dst_domain: String::new(),
+        dst_domain: RemoteName::default(),
         bytes_sent: 0,
         bytes_received: 0,
         ..test_support::test_log(&key)
@@ -225,7 +226,7 @@ fn dns_resolution_updates_cache_for_enrichment() {
         NameRequest::adding(opening_of(&log)),
         &mut log,
     );
-    assert_eq!(log.dst_domain, "example.com");
+    assert_eq!(log.dst_domain.to_string(), "example.com");
 }
 
 #[test]
@@ -517,7 +518,7 @@ fn global_dns_cache_fallback_labels_as_inferred() {
 
     let mut log = NewConnectionLog {
         is_close: false,
-        dst_domain: String::new(),
+        dst_domain: RemoteName::default(),
         bytes_sent: 0,
         bytes_received: 0,
         ..test_support::test_log(&key)
@@ -532,7 +533,7 @@ fn global_dns_cache_fallback_labels_as_inferred() {
         NameRequest::adding(opening_of(&log)),
         &mut log,
     );
-    assert_eq!(log.dst_domain, "inferred.example (inferred)");
+    assert_eq!(log.dst_domain.to_string(), "inferred.example (inferred)");
 }
 
 #[test]
@@ -550,7 +551,7 @@ fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
     let key = sample_key();
     let mut log = NewConnectionLog {
         is_close: false,
-        dst_domain: "evil.example".to_owned(),
+        dst_domain: RemoteName::confirmed("evil.example"),
         bytes_sent: 1024,
         bytes_received: 2048,
         ..test_support::test_log(&key)
@@ -1398,7 +1399,7 @@ fn ready_upgrade(processor: &FlowProcessor, attempts: u8) {
             conn_id: 1,
             conn_pid: 1,
             conn_start: OffsetDateTime::now_utc(),
-            dst_domain: "late.example".to_owned(),
+            dst_domain: RemoteName::confirmed("late.example"),
         },
         attempts,
         record: TrafficEvent::default(),
@@ -1448,7 +1449,7 @@ fn closed_log(key: &FlowKey, pid: i32, app_path: &str, dst_domain: &str) -> NewC
         conn_id: 7,
         timestamp: now,
         app_path: app_path.to_owned(),
-        dst_domain: dst_domain.to_owned(),
+        dst_domain: remote_name(dst_domain),
         bytes_sent: 10,
         bytes_received: 20,
         last_seen: now,
@@ -1475,7 +1476,7 @@ fn a_name_another_process_of_the_same_executable_asked_for_is_confirmed() {
         NameRequest::adding(opening_of(&sibling)),
         &mut sibling,
     );
-    assert_eq!(sibling.dst_domain, "site.example");
+    assert_eq!(sibling.dst_domain.to_string(), "site.example");
 
     let mut stranger = closed_log(&key, 1235, r"C:\apps\other.exe", "");
     processor.enrich_connection_log(
@@ -1487,7 +1488,8 @@ fn a_name_another_process_of_the_same_executable_asked_for_is_confirmed() {
         &mut stranger,
     );
     assert_eq!(
-        stranger.dst_domain, "site.example (inferred)",
+        stranger.dst_domain.to_string(),
+        "site.example (inferred)",
         "another application's lookup stays an inference"
     );
 
@@ -1730,7 +1732,7 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
         NameRequest::adding(opening_of(&log)),
         &mut log,
     );
-    assert_eq!(log.dst_domain, "cached.example");
+    assert_eq!(log.dst_domain.to_string(), "cached.example");
     assert_eq!(processor.domain_lookup_stats().retained_process_hint, 1);
 
     // The same address for a process that started after the hint was
@@ -1748,7 +1750,7 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
         NameRequest::adding(opening),
         &mut reused,
     );
-    assert_eq!(reused.dst_domain, "cached.example (inferred)");
+    assert_eq!(reused.dst_domain.to_string(), "cached.example (inferred)");
 }
 
 /// The regression this guards: a process holding two names for one address,
@@ -1782,7 +1784,8 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
         &mut log,
     );
     assert_eq!(
-        log.dst_domain, "just-asked.example (inferred)",
+        log.dst_domain.to_string(),
+        "just-asked.example (inferred)",
         "a likely guess is shown as one"
     );
     assert_eq!(processor.domain_lookup_stats().nearest_hint, 1);
@@ -1799,7 +1802,7 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
         NameRequest::adding(Opening::at(instant_of(now_ms))),
         &mut reused,
     );
-    assert_eq!(reused.dst_domain, "");
+    assert_eq!(reused.dst_domain.to_string(), "");
 }
 
 /// The names a process held when a connection opened cannot change later,
@@ -1848,7 +1851,7 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
             naming.complete_at,
             opening.heard_at + domain_names::HINTS_ARRIVE_WITHIN
         );
-        (log.dst_domain, naming.open_at(Instant::now()))
+        (log.dst_domain.to_string(), naming.open_at(Instant::now()))
     };
 
     assert_eq!(
@@ -1921,7 +1924,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
             request(Opening::at(instant_of(now_ms))),
             &mut log,
         );
-        (log.dst_domain, log.replace_domain)
+        (log.dst_domain.to_string(), log.replace_domain)
     };
 
     // Only the address-only tables name the address.
@@ -2015,7 +2018,7 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
         NameRequest::replacing(opening),
         &mut log,
     );
-    assert_eq!(log.dst_domain, "earlier.example");
+    assert_eq!(log.dst_domain.to_string(), "earlier.example");
     store
         .insert_connection_logs(std::slice::from_ref(&log))
         .expect("write the closed row");
@@ -2035,7 +2038,10 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
         .expect("query logs")
         .logs;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].dst_domain, "just-asked.example (inferred)");
+    assert_eq!(
+        rows[0].dst_domain.to_string(),
+        "just-asked.example (inferred)"
+    );
     assert_eq!(
         processor.closed_names.lock().len(),
         1,
@@ -2093,6 +2099,7 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
             .logs
             .remove(0)
             .dst_domain
+            .to_string()
     };
 
     // Another process's answer, after the close, is no reason to rename it.
@@ -2158,7 +2165,7 @@ fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
         NameRequest::adding(Opening::at(instant_of(opened_at))),
         &mut log,
     );
-    assert_eq!(log.dst_domain, "opened-with.example");
+    assert_eq!(log.dst_domain.to_string(), "opened-with.example");
     assert_eq!(processor.domain_lookup_stats().process_hint, 1);
 }
 
@@ -2216,7 +2223,7 @@ fn a_connection_is_named_by_the_hints_that_stood_when_it_opened() {
         NameRequest::adding(opening),
         &mut log,
     );
-    assert_eq!(log.dst_domain, "opened-with.example");
+    assert_eq!(log.dst_domain.to_string(), "opened-with.example");
 }
 
 /// A row confirmed after it closed was last published unconfirmed, and on a
@@ -2234,7 +2241,7 @@ async fn a_late_confirmed_row_is_published_again_with_its_name() {
         conn_id: 7,
         timestamp: now,
         app_path: "app.exe".to_owned(),
-        dst_domain: "late.example (inferred)".to_owned(),
+        dst_domain: RemoteName::inferred("late.example"),
         bytes_sent: 10,
         bytes_received: 20,
         last_seen: now,
@@ -2373,7 +2380,8 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         &mut log,
     );
     assert_eq!(
-        log.dst_domain, "editor.example (inferred)",
+        log.dst_domain.to_string(),
+        "editor.example (inferred)",
         "no browser process asked for the name"
     );
 }
@@ -2436,6 +2444,7 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
             .logs
             .remove(0)
             .dst_domain
+            .to_string()
     };
 
     assert_eq!(

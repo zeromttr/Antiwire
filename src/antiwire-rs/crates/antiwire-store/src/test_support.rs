@@ -1,7 +1,15 @@
-use crate::DomainDecision;
 #[cfg(test)]
 use crate::DomainLookup;
+use crate::{DomainDecision, RemoteName};
 use time::OffsetDateTime;
+
+/// The name that reads as `label`: an inferred one when it says so.
+pub fn remote_name(label: &str) -> RemoteName {
+    match label.strip_suffix(" (inferred)") {
+        Some(name) => RemoteName::inferred(name),
+        None => RemoteName::confirmed(label),
+    }
+}
 
 pub fn test_decision(domain: &str, score: f64) -> DomainDecision {
     let now = OffsetDateTime::now_utc();

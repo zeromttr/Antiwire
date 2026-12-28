@@ -794,6 +794,7 @@
   "records_lookup_failed": "A consulta não terminou: {message}",
   "records_lookup_invalid_domain": "Este registo não indica um domínio que possa ser consultado.",
   "records_lookup_not_public": "{domain} não é um nome de domínio público, por isso nenhum registo o detém.",
+  "records_domain_inferred": "{domain} (inferido)",
   "records_lookup_inferred": "Este nome foi deduzido do tráfego DNS e não visto num pedido, por isso a ligação pode ter ido para outro site.",
   "records_lookup_group_domain": "Domínio",
   "records_lookup_group_dns": "DNS",

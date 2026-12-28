@@ -794,6 +794,7 @@
   "records_lookup_failed": "Het opzoeken is niet voltooid: {message}",
   "records_lookup_invalid_domain": "Dit record bevat geen domein dat kan worden opgezocht.",
   "records_lookup_not_public": "{domain} is geen openbare domeinnaam, dus geen register beheert hem.",
+  "records_domain_inferred": "{domain} (afgeleid)",
   "records_lookup_inferred": "Deze naam is afgeleid uit DNS-verkeer en niet als verzoek gezien, dus de verbinding kan naar een andere site zijn gegaan.",
   "records_lookup_group_domain": "Domein",
   "records_lookup_group_dns": "DNS",

@@ -17,7 +17,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use antiwire_events::TrafficEvent;
-use antiwire_store::{ConnectionDomainUpgrade, DomainEvidence, NewConnectionLog};
+use antiwire_store::{ConnectionDomainUpgrade, DomainEvidence, NewConnectionLog, RemoteName};
 use netmetrics_core::canonicalize_ip;
 use time::OffsetDateTime;
 use tracing::warn;
@@ -125,14 +125,13 @@ impl FlowProcessor {
         }
         let replaces = row.naming.provisional_at(arrived);
         let judged = self.name_connection(row.pid, row.executable, &remote, row.opening);
-        let confirmed =
-            antiwire_store::domain_evidence(&judged.domain) == DomainEvidence::Confirmed;
+        let confirmed = judged.domain.evidence() == DomainEvidence::Confirmed;
         // Evidence from after a connection closed says little about it, so
         // once the name is complete only a confirmation changes it.
         if replaces || confirmed {
             let chosen = judged.over(&row.written, replaces);
             if chosen != row.written {
-                let replace = chosen != antiwire_store::prefer_dst_domain(&row.written, &chosen);
+                let replace = chosen != *row.written.or_stronger(&chosen);
                 ready.push(ReadyUpgrade {
                     upgrade: ConnectionDomainUpgrade {
                         conn_id: row.conn_id,
@@ -182,7 +181,8 @@ impl FlowProcessor {
         for (index, mut ready) in ready.into_iter().enumerate() {
             if found.get(index).copied().unwrap_or(false) {
                 self.domain_stats.record_late_upgrade();
-                ready.record.dst_domain = ready.upgrade.dst_domain;
+                ready.record.dst_domain_inferred = ready.upgrade.dst_domain.is_inferred();
+                ready.record.dst_domain = ready.upgrade.dst_domain.into_string();
                 self.traffic_hub.publish(ready.record);
             } else if ready.attempts > 1 {
                 ready.attempts -= 1;
@@ -211,7 +211,7 @@ struct ClosedName {
     conn_pid: i32,
     conn_start: OffsetDateTime,
     /// The name its row was last given.
-    written: String,
+    written: RemoteName,
     /// What the last lookup said of that name.
     naming: Naming,
     deadline: Instant,
@@ -344,7 +344,7 @@ mod tests {
             conn_id: 7,
             conn_pid: 1234,
             conn_start: OffsetDateTime::UNIX_EPOCH,
-            written: "earlier.example".to_owned(),
+            written: RemoteName::confirmed("earlier.example"),
             naming: Naming {
                 complete_at,
                 lasting: true,

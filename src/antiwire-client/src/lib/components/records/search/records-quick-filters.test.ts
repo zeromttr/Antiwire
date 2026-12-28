@@ -19,6 +19,7 @@ function row(overrides: Partial<ConnectionLog>): ConnectionLog {
     applicationName: 'Browser',
     applicationPath: '/browser',
     domain: 'example.com',
+    domainInferred: false,
     sourceIp: '10.0.0.2',
     sourcePort: 0,
     destinationIp: '203.0.113.1',
@@ -61,6 +62,14 @@ describe('record quick filter data', () => {
     expect(data.services).toHaveLength(2);
     expect(data.countries[0]).toMatchObject({ value: 'US', count: 2 });
     expect(data.destinations.map((d) => d.value)).toEqual(['a.example', '9.9.9.9']);
+  });
+
+  test('counts one destination once, whether its name is seen or inferred', () => {
+    const data = buildFacetOptions([
+      row({ domain: 'a.example' }),
+      row({ domain: 'a.example', domainInferred: true }),
+    ]);
+    expect(data.destinations).toMatchObject([{ value: 'a.example', count: 2 }]);
   });
 
   test('keeps every distinct value instead of a short top list', () => {

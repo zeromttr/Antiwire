@@ -697,7 +697,7 @@ mod tests {
             src_port: 50000,
             dst_ip: "192.0.2.2".to_owned(),
             dst_port: 443,
-            dst_domain: "expired.example.com".to_owned(),
+            dst_domain: antiwire_store::RemoteName::confirmed("expired.example.com"),
             bytes_sent: 0,
             bytes_received: 0,
             action_taken: "ALLOWED".to_owned(),

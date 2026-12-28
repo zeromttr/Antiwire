@@ -1,10 +1,11 @@
 use super::*;
+use crate::RemoteName;
 use crate::models::{
     Application, ConnectionDomainUpgrade, ConnectionLogAttribution, ConnectionLogQuery,
     DaemonSetting, DnsBypass, DnsCacheEntry, DomainDecision, FirewallRule, NetworkDevice,
     NetworkDeviceWatch, NewAlert, NewConnectionLog, activity_bucket_start, format_timestamp,
 };
-use crate::test_support::test_decision;
+use crate::test_support::{remote_name, test_decision};
 use antiwire_policy::RuleTargetKind;
 use antiwire_secrets::SecretBytes;
 use std::sync::{Arc, Barrier};
@@ -955,6 +956,55 @@ fn a_database_without_the_newer_settings_gains_their_defaults() {
     assert_eq!(settings.update_check_interval_hours, 2);
 }
 
+/// A name used to say itself that it was inferred, which stored one host under two names.
+#[test]
+fn a_database_that_marked_inferred_names_in_the_text_gains_the_column() {
+    let file = NamedTempFile::with_suffix(".libsql").expect("temp file");
+    Store::create_at_schema(file.path(), 7).expect("older database");
+    let raw = rusqlite::Connection::open(file.path()).expect("open raw");
+    for domain in ["a.example (inferred)", "a.example", ""] {
+        raw.execute(
+            "INSERT INTO connection_logs (
+                timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port, dst_domain,
+                bytes_sent, bytes_received, action_taken, last_seen
+             ) VALUES (?1, 0, 'TCP', '', 0, '', 443, ?2, 0, 0, 'ALLOWED', ?1)",
+            rusqlite::params![format_timestamp(datetime!(2026-03-01 12:00:00 UTC)), domain],
+        )
+        .expect("older row");
+    }
+    drop(raw);
+
+    let store = Store::open(file.path()).expect("migrate");
+
+    let host = |host: Option<&str>| {
+        store
+            .query_connection_logs(&ConnectionLogQuery {
+                host: host.map(str::to_owned),
+                order_by: Some("timestamp".to_owned()),
+                sort_descending: false,
+                ..ConnectionLogQuery::default()
+            })
+            .expect("query")
+            .logs
+            .into_iter()
+            .map(|log| log.dst_domain)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        host(None),
+        [
+            RemoteName::inferred("a.example"),
+            RemoteName::confirmed("a.example"),
+            RemoteName::default(),
+        ]
+    );
+    assert_eq!(
+        host(Some("a.example")).len(),
+        2,
+        "one host, however its name is known"
+    );
+}
+
 #[test]
 fn single_column_setters_leave_the_rest_of_the_row_alone() {
     let (_file, store) = temp_store();
@@ -1291,7 +1341,7 @@ fn connection_log_batch_insert_and_paginated_query() {
             src_port: 53,
             dst_ip: "1.1.1.1".to_owned(),
             dst_port: 53,
-            dst_domain: String::new(),
+            dst_domain: RemoteName::default(),
             bytes_sent: 128,
             bytes_received: 64,
             action_taken: "BLOCKED".to_owned(),
@@ -1362,7 +1412,7 @@ fn connection_log_query_filters_by_application_name() {
                 src_ip: "10.0.0.2".to_owned(),
                 src_port: 54321,
                 dst_ip: "93.184.216.35".to_owned(),
-                dst_domain: "mozilla.org".to_owned(),
+                dst_domain: RemoteName::confirmed("mozilla.org"),
                 bytes_sent: 512,
                 bytes_received: 256,
                 ..test_log(base)
@@ -1380,7 +1430,7 @@ fn connection_log_query_filters_by_application_name() {
     assert_eq!(chrome_only.total_count, 1);
     assert_eq!(chrome_only.logs.len(), 1);
     assert_eq!(chrome_only.logs[0].app_id, chrome_id);
-    assert_eq!(chrome_only.logs[0].dst_domain, "example.com");
+    assert_eq!(chrome_only.logs[0].dst_domain.to_string(), "example.com");
 }
 
 #[test]
@@ -1390,7 +1440,7 @@ fn connection_log_query_filters_by_application_id_within_shared_name() {
     let log_for = |app_id: i32, dst_ip: &str| NewConnectionLog {
         app_id,
         dst_ip: dst_ip.to_owned(),
-        dst_domain: String::new(),
+        dst_domain: RemoteName::default(),
         bytes_sent: 10,
         bytes_received: 10,
         ..test_log(base)
@@ -1478,7 +1528,7 @@ fn connection_log_query_orders_globally_by_bytes_received() {
                 src_ip: format!("10.0.0.{index}"),
                 src_port: 40_000 + index,
                 dst_ip: format!("93.184.216.{index}"),
-                dst_domain: format!("host{index}.example"),
+                dst_domain: RemoteName::confirmed(format!("host{index}.example")),
                 bytes_sent: 10,
                 bytes_received,
                 ..test_log(base + time::Duration::seconds(i64::from(index)))
@@ -1527,7 +1577,7 @@ fn connection_log_query_filters_by_protocol() {
                 src_port: 53,
                 dst_ip: "1.1.1.1".to_owned(),
                 dst_port: 53,
-                dst_domain: String::new(),
+                dst_domain: RemoteName::default(),
                 bytes_sent: 128,
                 bytes_received: 64,
                 ..test_log(base)
@@ -1561,7 +1611,7 @@ fn connection_log_query_filters_by_country_code() {
             NewConnectionLog {
                 src_port: 12_346,
                 dst_ip: "198.51.100.1".to_owned(),
-                dst_domain: "other.example".to_owned(),
+                dst_domain: RemoteName::confirmed("other.example"),
                 bytes_sent: 512,
                 bytes_received: 256,
                 country_code: "PR".to_owned(),
@@ -1570,7 +1620,7 @@ fn connection_log_query_filters_by_country_code() {
             NewConnectionLog {
                 src_port: 12_347,
                 dst_ip: "203.0.113.1".to_owned(),
-                dst_domain: "nl.example".to_owned(),
+                dst_domain: RemoteName::confirmed("nl.example"),
                 bytes_sent: 256,
                 bytes_received: 128,
                 country_code: "NL".to_owned(),
@@ -1693,7 +1743,7 @@ fn partially_specified_time_windows_filter_returned_rows() {
 
     let log = |dst_port: i32, timestamp, last_seen| NewConnectionLog {
         dst_port,
-        dst_domain: format!("host-{dst_port}"),
+        dst_domain: RemoteName::confirmed(format!("host-{dst_port}")),
         bytes_sent: 10,
         bytes_received: 10,
         last_seen,
@@ -1723,7 +1773,7 @@ fn partially_specified_time_windows_filter_returned_rows() {
         let mut domains: Vec<String> = page
             .logs
             .iter()
-            .map(|entry| entry.dst_domain.clone())
+            .map(|entry| entry.dst_domain.to_string())
             .collect();
         domains.sort();
         domains
@@ -1884,7 +1934,7 @@ fn test_log(base: OffsetDateTime) -> NewConnectionLog {
         src_port: 12345,
         dst_ip: "93.184.216.34".to_owned(),
         dst_port: 443,
-        dst_domain: "example.com".to_owned(),
+        dst_domain: RemoteName::confirmed("example.com"),
         bytes_sent: 1024,
         bytes_received: 4096,
         action_taken: "ALLOWED".to_owned(),
@@ -2217,7 +2267,7 @@ fn reattribution_selects_only_newest_open_duplicate() {
         .insert_connection_logs(std::slice::from_ref(&log))
         .unwrap();
     // Also simulate duplicate open rows from an older writer.
-    store.db.execute("INSERT INTO connection_logs SELECT NULL, timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port, dst_domain, bytes_sent, bytes_received, action_taken, last_seen, country_code, isp, blocklist_names, conn_id, conn_pid, closed_at, app_path FROM connection_logs WHERE closed_at = ''", []).unwrap();
+    store.db.execute("INSERT INTO connection_logs SELECT NULL, timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port, dst_domain, bytes_sent, bytes_received, action_taken, last_seen, country_code, isp, blocklist_names, conn_id, conn_pid, closed_at, app_path, dst_domain_inferred FROM connection_logs WHERE closed_at = ''", []).unwrap();
     store
         .reattribute_connection_logs(&[ConnectionLogAttribution {
             from_app_id: 1,
@@ -2318,13 +2368,13 @@ fn a_closed_row_takes_a_confirmed_domain_but_keeps_one_it_has() {
     let (_file, store) = temp_store();
     let now = datetime!(2026-03-01 12:00:00 UTC);
     let inferred = NewConnectionLog {
-        dst_domain: "example.com (inferred)".to_owned(),
+        dst_domain: RemoteName::inferred("example.com"),
         is_close: true,
         ..close_test_log(now)
     };
     let confirmed = NewConnectionLog {
         conn_id: 12,
-        dst_domain: "kept.example".to_owned(),
+        dst_domain: RemoteName::confirmed("kept.example"),
         is_close: true,
         ..close_test_log(now)
     };
@@ -2337,7 +2387,7 @@ fn a_closed_row_takes_a_confirmed_domain_but_keeps_one_it_has() {
         conn_id: log.conn_id,
         conn_pid: log.conn_pid,
         conn_start: log.timestamp,
-        dst_domain: domain.to_owned(),
+        dst_domain: remote_name(domain),
     };
     let found = store
         .upgrade_connection_domains(&[
@@ -2358,7 +2408,7 @@ fn a_closed_row_takes_a_confirmed_domain_but_keeps_one_it_has() {
         page.logs
             .iter()
             .find(|log| log.conn_id == conn_id)
-            .map(|log| log.dst_domain.clone())
+            .map(|log| log.dst_domain.to_string())
     };
     assert_eq!(domain_of(11).as_deref(), Some("example.com"));
     assert_eq!(domain_of(12).as_deref(), Some("kept.example"));
@@ -2372,7 +2422,7 @@ fn a_domain_that_replaces_is_stored_over_a_confirmed_one() {
     let now = datetime!(2026-03-01 12:00:00 UTC);
     let row = |conn_id: i64, closed: bool| NewConnectionLog {
         conn_id,
-        dst_domain: "first.example".to_owned(),
+        dst_domain: RemoteName::confirmed("first.example"),
         is_close: closed,
         ..close_test_log(now)
     };
@@ -2387,12 +2437,12 @@ fn a_domain_that_replaces_is_stored_over_a_confirmed_one() {
             .logs
             .into_iter()
             .find(|log| log.conn_id == conn_id)
-            .map(|log| log.dst_domain)
+            .map(|log| log.dst_domain.to_string())
     };
 
     // A later log for an open connection.
     let later = |domain: &str, replace_domain: bool| NewConnectionLog {
-        dst_domain: domain.to_owned(),
+        dst_domain: remote_name(domain),
         replace_domain,
         bytes_sent: 0,
         bytes_received: 0,
@@ -2416,7 +2466,7 @@ fn a_domain_that_replaces_is_stored_over_a_confirmed_one() {
         conn_id: log.conn_id,
         conn_pid: log.conn_pid,
         conn_start: log.timestamp,
-        dst_domain: domain.to_owned(),
+        dst_domain: remote_name(domain),
         replace: true,
     };
     let found = store
@@ -2470,7 +2520,7 @@ fn dns_block_log_appends_each_block_as_its_own_row() {
     assert_eq!(page.total_count, 1);
     assert_eq!(page.logs[0].closed_at, Some(now));
     assert_eq!(page.logs[0].protocol, "DNS");
-    assert_eq!(page.logs[0].dst_domain, "ads.example");
+    assert_eq!(page.logs[0].dst_domain.to_string(), "ads.example");
     assert_eq!(page.logs[0].app_path, r"C:\Apps\browser.exe");
     assert_eq!(page.logs[0].blocklist_names, "hagezi_light");
 
@@ -2651,7 +2701,7 @@ fn late_attribution_repoints_only_the_matching_connection() {
     let base = datetime!(2026-02-01 10:00:00 UTC);
     let unknown = NewConnectionLog {
         src_port: 12_345,
-        dst_domain: String::new(),
+        dst_domain: RemoteName::default(),
         blocklist_names: "hagezi_light".to_owned(),
         conn_id: 5,
         conn_pid: 7100,
@@ -2660,7 +2710,7 @@ fn late_attribution_repoints_only_the_matching_connection() {
     let resolved = NewConnectionLog {
         is_close: false,
         app_id: 2,
-        dst_domain: "example.com".to_owned(),
+        dst_domain: RemoteName::confirmed("example.com"),
         bytes_sent: 512,
         bytes_received: 256,
         last_seen: base + time::Duration::seconds(30),
@@ -2697,7 +2747,11 @@ fn late_attribution_repoints_only_the_matching_connection() {
         .collect();
     by_conn.sort_unstable();
     assert_eq!(by_conn, vec![(5, 2, 1024, 4096), (6, 2, 512, 256)]);
-    assert!(page.logs.iter().any(|log| log.dst_domain == "example.com"));
+    assert!(
+        page.logs
+            .iter()
+            .any(|log| log.dst_domain.as_str() == "example.com")
+    );
     assert!(
         page.logs
             .iter()
@@ -3573,7 +3627,7 @@ fn sample_log(index: usize) -> NewConnectionLog {
         src_ip: "10.0.0.2".to_owned(),
         src_port: 40_000,
         dst_ip: format!("203.0.113.{}", index % 250),
-        dst_domain: String::new(),
+        dst_domain: RemoteName::default(),
         bytes_sent: 10,
         bytes_received: 20,
         last_seen: datetime!(2026-01-01 00:00:01 UTC),

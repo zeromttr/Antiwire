@@ -20,6 +20,7 @@ pub(crate) fn traffic_event_to_proto(event: TrafficEvent) -> antiwire_proto::Tra
         dst_ip: event.dst_ip,
         dst_port: event.dst_port,
         dst_domain: event.dst_domain,
+        dst_domain_inferred: event.dst_domain_inferred,
         bytes_sent: event.bytes_sent,
         bytes_received: event.bytes_received,
         action: event.action,
