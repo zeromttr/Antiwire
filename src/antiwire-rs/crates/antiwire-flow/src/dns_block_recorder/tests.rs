@@ -843,14 +843,21 @@ fn retry_worker_fixture(
     (store, publisher, worker, shed, siem_path)
 }
 
+/// Waits until `siem` has written every event queued so far to `path`. It writes them in
+/// the order they were queued, so a marker queued now is the last.
 fn flush_test_siem(siem: &SiemExporter, path: &Path) {
-    siem.update_config(SiemConfig {
-        enabled: true,
-        file_enabled: true,
-        file_path: path.to_owned(),
-        ..SiemConfig::default()
-    })
-    .expect("flush SIEM worker");
+    const MARKER: &str = "flush-marker";
+    siem.queue_threat_event(MARKER, "", "", "");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(path)
+        .is_ok_and(|written| written.contains(MARKER) && written.ends_with('\n'))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the SIEM events were not written"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn siem_app_paths(path: &Path) -> Vec<String> {
