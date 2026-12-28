@@ -14,12 +14,16 @@ use netmetrics_core::{
 };
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// How long a captured UDP flow may go without a packet before it is closed, bound or not.
 const FLOW_IDLE_MS: u64 = 300_000;
 /// How long after its last packet a captured flow whose socket the table no longer lists
 /// stays open.
 const SOCKET_GONE_GRACE_MS: u64 = 2_000;
+/// How finely flows are ordered by when they were last seen. Packets of one flow closer
+/// together than this move it once, not once each.
+const SEEN_RESOLUTION: Duration = Duration::from_millis(1);
 
 /// The socket table, read once for whichever of its uses asks: capture closes its flows by
 /// it, the fallback lists its connections as flows, and owner lookups read its owners.
@@ -146,11 +150,16 @@ pub(crate) struct SeenPacket {
 /// - It is closed when its socket leaves the socket table.
 #[derive(Debug)]
 pub(crate) struct KnownFlows {
-    /// Each flow, ordered by when it was last seen, in Unix epoch milliseconds, so the one
-    /// seen least recently makes room, and of flows seen at one moment the lesser key.
-    flows: ExpiringMap<FlowKey, KnownFlow, u64>,
+    /// Each flow, ordered by when it was last seen, so the one seen least recently makes
+    /// room, and of flows seen at one moment the lesser key.
+    flows: ExpiringMap<FlowKey, KnownFlow>,
     /// Flows capture keeps before it drops the one seen least recently.
     capacity: usize,
+}
+
+/// Whether a captured UDP flow last seen `age` ago is over.
+fn is_idle(age: Duration) -> bool {
+    age >= Duration::from_millis(FLOW_IDLE_MS)
 }
 
 impl KnownFlows {
@@ -188,9 +197,10 @@ impl KnownFlows {
             });
         }
         match self.flows.deadline(&key) {
-            Some(last_seen) if last_seen == timestamp.unix_ms => {}
+            Some(last_seen)
+                if timestamp.at.saturating_duration_since(last_seen) < SEEN_RESOLUTION => {}
             Some(_) => {
-                self.flows.set_deadline(&key, timestamp.unix_ms);
+                self.flows.set_deadline(&key, timestamp.at);
             }
             None => {
                 self.make_room(timestamp, sink);
@@ -201,7 +211,7 @@ impl KnownFlows {
                         held: ByteDelta::default(),
                     },
                 };
-                self.flows.insert(key, flow, timestamp.unix_ms);
+                self.flows.insert(key, flow, timestamp.at);
             }
         }
         let Some(flow) = self.flows.get_mut(&key) else {
@@ -253,9 +263,7 @@ impl KnownFlows {
         if self.flows.len() < self.capacity {
             return;
         }
-        // Every flow is due by the end of the clock, so this takes the one seen least
-        // recently.
-        if let Some((evicted, flow)) = self.flows.pop_expired(u64::MAX).next()
+        if let Some((evicted, flow)) = self.flows.pop_soonest()
             && flow.announced()
         {
             sink.emit(BackendEvent::Closed {
@@ -280,12 +288,11 @@ impl KnownFlows {
         sink: &EventSink,
     ) {
         self.close_where(timestamp, sink, |key, _, last_seen| {
-            let age = timestamp.unix_ms.saturating_sub(*last_seen);
+            let age = timestamp.at.saturating_duration_since(*last_seen);
+            let grace_over = age >= Duration::from_millis(SOCKET_GONE_GRACE_MS);
             match key.protocol {
-                Protocol::Tcp => !table.lists_tcp(key) && age >= SOCKET_GONE_GRACE_MS,
-                Protocol::Udp => {
-                    (!table.holds_udp(key) && age >= SOCKET_GONE_GRACE_MS) || age >= FLOW_IDLE_MS
-                }
+                Protocol::Tcp => !table.lists_tcp(key) && grace_over,
+                Protocol::Udp => (!table.holds_udp(key) && grace_over) || is_idle(age),
             }
         });
     }
@@ -295,7 +302,7 @@ impl KnownFlows {
     pub(crate) fn expire_idle_udp(&mut self, timestamp: Timestamp, sink: &EventSink) {
         self.close_where(timestamp, sink, |key, _, last_seen| {
             key.protocol == Protocol::Udp
-                && timestamp.unix_ms.saturating_sub(*last_seen) >= FLOW_IDLE_MS
+                && is_idle(timestamp.at.saturating_duration_since(*last_seen))
         });
     }
 
@@ -341,7 +348,7 @@ impl KnownFlows {
                         cookie,
                         phase: Phase::Open,
                     },
-                    timestamp.unix_ms,
+                    timestamp.at,
                 );
             }
         }
@@ -351,7 +358,7 @@ impl KnownFlows {
                 Protocol::Udp => table.holds_udp(key),
             };
             if listed {
-                *last_seen = timestamp.unix_ms;
+                *last_seen = timestamp.at;
             }
             !listed
         });
@@ -369,7 +376,7 @@ impl KnownFlows {
         &mut self,
         timestamp: Timestamp,
         sink: &EventSink,
-        mut gone: impl FnMut(&FlowKey, &KnownFlow, &mut u64) -> bool,
+        mut gone: impl FnMut(&FlowKey, &KnownFlow, &mut Instant) -> bool,
     ) {
         self.flows.retain(|key, flow, last_seen| {
             if !gone(key, flow, last_seen) {

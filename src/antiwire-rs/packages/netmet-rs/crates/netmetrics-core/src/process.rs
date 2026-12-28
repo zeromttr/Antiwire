@@ -589,11 +589,7 @@ impl ProcessTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::moment;
-
-    fn at(ms: u64) -> Instant {
-        moment(ms).at
-    }
+    use crate::test_support::{at, moment};
 
     fn process(pid: u32, start_ts: u64) -> ProcessInfo {
         ProcessInfo {

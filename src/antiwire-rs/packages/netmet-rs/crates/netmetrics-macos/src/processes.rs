@@ -8,6 +8,7 @@ use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{ProcessIdentity, ProcessInfo, Timestamp};
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// How long a process found already gone is left alone. More of its packets are usually
 /// still in the capture buffer, and each would otherwise cost a lookup and repeat the
@@ -77,11 +78,12 @@ struct Known {
 #[derive(Debug)]
 pub(crate) struct Processes<S> {
     source: S,
-    /// Each process, ordered by when it started, so the one that started first makes room.
+    /// Each process, ordered by when it started, so the one that started first makes room, and
+    /// of those that started together the one with the lesser PID.
     known: ExpiringMap<u32, Known, u64>,
     /// Processes found already gone: by PID, the name their packets carried and when to
     /// look again. A packet under another name is from a later process with the PID.
-    gone: HashMap<u32, (String, u64)>,
+    gone: HashMap<u32, (String, Instant)>,
     capacity: usize,
 }
 
@@ -114,7 +116,7 @@ impl<S: ProcessSource> Processes<S> {
             || self
                 .gone
                 .get(&pid)
-                .is_some_and(|(name, retry_at)| name == command && timestamp.unix_ms < *retry_at)
+                .is_some_and(|(name, retry_at)| name == command && timestamp.at < *retry_at)
     }
 
     /// Reports the process a packet named, the first time it is seen and when its name
@@ -254,7 +256,7 @@ impl<S: ProcessSource> Processes<S> {
             pid,
             (
                 command.to_owned(),
-                timestamp.unix_ms.saturating_add(GONE_RETRY_MS),
+                timestamp.at + Duration::from_millis(GONE_RETRY_MS),
             ),
         );
     }
@@ -264,9 +266,7 @@ impl<S: ProcessSource> Processes<S> {
         if self.known.len() < self.capacity {
             return;
         }
-        // Every start time is due by the end of the clock, so this takes the earliest, and
-        // of those the lesser PID.
-        let Some((evicted, known)) = self.known.pop_expired(u64::MAX).next() else {
+        let Some((evicted, known)) = self.known.pop_soonest() else {
             return;
         };
         if known.watched {

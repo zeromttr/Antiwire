@@ -24,7 +24,7 @@ fn set_identity(step: i64, identity: &mut ProcessIdentity) {
 }
 
 fn set_meta(step: i64, meta: &mut FlowMeta) {
-    meta.open_ts = date(step, meta.open_ts);
+    meta.opened.unix_ms = date(step, meta.opened.unix_ms);
     set_owner(step, &mut meta.owner);
 }
 

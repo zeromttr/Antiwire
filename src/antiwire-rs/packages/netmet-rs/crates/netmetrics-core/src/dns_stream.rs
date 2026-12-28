@@ -14,6 +14,7 @@
 use crate::dns_transaction::{DNS_PORT, DnsEndpoints, DnsPacket, parse_dns_message};
 use crate::expiring_map::ExpiringMap;
 use crate::{Protocol, locate_transport};
+use std::time::{Duration, Instant};
 
 const UDP_HEADER: usize = 8;
 const TCP_MIN_HEADER: usize = 20;
@@ -28,7 +29,7 @@ const MAX_MESSAGE_LEN: usize = 16 * 1024;
 /// Directions of connections followed at once.
 const MAX_STREAMS: usize = 256;
 /// A stream silent for this long is forgotten.
-const STREAM_IDLE_MS: u64 = 30_000;
+const STREAM_IDLE: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 struct Stream {
@@ -48,10 +49,10 @@ struct Stream {
 /// by following them and returning each message as it completes.
 #[derive(Debug)]
 pub struct DnsStreamReassembler {
-    /// Each stream until it has been silent for [`STREAM_IDLE_MS`], in Unix epoch
-    /// milliseconds. When full, the stream heard from longest ago makes room, and of
-    /// several heard from at one moment the one whose endpoints order first.
-    streams: ExpiringMap<DnsEndpoints, Stream, u64>,
+    /// Each stream until it has been silent for [`STREAM_IDLE`]. When full, the stream
+    /// heard from longest ago makes room, and of several heard from at one moment the one
+    /// whose endpoints order first.
+    streams: ExpiringMap<DnsEndpoints, Stream>,
 }
 
 impl Default for DnsStreamReassembler {
@@ -69,11 +70,11 @@ impl DnsStreamReassembler {
     ///
     /// A capture can show a segment twice, leaving and arriving on loopback, and TCP can
     /// retransmit one. Bytes already seen are passed over, so neither repeats a message.
-    pub fn observe(&mut self, packet: &[u8], now: u64) -> Vec<DnsPacket> {
+    pub fn observe(&mut self, packet: &[u8], now: Instant) -> Vec<DnsPacket> {
         self.observe_packet(packet, now).unwrap_or_default()
     }
 
-    fn observe_packet(&mut self, packet: &[u8], now: u64) -> Option<Vec<DnsPacket>> {
+    fn observe_packet(&mut self, packet: &[u8], now: Instant) -> Option<Vec<DnsPacket>> {
         let transport = locate_transport(packet)?;
         let segment = packet.get(transport.offset..transport.total_len)?;
         // Both transports start with the two ports.
@@ -125,7 +126,7 @@ impl DnsStreamReassembler {
     }
 
     /// Starts following a direction whose next byte is `sequence`.
-    fn start(&mut self, endpoints: DnsEndpoints, sequence: u32, aligned: bool, now: u64) {
+    fn start(&mut self, endpoints: DnsEndpoints, sequence: u32, aligned: bool, now: Instant) {
         // Streams gone silent are looked for only when room is needed.
         if self.streams.len() >= MAX_STREAMS {
             self.streams.expire(now);
@@ -138,7 +139,7 @@ impl DnsStreamReassembler {
                 to_skip: 0,
                 aligned,
             },
-            now.saturating_add(STREAM_IDLE_MS),
+            now + STREAM_IDLE,
         );
     }
 
@@ -148,7 +149,7 @@ impl DnsStreamReassembler {
         endpoints: DnsEndpoints,
         sequence: u32,
         payload: &[u8],
-        now: u64,
+        now: Instant,
     ) -> Vec<DnsPacket> {
         if !self.streams.contains_key(&endpoints) {
             // Joined after the connection opened. The first segment seen most often starts
@@ -156,8 +157,7 @@ impl DnsStreamReassembler {
             // dropped to try again.
             self.start(endpoints, sequence, false, now);
         }
-        self.streams
-            .set_deadline(&endpoints, now.saturating_add(STREAM_IDLE_MS));
+        self.streams.set_deadline(&endpoints, now + STREAM_IDLE);
         let Some(stream) = self.streams.get_mut(&endpoints) else {
             return Vec::new();
         };
@@ -235,7 +235,7 @@ impl DnsStreamReassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{dns_message, dns_over_tcp, ipv4_tcp, ipv4_udp, mutate};
+    use crate::test_support::{at, dns_message, dns_over_tcp, ipv4_tcp, ipv4_udp, mutate};
     use proptest::prelude::*;
     use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 
@@ -276,7 +276,7 @@ mod tests {
         for port in 0..u16::try_from(MAX_STREAMS).expect("port") {
             streams.observe(
                 &segment_from(10_000 + port, 99, TCP_SYN, &[]),
-                u64::from(port),
+                at(u64::from(port)),
             );
         }
         streams
@@ -292,8 +292,12 @@ mod tests {
     #[test]
     fn a_query_in_one_segment_is_decoded_with_its_endpoints() {
         let mut streams = DnsStreamReassembler::default();
-        assert!(streams.observe(&segment(99, TCP_SYN, &[]), 0).is_empty());
-        let messages = streams.observe(&segment(100, 0, &framed_query(7, "example.test")), 1);
+        assert!(
+            streams
+                .observe(&segment(99, TCP_SYN, &[]), at(0))
+                .is_empty()
+        );
+        let messages = streams.observe(&segment(100, 0, &framed_query(7, "example.test")), at(1));
         assert_eq!(names(&messages), ["example.test"]);
         let query = &messages[0];
         assert_eq!(query.protocol, Protocol::Tcp);
@@ -310,10 +314,10 @@ mod tests {
         let framed = framed_query(7, "example.test");
         let (first, second) = framed.split_at(1);
         let (second, third) = second.split_at(9);
-        streams.observe(&segment(99, TCP_SYN, &[]), 0);
-        assert!(streams.observe(&segment(100, 0, first), 1).is_empty());
-        assert!(streams.observe(&segment(101, 0, second), 2).is_empty());
-        let messages = streams.observe(&segment(110, 0, third), 3);
+        streams.observe(&segment(99, TCP_SYN, &[]), at(0));
+        assert!(streams.observe(&segment(100, 0, first), at(1)).is_empty());
+        assert!(streams.observe(&segment(101, 0, second), at(2)).is_empty());
+        let messages = streams.observe(&segment(110, 0, third), at(3));
         assert_eq!(names(&messages), ["example.test"]);
     }
 
@@ -322,8 +326,8 @@ mod tests {
         let mut streams = DnsStreamReassembler::default();
         let mut payload = framed_query(1, "one.test");
         payload.extend(framed_query(2, "two.test"));
-        streams.observe(&segment(99, TCP_SYN, &[]), 0);
-        let messages = streams.observe(&segment(100, 0, &payload), 1);
+        streams.observe(&segment(99, TCP_SYN, &[]), at(0));
+        let messages = streams.observe(&segment(100, 0, &payload), at(1));
         assert_eq!(names(&messages), ["one.test", "two.test"]);
     }
 
@@ -334,17 +338,17 @@ mod tests {
         let first = framed_query(1, "one.test");
         let second = framed_query(2, "two.test");
         let after_first = 100 + u32::try_from(first.len()).expect("length");
-        streams.observe(&segment(99, TCP_SYN, &[]), 0);
-        assert_eq!(streams.observe(&segment(100, 0, &first), 1).len(), 1);
-        assert!(streams.observe(&segment(100, 0, &first), 1).is_empty());
+        streams.observe(&segment(99, TCP_SYN, &[]), at(0));
+        assert_eq!(streams.observe(&segment(100, 0, &first), at(1)).len(), 1);
+        assert!(streams.observe(&segment(100, 0, &first), at(1)).is_empty());
         // A retransmission that also carries the next message yields only the new one.
         let mut both = first.clone();
         both.extend_from_slice(&second);
-        let messages = streams.observe(&segment(100, 0, &both), 2);
+        let messages = streams.observe(&segment(100, 0, &both), at(2));
         assert_eq!(names(&messages), ["two.test"]);
         assert!(
             streams
-                .observe(&segment(after_first, 0, &second), 3)
+                .observe(&segment(after_first, 0, &second), at(3))
                 .is_empty()
         );
     }
@@ -352,7 +356,7 @@ mod tests {
     #[test]
     fn a_connection_joined_late_is_followed_from_the_first_segment_seen() {
         let mut streams = DnsStreamReassembler::default();
-        let messages = streams.observe(&segment(5_000, 0, &framed_query(3, "late.test")), 0);
+        let messages = streams.observe(&segment(5_000, 0, &framed_query(3, "late.test")), at(0));
         assert_eq!(names(&messages), ["late.test"]);
     }
 
@@ -360,14 +364,14 @@ mod tests {
     fn missing_bytes_drop_what_was_buffered_and_start_again() {
         let mut streams = DnsStreamReassembler::default();
         let framed = framed_query(1, "lost.test");
-        streams.observe(&segment(99, TCP_SYN, &[]), 0);
+        streams.observe(&segment(99, TCP_SYN, &[]), at(0));
         assert!(
             streams
-                .observe(&segment(100, 0, &framed[..5]), 1)
+                .observe(&segment(100, 0, &framed[..5]), at(1))
                 .is_empty()
         );
         // The rest of that message never arrives; a later one does.
-        let messages = streams.observe(&segment(900, 0, &framed_query(2, "next.test")), 2);
+        let messages = streams.observe(&segment(900, 0, &framed_query(2, "next.test")), at(2));
         assert_eq!(names(&messages), ["next.test"]);
     }
 
@@ -380,8 +384,12 @@ mod tests {
             .to_be_bytes()
             .to_vec();
         payload.extend(vec![0xaa; 1_000]);
-        streams.observe(&segment(99, TCP_SYN, &[]), 0);
-        assert!(streams.observe(&segment(100, 0, &payload), 1).is_empty());
+        streams.observe(&segment(99, TCP_SYN, &[]), at(0));
+        assert!(
+            streams
+                .observe(&segment(100, 0, &payload), at(1))
+                .is_empty()
+        );
         assert_eq!(
             streams
                 .streams
@@ -393,15 +401,15 @@ mod tests {
         );
         let mut rest = vec![0xaa; oversized - 1_000];
         rest.extend(framed_query(9, "after.test"));
-        let messages = streams.observe(&segment(1_102, 0, &rest), 2);
+        let messages = streams.observe(&segment(1_102, 0, &rest), at(2));
         assert_eq!(names(&messages), ["after.test"]);
     }
 
     #[test]
     fn a_message_of_no_length_ends_the_stream() {
         let mut streams = DnsStreamReassembler::default();
-        streams.observe(&segment(99, TCP_SYN, &[]), 0);
-        assert_eq!(streams.observe(&segment(100, 0, &[0, 0]), 1), []);
+        streams.observe(&segment(99, TCP_SYN, &[]), at(0));
+        assert_eq!(streams.observe(&segment(100, 0, &[0, 0]), at(1)), []);
         assert_eq!(streams.streams.len(), 0);
     }
 
@@ -418,7 +426,7 @@ mod tests {
         let datagram = ipv4_udp(CLIENT, SERVER, &query);
         let segment = segment(100, 0, &dns_over_tcp(&query));
         let mut streams = DnsStreamReassembler::default();
-        assert_eq!(names(&streams.observe(&datagram, 0)), ["example.test"]);
+        assert_eq!(names(&streams.observe(&datagram, at(0))), ["example.test"]);
 
         // After the 20 bytes of IPv4 header, a UDP header is 8 bytes and a TCP header 20.
         let mut packets: Vec<Vec<u8>> = (24..28).map(|len| cut(&datagram, len)).collect();
@@ -430,7 +438,7 @@ mod tests {
             packets.push(packet);
         }
         for packet in packets {
-            assert_eq!(streams.observe(&packet, 1), [], "{packet:?}");
+            assert_eq!(streams.observe(&packet, at(1)), [], "{packet:?}");
         }
         assert_eq!(streams.streams.len(), 0);
     }
@@ -439,14 +447,14 @@ mod tests {
     fn a_reset_forgets_both_directions_and_a_fin_only_its_own() {
         let mut streams = DnsStreamReassembler::default();
         let framed = framed_query(1, "example.test");
-        streams.observe(&segment(99, TCP_SYN, &[]), 0);
-        streams.observe(&segment(100, 0, &framed[..5]), 1);
+        streams.observe(&segment(99, TCP_SYN, &[]), at(0));
+        streams.observe(&segment(100, 0, &framed[..5]), at(1));
         assert_eq!(streams.streams.len(), 1);
-        streams.observe(&segment(105, TCP_FIN, &[]), 2);
+        streams.observe(&segment(105, TCP_FIN, &[]), at(2));
         assert!(streams.streams.is_empty());
 
-        streams.observe(&segment(99, TCP_SYN, &[]), 3);
-        streams.observe(&segment(100, TCP_RST, &[]), 4);
+        streams.observe(&segment(99, TCP_SYN, &[]), at(3));
+        streams.observe(&segment(100, TCP_RST, &[]), at(4));
         assert!(streams.streams.is_empty());
     }
 
@@ -454,7 +462,7 @@ mod tests {
     fn streams_followed_are_bounded() {
         let mut streams = full_reassembler();
         for port in 0..50 {
-            streams.observe(&segment_from(20_000 + port, 99, TCP_SYN, &[]), 1_000);
+            streams.observe(&segment_from(20_000 + port, 99, TCP_SYN, &[]), at(1_000));
         }
         assert_eq!(streams.streams.len(), MAX_STREAMS);
     }
@@ -464,7 +472,7 @@ mod tests {
         let mut streams = full_reassembler();
         // The first stream has now been silent for exactly that long, the second for a
         // millisecond less.
-        streams.observe(&segment_from(20_000, 99, TCP_SYN, &[]), STREAM_IDLE_MS);
+        streams.observe(&segment_from(20_000, 99, TCP_SYN, &[]), at(0) + STREAM_IDLE);
         assert!(!follows(&streams, 10_000));
         assert!(follows(&streams, 10_001));
         assert!(follows(&streams, 20_000));
@@ -476,8 +484,8 @@ mod tests {
         let mut streams = full_reassembler();
         // The oldest stream carries bytes, so the second oldest is now the quietest.
         let framed = framed_query(1, "example.test");
-        streams.observe(&segment_from(10_000, 100, 0, &framed[..3]), 300);
-        streams.observe(&segment_from(20_000, 99, TCP_SYN, &[]), 301);
+        streams.observe(&segment_from(10_000, 100, 0, &framed[..3]), at(300));
+        streams.observe(&segment_from(20_000, 99, TCP_SYN, &[]), at(301));
         assert!(follows(&streams, 10_000));
         assert!(!follows(&streams, 10_001));
         assert!(follows(&streams, 10_002));
@@ -491,9 +499,9 @@ mod tests {
     fn of_streams_heard_from_at_one_moment_a_full_reassembler_forgets_the_least_endpoints() {
         let mut streams = DnsStreamReassembler::default();
         for port in (0..u16::try_from(MAX_STREAMS).expect("port")).rev() {
-            streams.observe(&segment_from(10_000 + port, 99, TCP_SYN, &[]), 0);
+            streams.observe(&segment_from(10_000 + port, 99, TCP_SYN, &[]), at(0));
         }
-        streams.observe(&segment_from(20_000, 99, TCP_SYN, &[]), 1);
+        streams.observe(&segment_from(20_000, 99, TCP_SYN, &[]), at(1));
         assert!(!follows(&streams, 10_000));
         assert_eq!(streams.streams.len(), MAX_STREAMS);
     }
@@ -514,7 +522,7 @@ mod tests {
             let mut streams = DnsStreamReassembler::default();
             for (now, (sequence, flags, edits, keep)) in (0_u64..).zip(segments) {
                 let seed = segment(sequence % 512, flags, &framed_query(7, "example.test"));
-                let _ = streams.observe(&mutate(seed, &edits, keep), now);
+                let _ = streams.observe(&mutate(seed, &edits, keep), at(now));
                 for stream in streams.streams.values() {
                     prop_assert!(stream.buffered.len() < 2 + MAX_MESSAGE_LEN);
                 }

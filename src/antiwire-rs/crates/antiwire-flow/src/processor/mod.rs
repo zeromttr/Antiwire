@@ -244,10 +244,10 @@ impl FlowProcessor {
                     .process_started(process, *seen);
                 // A reused PID must not inherit its predecessor's names as
                 // confirmed. Hints recorded since the start are this process's.
-                if process.identity.start_ts > 0 {
+                if let Some(started) = self.process_start(process.pid, process.identity.start_ts) {
                     self.dns_hints
                         .write()
-                        .forget_before(process.pid, process.identity.start_ts);
+                        .forget_before(process.pid, netmetrics::counting_sleep(started));
                 }
             }
             #[cfg(windows)]
@@ -309,6 +309,11 @@ impl FlowProcessor {
     pub(crate) fn resolve_app(&self, meta: &FlowMeta) -> ResolvedApplication {
         let identity = self.app_resolver.processes().identity_of(&meta.owner);
         self.app_resolver.application_for(identity)
+    }
+
+    /// When the process of `pid` that netmet dates `start_ts` started, if it reported it.
+    pub(crate) fn process_start(&self, pid: u32, start_ts: u64) -> Option<Instant> {
+        self.app_resolver.processes().start_of(pid, start_ts)
     }
 
     /// Canonical identity for a flow with no observed PID at persist time.

@@ -131,8 +131,8 @@ const NARROW_BRACKET: Duration = Duration::from_micros(20);
 /// on Windows, whose ETW sessions keep a clock of their own that is paired with both.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClockSample {
-    sampled: Duration,
-    now: Instant,
+    pub(crate) sampled: Duration,
+    pub(crate) now: Instant,
 }
 
 impl ClockSample {
@@ -164,7 +164,7 @@ impl ClockSample {
     /// through the sample is off by at most half that bracket, either way, rather than
     /// always earlier by the whole of it. Of up to [`BRACKET_TRIES`] tries the narrowest is
     /// kept, and one within [`NARROW_BRACKET`] ends them.
-    fn paired_with(read: impl Fn() -> Option<Duration>) -> Option<Self> {
+    pub(crate) fn paired_with(read: impl Fn() -> Option<Duration>) -> Option<Self> {
         let mut narrowest: Option<(Duration, Self)> = None;
         for _ in 0..BRACKET_TRIES {
             let before = Instant::now();
@@ -210,12 +210,19 @@ impl ClockSample {
 /// Reads `CLOCK_MONOTONIC`, the clock `bpf_ktime_get_ns` reads (`bpf-helpers(7)`), or
 /// `None` when the call fails.
 #[cfg(target_os = "linux")]
-#[expect(unsafe_code, reason = "calls clock_gettime(2)")]
 pub fn monotonic_now() -> Option<Duration> {
+    clock_now(libc::CLOCK_MONOTONIC)
+}
+
+/// Reads the system clock `clock`, or `None` when the call fails.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(unsafe_code, reason = "calls clock_gettime(2)")]
+pub(crate) fn clock_now(clock: libc::clockid_t) -> Option<Duration> {
     let mut sample = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    // SAFETY: clock_gettime(2) writes one timespec through its pointer and returns 0 on
-    // success, -1 on failure; `sample` is a writable timespec for the duration of the call.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, sample.as_mut_ptr()) } != 0 {
+    // SAFETY: clock_gettime(2), clock_gettime(3) on macOS, writes one timespec through its
+    // pointer and returns 0 on success, -1 on failure; `sample` is a writable timespec for
+    // the duration of the call.
+    if unsafe { libc::clock_gettime(clock, sample.as_mut_ptr()) } != 0 {
         return None;
     }
     // SAFETY: the call returned 0, so it initialized the complete timespec.

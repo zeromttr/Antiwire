@@ -42,7 +42,7 @@ fn out_of_order_byte_events_create_the_flow_once() {
     let outcome = table.add_bytes(key(1), moment(11));
     assert!(!outcome.inserted);
     let row = table.get(&key(1)).expect("flow should exist");
-    assert_eq!(row.meta.open_ts, 10);
+    assert_eq!(row.meta.opened, moment(10));
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn close_returns_the_terminal_record() {
     let closed = table.close(&key(1)).expect("close record");
     assert_eq!(closed.key, key(1));
     assert_eq!(closed.meta.owner.pid(), Some(42));
-    assert_eq!(closed.meta.open_ts, 10);
+    assert_eq!(closed.meta.opened, moment(10));
     assert!(table.entries.is_empty());
 }
 
@@ -86,7 +86,7 @@ fn byte_events_leave_the_time_the_flow_opened_alone() {
         moment(10),
     );
     table.add_bytes(key(1), moment(5));
-    assert_eq!(table.get(&key(1)).expect("flow").meta.open_ts, 10);
+    assert_eq!(table.get(&key(1)).expect("flow").meta.opened, moment(10));
 }
 
 #[test]

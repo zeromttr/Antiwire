@@ -445,7 +445,7 @@ impl<'a> Index<'a> {
                 ),
                 other => format!("{other:?}"),
             };
-            format!("{mark}{event} {owner} open {}", meta.open_ts)
+            format!("{mark}{event} {owner} open {}", meta.opened.unix_ms)
         };
         let owners: Vec<_> = slice(self.owners.get(&key)).iter().map(owner).collect();
         let (low, high) = (
@@ -512,7 +512,7 @@ fn claims(uses: &[(u32, u64, u64)], pid: u32, first: u64, last: u64, meta: &Flow
             high = high.min(last.midpoint(other_first));
         }
     }
-    (low..=high).contains(&meta.open_ts)
+    (low..=high).contains(&meta.opened.unix_ms)
 }
 
 /// A helper: reports ready, waits for its input to close, acts, prints its truth lines, and
@@ -1268,7 +1268,7 @@ fn owner(pid: u32, executable: &str, name: &str, start_ts: u64) -> FlowMeta {
     });
     FlowMeta {
         owner,
-        open_ts: 1_000_150,
+        opened: moment(1_000_150),
         cookie: None,
     }
 }
@@ -1285,8 +1285,8 @@ fn scorer_scores_flow_owners() {
         let events: Vec<_> = owners.iter().map(opened).collect();
         Index::new(&events, &truths).score(&truth)
     };
-    let at = |meta: &FlowMeta, open_ts| FlowMeta {
-        open_ts,
+    let at = |meta: &FlowMeta, opened| FlowMeta {
+        opened: moment(opened),
         ..meta.clone()
     };
     let path = truth.path.as_str();

@@ -289,7 +289,7 @@ mod tests {
     fn meta() -> FlowMeta {
         FlowMeta {
             owner: owner(42, None),
-            open_ts: 0,
+            opened: Timestamp::now(),
             cookie: None,
         }
     }

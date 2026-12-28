@@ -124,6 +124,11 @@ impl ProcessIdentities {
         self.hosted.forget(pid);
     }
 
+    /// When the process of `pid` that netmet dates `start_ts` started, if it reported it.
+    pub(crate) fn start_of(&self, pid: u32, start_ts: u64) -> Option<Instant> {
+        self.table.lock().start_of(pid, start_ts)
+    }
+
     /// The identity of the owner netmet names for a flow.
     ///
     /// A process with a full path is that executable. One known by name only gets the

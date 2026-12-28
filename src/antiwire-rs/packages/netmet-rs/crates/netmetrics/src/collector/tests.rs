@@ -1119,9 +1119,9 @@ fn numbered_flow(index: usize) -> FlowKey {
     }
 }
 
-/// A flow opened at `open_ts` by `pid`, of whose process nothing else is known, or with
+/// A flow opened at `opened` by `pid`, of whose process nothing else is known, or with
 /// no owner for a PID of zero.
-fn meta(pid: u32, open_ts: u64) -> FlowMeta {
+fn meta(pid: u32, opened: u64) -> FlowMeta {
     let owner = if pid == 0 {
         Owner::Unknown(UnknownCause::NoSource)
     } else {
@@ -1133,15 +1133,15 @@ fn meta(pid: u32, open_ts: u64) -> FlowMeta {
     };
     FlowMeta {
         owner,
-        open_ts,
+        opened: moment(opened),
         cookie: None,
     }
 }
 
-fn named(pid: u32, identity: ProcessIdentity, open_ts: u64) -> FlowMeta {
+fn named(pid: u32, identity: ProcessIdentity, opened: u64) -> FlowMeta {
     FlowMeta {
         owner: Owner::Process(ProcessInfo { pid, identity }),
-        ..meta(pid, open_ts)
+        ..meta(pid, opened)
     }
 }
 
@@ -1771,9 +1771,9 @@ fn a_close_from_before_the_flow_opened_neither_closes_it_nor_names_its_owner() {
         timestamp: moment(timestamp),
         start_key: 0,
     };
-    let with_cookie = |pid, cookie, open_ts| FlowMeta {
+    let with_cookie = |pid, cookie, opened| FlowMeta {
         cookie: Some(windows_cookie(cookie)),
-        ..meta(pid, open_ts)
+        ..meta(pid, opened)
     };
     assert_eq!(
         trace(vec![
@@ -1821,9 +1821,9 @@ fn a_delayed_open_does_not_take_the_identity_of_a_later_process() {
 #[test]
 fn a_new_cookie_on_bytes_closes_the_flow_and_charges_the_new_one() {
     let key = test_key(false, 50_020);
-    let with_cookie = |pid, cookie, open_ts| FlowMeta {
+    let with_cookie = |pid, cookie, opened| FlowMeta {
         cookie: Some(windows_cookie(cookie)),
-        ..meta(pid, open_ts)
+        ..meta(pid, opened)
     };
     let bytes = |pid, sent, timestamp, cookie| BackendEvent::Bytes {
         key,
@@ -2161,9 +2161,9 @@ fn a_recycled_tuple_is_named_for_the_process_that_opened_it_again() {
     let key = test_key(false, 50_044);
     let (first, next) = (quick("/bin/first", 1_000), quick("/bin/next", 3_000));
     let open = |cookie, timestamp| opened_by_socket(key, cookie, timestamp);
-    let owned = |process, cookie, open_ts| FlowMeta {
+    let owned = |process, cookie, opened| FlowMeta {
         cookie: Some(windows_cookie(cookie)),
-        ..named(42, process, open_ts)
+        ..named(42, process, opened)
     };
     assert_eq!(
         trace(vec![
@@ -2550,9 +2550,9 @@ fn a_flow_the_fallback_names_no_owner_for_is_unknown_because_of_it() {
         timestamp: moment(timestamp),
         start_key: 0,
     };
-    let unknown = |cause, open_ts| FlowMeta {
+    let unknown = |cause, opened| FlowMeta {
         owner: Owner::Unknown(cause),
-        ..meta(0, open_ts)
+        ..meta(0, opened)
     };
     assert_eq!(
         trace(vec![
@@ -2590,9 +2590,9 @@ fn a_flow_the_fallback_names_no_owner_for_is_unknown_because_of_it() {
 fn a_flow_its_source_says_why_it_names_no_owner_for_is_unknown_for_that_reason() {
     let key = test_key(false, 50_055);
     let outside = Some(UnknownCause::OutsideNamespace);
-    let unknown = |cause, open_ts| FlowMeta {
+    let unknown = |cause, opened| FlowMeta {
         owner: Owner::Unknown(cause),
-        ..meta(0, open_ts)
+        ..meta(0, opened)
     };
     assert_eq!(
         trace(vec![

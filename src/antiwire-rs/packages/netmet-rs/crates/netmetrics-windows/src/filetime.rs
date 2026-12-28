@@ -2,14 +2,16 @@
 
 use ferrisetw::parser::Parser;
 use netmetrics_core::PROCESS_CLOCK_SKEW;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use netmetrics_sys::endpoint_owner::ClockSample;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The Unix epoch as a `FILETIME` tick count.
 pub(crate) const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 /// The `FILETIME` ticks in a millisecond.
 const TICKS_PER_MS: i64 = 10_000;
-/// [`PROCESS_CLOCK_SKEW`] in `FILETIME` ticks: how far an ETW event's time and a time
-/// the system clock gave earlier may disagree.
+/// [`PROCESS_CLOCK_SKEW`] in `FILETIME` ticks: how far an ETW event's time and the creation
+/// time of its socket may disagree.
 pub(crate) const CLOCK_SKEW: i64 =
     PROCESS_CLOCK_SKEW.as_secs().cast_signed() * 1_000 * TICKS_PER_MS;
 /// Unix milliseconds for a `FILETIME`, or `None` when it is before 1970.
@@ -54,6 +56,24 @@ pub(crate) fn filetime_now() -> i64 {
     )
 }
 
+/// What the system clock, as it reads now, gives for `at`, as a `FILETIME`.
+pub(crate) fn system_filetime_at(at: Instant) -> i64 {
+    let since_unix_epoch =
+        ClockSample::realtime().map_or(Duration::ZERO, |sample| sample.reading_at(at));
+    unix_filetime(since_unix_epoch)
+}
+
+/// `at` as a `FILETIME` by a clock that read what the system clock did when it was first
+/// asked, and that nothing has set since. What came first is told by it.
+pub(crate) fn steady_filetime(at: Instant) -> i64 {
+    static START: LazyLock<(Instant, i64)> = LazyLock::new(|| (Instant::now(), filetime_now()));
+    let (start, dated) = *START;
+    match at.checked_duration_since(start) {
+        Some(after) => dated.saturating_add(filetime_ticks(after)),
+        None => dated.saturating_sub(filetime_ticks(start.duration_since(at))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,6 +89,19 @@ mod tests {
         assert_eq!(filetime_ticks(Duration::from_millis(1)), TICKS_PER_MS);
         assert_eq!(filetime_ticks(Duration::new(2, 199)), 20_000_001);
         assert_eq!(filetime_ticks(Duration::MAX), i64::MAX);
+    }
+
+    /// Two moments are as far apart on the steady clock as they are, before it was first
+    /// asked and after.
+    #[test]
+    fn the_steady_clock_keeps_the_distance_between_moments() {
+        let now = Instant::now();
+        let second = Duration::from_secs(1);
+        let ticks = filetime_ticks(second);
+        let steady = steady_filetime(now);
+        assert_eq!(steady_filetime(now + second) - steady, ticks);
+        let before = now.checked_sub(second).expect("an earlier instant");
+        assert_eq!(steady - steady_filetime(before), ticks);
     }
 
     #[test]

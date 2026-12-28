@@ -343,8 +343,8 @@ pub struct FlowMeta {
     /// process it is given, and is renamed only for that process's path or for the
     /// process that had its PID when it opened.
     pub owner: Owner,
-    /// Flow-open timestamp, in Unix epoch milliseconds.
-    pub open_ts: u64,
+    /// When it opened.
+    pub opened: Timestamp,
     /// Per-socket identity, when the platform exposed one for this observation.
     ///
     /// Absent is common and never means "different socket": UDP on Windows, inferred opens,

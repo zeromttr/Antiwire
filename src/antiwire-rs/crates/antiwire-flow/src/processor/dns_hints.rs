@@ -76,7 +76,7 @@ impl FlowProcessor {
             shared_with,
             &query,
             addresses,
-            observed_at.unix_ms,
+            netmetrics::counting_sleep(observed_at.at),
             ttl_ms,
         );
         // The hint is now where a lookup reads it. The connections it may

@@ -309,7 +309,7 @@ fn attributed_bytes_upgrade_inferred_flow() {
     assert_eq!(outcome.key, key(1));
     let flow = table.get(&key(1)).expect("flow");
     assert_eq!(flow.meta.owner, pid_only(42));
-    assert_eq!(flow.meta.open_ts, 10);
+    assert_eq!(flow.meta.opened, moment(10));
     assert_eq!(table.entries.len(), 1);
 }
 
