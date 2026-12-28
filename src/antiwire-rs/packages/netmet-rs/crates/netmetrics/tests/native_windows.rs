@@ -4,6 +4,7 @@
 //! Elevated Windows ETW integration coverage.
 
 use netmetrics::{Collector, DegradeReason, FlowEvent, FlowKey, Protocol};
+use netmetrics_core::test_support::names_owner;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
@@ -167,9 +168,7 @@ fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
     let events = events.lock().expect("events");
     assert_native_etw(&events);
     assert!(
-        events.iter().any(
-            |event| matches!(event, FlowEvent::Opened(key, meta) if *key == expected && meta.owner.pid() == Some(std::process::id()))
-        ),
+        names_owner(&events, expected, std::process::id()),
         "missing attributed TCP open for {expected:?}: {events:#?}"
     );
     let sent = sent_bytes(&events, &expected);

@@ -40,7 +40,7 @@ fn pid_only(pid: u32) -> Owner {
 
 /// Names `pid`'s flows in `table` again, for a process table that holds `process` as
 /// `pid`'s process, or nothing.
-fn update(table: &mut FlowTable, pid: u32, process: Option<&ProcessIdentity>) -> Vec<FlowRecord> {
+fn update(table: &mut FlowTable, pid: u32, process: Option<&ProcessIdentity>) -> Vec<FlowKey> {
     let mut processes = ProcessTable::new(4);
     if let Some(identity) = process {
         processes.start(ProcessInfo {
@@ -110,13 +110,7 @@ fn process_identity_can_arrive_after_flow_open() {
     );
     let identity = program("/bin/example", "example", 5);
     let updated = update(&mut table, 42, Some(&identity));
-    assert_eq!(
-        updated,
-        [FlowRecord {
-            key: key(1),
-            meta: table.get(&key(1)).expect("flow").meta,
-        }]
-    );
+    assert_eq!(updated, [key(1)]);
     assert_eq!(owner(&table, key(1)), running(42, &identity));
 }
 

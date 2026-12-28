@@ -1,29 +1,22 @@
 //! Flow lifecycle: event intake, the receive loop, open/byte/close handling, and the supervised task.
 
 use super::FlowTracker;
-use super::attribution::{
-    attributable_process_start_ts, closed_owner_kind, program_key, should_upgrade_cookie,
-    takes_owner,
-};
+use super::attribution::{closed_owner_kind, program_key};
 use super::persistence::Leaves;
 use super::{
     ActiveFlow, ByteSaves, CLOSED_APP_BYTES_CAP, FlowOwner, NameLookup, RECEIVE_BATCH_LIMIT,
 };
 use crate::app_resolver::ResolvedApplication;
 use crate::history::FlowStore;
-use crate::processor::{FlowProcessor, ReportedOwner};
+use crate::processor::{FlowProcessor, owner_pid};
 use crate::timestamps::from_unix_ms;
 use antiwire_events::CollectorHealth;
-use antiwire_policy::{AppIdentity, AppKind};
 use antiwire_tuning::{
-    FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_BYTE_SAVE_INTERVAL, FLOW_FLUSH_INTERVAL,
-    FLOW_MAINTENANCE_INTERVAL, FLOW_OPEN_TIME_MAX_AGE,
+    FLOW_BYTE_SAVE_INTERVAL, FLOW_FLUSH_INTERVAL, FLOW_OPEN_TIME_MAX_AGE, FLOW_TELEMETRY_INTERVAL,
 };
 use futures_util::FutureExt;
 use netmetrics::counting_sleep;
-use netmetrics_core::{
-    ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, SocketCookie, Timestamp, UnknownCause,
-};
+use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, Timestamp};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -37,9 +30,10 @@ impl<S: FlowStore> FlowTracker<S> {
     pub fn handle_event(&self, event: &FlowEvent) {
         match event {
             FlowEvent::Opened(key, meta) => self.on_opened(*key, meta),
+            FlowEvent::OwnerChanged(key, owner) => self.on_owner_changed(*key, owner),
             FlowEvent::Bytes(key, delta) => self.on_bytes(*key, *delta),
             FlowEvent::Finishing(key) => self.on_finishing(*key),
-            FlowEvent::Closed(key, meta) => self.on_closed(*key, meta),
+            FlowEvent::Closed(key) => self.on_closed(*key),
             FlowEvent::Degraded { reason } => self.on_degraded(reason),
             FlowEvent::Restored { source } => self.on_restored(source),
             _ => {}
@@ -50,13 +44,13 @@ impl<S: FlowStore> FlowTracker<S> {
     /// periodic timer, and all there is once the channel has closed.
     ///
     /// Each unit of work runs on the blocking pool: an application seen for the first time
-    /// is written to the store, and the idle sweep reads the socket table.
+    /// is written to the store.
     pub async fn run(self: &Arc<Self>, mut rx: mpsc::Receiver<FlowEvent>)
     where
         S: 'static,
     {
-        let mut maintenance = tokio_time::interval(FLOW_MAINTENANCE_INTERVAL);
-        maintenance.set_missed_tick_behavior(tokio_time::MissedTickBehavior::Skip);
+        let mut telemetry = tokio_time::interval(FLOW_TELEMETRY_INTERVAL);
+        telemetry.set_missed_tick_behavior(tokio_time::MissedTickBehavior::Skip);
         let mut db_flush = tokio_time::interval(FLOW_FLUSH_INTERVAL);
         db_flush.set_missed_tick_behavior(tokio_time::MissedTickBehavior::Skip);
         let mut byte_save_due = TokioInstant::now();
@@ -80,9 +74,7 @@ impl<S: FlowStore> FlowTracker<S> {
                         .offload_blocking(move |tracker| {
                             let mut batch = batch;
                             for event in batch.drain(..) {
-                                if let Some(processor) = &tracker.processor {
-                                    processor.handle_event(&event);
-                                }
+                                tracker.processor.handle_event(&event);
                                 tracker.handle_event(&event);
                             }
                             batch
@@ -105,10 +97,7 @@ impl<S: FlowStore> FlowTracker<S> {
                     self.offload_blocking(move |tracker| tracker.save_active_flows(leaves))
                         .await;
                 }
-                _ = maintenance.tick() => {
-                    self.offload_blocking(FlowTracker::evict_idle).await;
-                    self.log_identity_telemetry();
-                }
+                _ = telemetry.tick() => self.log_identity_telemetry(),
             }
         }
 
@@ -117,113 +106,56 @@ impl<S: FlowStore> FlowTracker<S> {
     }
 
     pub(super) fn on_opened(&self, key: FlowKey, meta: &FlowMeta) {
-        let owner_pid = ReportedOwner::of(&meta.owner).pid;
-        let (ResolvedApplication { app_id, app, .. }, incoming_start_ts) =
-            self.incoming_application(&key, meta);
-        let process_started = self.process_started(meta, incoming_start_ts);
-        // A contradicting cookie proves the tuple was recycled onto a different socket. Close
-        // the previous flow first so the two never share byte totals or attribution.
-        let superseded = self.take_superseded_flow(&key, meta.cookie);
-        if superseded.is_none() {
-            let mut active = self.active.lock();
-            if let Some(flow) = active.get_mut(&key) {
-                // netmet names an open flow again when it learns its owner better, so
-                // the flow takes the owner this open names.
-                if takes_owner(flow.pid, owner_pid) {
-                    flow.pid = owner_pid;
-                    flow.process_start_ts = incoming_start_ts;
-                    flow.process_started = process_started;
-                    flow.app_id = app_id;
-                    flow.app = app;
-                }
-                if should_upgrade_cookie(flow.cookie, meta.cookie) {
-                    flow.cookie = meta.cookie;
-                }
-                flow.touch();
-                return;
-            }
-        }
-
-        self.evicted_owners.lock().remove(&key);
-        let owner = FlowOwner {
-            pid: owner_pid,
-            process_start_ts: incoming_start_ts,
-            process_started,
-            app_id,
-            app,
-            cookie: meta.cookie,
+        let opened = Timestamp {
+            at: counting_sleep(meta.opened.at),
+            ..meta.opened
         };
-        self.track(key, owner, meta.opened);
-        if let Some(superseded) = superseded {
-            self.finalize_and_queue_log(key, superseded);
-        }
-    }
-
-    /// Tracks a flow owned by `owner`, which opened at `opened`, evicting the one idle
-    /// longest when no more can be tracked.
-    fn track(&self, key: FlowKey, owner: FlowOwner, opened: Timestamp) {
-        let (now, heard_at) = (OffsetDateTime::now_utc(), Instant::now());
-        let evicted = {
-            let mut active = self.active.lock();
-            if active.len() < FLOW_ACTIVE_FLOWS_HARD_CAP {
-                None
-            } else {
-                let oldest = active
-                    .iter()
-                    .min_by_key(|(_, flow)| flow.active_at)
-                    .map(|(key, _)| *key);
-                oldest.and_then(|key| active.remove(&key).map(|flow| (key, flow)))
-            }
-        };
+        let owner = self.flow_owner(&key, &meta.owner, opened);
+        let now = OffsetDateTime::now_utc();
         let flow = ActiveFlow {
             row: self.store.reserve_row(),
-            app_id: owner.app_id,
-            app: owner.app,
-            pid: owner.pid,
+            persisted_app_id: owner.app_id,
+            owner,
             bytes_sent: 0,
             bytes_received: 0,
             persisted_sent: 0,
             persisted_received: 0,
             byte_saves: ByteSaves::default(),
             db_row_created: false,
-            persisted_app_id: owner.app_id,
             persisted_domain: antiwire_store::RemoteName::default(),
             geo: None,
             name_lookup: NameLookup::default(),
             traffic_template: None,
-            cookie: owner.cookie,
-            process_start_ts: owner.process_start_ts,
-            process_started: owner.process_started,
-            open_at: counting_sleep(opened.at),
+            opened,
             finishing: false,
+            heard_at: Instant::now(),
             opened_at: opened_at(opened, now),
-            heard_at,
             last_seen: now,
-            active_at: heard_at,
         };
         self.active.lock().insert(key, flow);
-        if let Some((evicted_key, evicted)) = evicted {
-            self.evict(evicted_key, evicted);
+    }
+
+    /// The flow is this owner's from here on, which netmet knows better than the one before.
+    fn on_owner_changed(&self, key: FlowKey, owner: &Owner) {
+        let Some(opened) = self.active.lock().get(&key).map(|flow| flow.opened) else {
+            return;
+        };
+        // Naming the application can write to the store, so the flows are not locked for it.
+        let owner = self.flow_owner(&key, owner, opened);
+        if let Some(flow) = self.active.lock().get_mut(&key) {
+            flow.owner = owner;
         }
     }
 
-    /// Ends the record of a flow that is no longer tracked though netmet still has it open,
-    /// and keeps its owner, if it has one, for the record of what it carries later.
-    pub(super) fn evict(&self, key: FlowKey, flow: ActiveFlow) {
-        if !flow.app.is_unknown() {
-            let owner = FlowOwner {
-                pid: flow.pid,
-                process_start_ts: flow.process_start_ts,
-                process_started: flow.process_started,
-                app_id: flow.app_id,
-                app: flow.app.clone(),
-                cookie: flow.cookie,
-            };
-            self.evicted_owners
-                .lock()
-                .insert(key, owner, Instant::now());
+    /// Who `owner` is, for the flow at `key`, which opened at `opened`.
+    fn flow_owner(&self, key: &FlowKey, owner: &Owner, opened: Timestamp) -> FlowOwner {
+        let ResolvedApplication { app_id, app } = self.processor.resolve_flow_app(key, owner);
+        FlowOwner {
+            pid: owner_pid(owner),
+            process_started: self.processor.process_started(owner, opened),
+            app_id,
+            app,
         }
-        self.finalize_and_queue_log(key, flow);
     }
 
     pub(super) fn byte_template(
@@ -231,18 +163,21 @@ impl<S: FlowStore> FlowTracker<S> {
         flow: &mut ActiveFlow,
         key: &FlowKey,
     ) -> Option<Arc<antiwire_events::TrafficEvent>> {
-        self.processor.as_ref().filter(|p| p.wants_byte_updates())?;
-        let matching = flow.traffic_template.as_ref().is_some_and(|template| {
-            template.app_name == flow.app.name && template.app_path == flow.app.path
-        });
+        if !self.processor.wants_byte_updates() {
+            return None;
+        }
+        let app = &flow.owner.app;
+        let matching = flow
+            .traffic_template
+            .as_ref()
+            .is_some_and(|template| template.app_name == app.name && template.app_path == app.path);
         if !matching {
-            flow.traffic_template = Some(FlowProcessor::byte_update_template(key, &flow.app));
+            flow.traffic_template = Some(FlowProcessor::byte_update_template(key, app));
         }
         flow.traffic_template.clone()
     }
 
     pub(super) fn on_bytes(&self, key: FlowKey, delta: ByteDelta) {
-        self.ensure_active_flow(key);
         let (now, template) = {
             let mut active = self.active.lock();
             let Some(flow) = active.get_mut(&key) else {
@@ -255,12 +190,11 @@ impl<S: FlowStore> FlowTracker<S> {
             (flow.last_seen, self.byte_template(flow, &key))
         };
         // Publishing and protobuf construction never hold the active-flow mutex.
-        if let Some(processor) = &self.processor {
-            if let Some(template) = template {
-                processor.publish_byte_update_shared(&delta, template, now);
-            } else {
-                processor.record_byte_delta(&delta);
-            }
+        if let Some(template) = template {
+            self.processor
+                .publish_byte_update_shared(&delta, template, now);
+        } else {
+            self.processor.record_byte_delta(&delta);
         }
     }
 
@@ -269,7 +203,7 @@ impl<S: FlowStore> FlowTracker<S> {
         if flow.bytes_sent == 0 && flow.bytes_received == 0 {
             return;
         }
-        let Some(key) = program_key(&flow.app) else {
+        let Some(key) = program_key(&flow.owner.app) else {
             return;
         };
         let mut closed = self.closed_app_bytes.lock();
@@ -281,48 +215,6 @@ impl<S: FlowStore> FlowTracker<S> {
         entry.1 = entry.1.saturating_add(flow.bytes_received);
     }
 
-    /// Removes the active flow at `key` when `cookie` proves it is a different socket.
-    ///
-    /// Mirrors [`netmetrics_core::FlowTable`]: an absent cookie on either side is never a
-    /// mismatch, so a backend that cannot resolve one can never split a flow.
-    fn take_superseded_flow(
-        &self,
-        key: &FlowKey,
-        cookie: Option<SocketCookie>,
-    ) -> Option<ActiveFlow> {
-        let incoming = cookie?;
-        let mut active = self.active.lock();
-        let stored = active.get(key)?.cookie?;
-        if !stored.contradicts(incoming) {
-            return None;
-        }
-        active.remove(key)
-    }
-
-    /// Opens a flow on first byte when the open event was missed or reordered, or, under the
-    /// owner it had, when the flow was evicted.
-    fn ensure_active_flow(&self, key: FlowKey) {
-        if self.active.lock().contains_key(&key) {
-            return;
-        }
-        let evicted = self.evicted_owners.lock().remove(&key);
-        if let Some(owner) = evicted {
-            self.track(key, owner, Timestamp::now());
-            return;
-        }
-        self.inferred_opens.fetch_add(1, Ordering::Relaxed);
-        // An inferred open has no cookie: absent is the only honest value here, and it also
-        // guarantees this path can never look like a socket change.
-        self.on_opened(
-            key,
-            &FlowMeta {
-                owner: Owner::Unknown(UnknownCause::NoSource),
-                opened: Timestamp::now(),
-                cookie: None,
-            },
-        );
-    }
-
     /// The flow's connection is no longer established. It stays tracked, and what it
     /// still carries is added to it, until it closes.
     fn on_finishing(&self, key: FlowKey) {
@@ -331,99 +223,17 @@ impl<S: FlowStore> FlowTracker<S> {
         }
     }
 
-    pub(super) fn on_closed(&self, key: FlowKey, meta: &FlowMeta) {
-        let Some(flow) = self.active.lock().remove(&key) else {
-            self.evicted_owners.lock().remove(&key);
+    /// Hands over the last of a flow that has ended.
+    pub(super) fn on_closed(&self, key: FlowKey) {
+        let Some(mut flow) = self.active.lock().remove(&key) else {
             return;
         };
-        let flow = self.take_closing_owner(flow, &key, meta);
-        self.finalize_and_queue_log(key, flow);
-    }
-
-    /// Finalizes a completed flow and queues its connection log.
-    pub(super) fn finalize_and_queue_log(&self, key: FlowKey, mut flow: ActiveFlow) {
         self.record_closed_bytes(&flow);
         // The close was observed now: stamp it so the final delta and the close
         // time both reflect the end of the connection, not its last bytes.
         flow.touch();
-        self.closed_owners[closed_owner_kind(flow.app.kind)].fetch_add(1, Ordering::Relaxed);
+        self.closed_owners[closed_owner_kind(flow.owner.app.kind)].fetch_add(1, Ordering::Relaxed);
         self.save_closed_flow(key, &flow);
-    }
-
-    /// The application `meta` names for the flow at `key`, and the creation time of its
-    /// process when known.
-    fn incoming_application(
-        &self,
-        key: &FlowKey,
-        meta: &FlowMeta,
-    ) -> (ResolvedApplication, Option<u64>) {
-        let owner_pid = ReportedOwner::of(&meta.owner).pid;
-        let application = self.processor.as_ref().map_or_else(
-            || ResolvedApplication {
-                app_id: i32::try_from(owner_pid).unwrap_or(0),
-                app: if owner_pid == 0 {
-                    AppIdentity::no_owner()
-                } else {
-                    AppIdentity::name_only("")
-                },
-                start_ts: 0,
-            },
-            |processor| processor.resolve_flow_app(key, meta),
-        );
-        let start_ts = application.start_ts;
-        let resolved_start_ts = (owner_pid > 0 && start_ts > 0).then_some(start_ts);
-        (
-            application,
-            attributable_process_start_ts(meta).or(resolved_start_ts),
-        )
-    }
-
-    /// When the process `meta` names, which netmet dates `start_ts`, started, as DNS hints
-    /// are stamped: as netmet reported it, or else by that date.
-    fn process_started(&self, meta: &FlowMeta, start_ts: Option<u64>) -> Option<Instant> {
-        let start_ts = start_ts?;
-        let pid = ReportedOwner::of(&meta.owner).pid;
-        self.processor
-            .as_ref()
-            .and_then(|processor| processor.process_start(pid, start_ts))
-            .map(counting_sleep)
-            .or_else(|| {
-                // The dates count the time slept in between.
-                let opened = Timestamp {
-                    at: counting_sleep(meta.opened.at),
-                    ..meta.opened
-                };
-                opened.back_to(start_ts)
-            })
-    }
-
-    /// Gives the flow the owner its close names: netmet closes a flow with the owner it
-    /// ended with. A close that repeats the process the flow is named for is not resolved
-    /// again.
-    pub(super) fn take_closing_owner(
-        &self,
-        mut flow: ActiveFlow,
-        key: &FlowKey,
-        meta: &FlowMeta,
-    ) -> ActiveFlow {
-        let owner_pid = ReportedOwner::of(&meta.owner).pid;
-        if !takes_owner(flow.pid, owner_pid) {
-            return flow;
-        }
-        let named = flow.app_id > 0 && matches!(flow.app.kind, AppKind::Program | AppKind::System);
-        if named
-            && flow.pid == owner_pid
-            && flow.process_start_ts == attributable_process_start_ts(meta)
-        {
-            return flow;
-        }
-        let (application, start_ts) = self.incoming_application(key, meta);
-        flow.pid = owner_pid;
-        flow.process_start_ts = start_ts;
-        flow.process_started = self.process_started(meta, start_ts);
-        flow.app_id = application.app_id;
-        flow.app = application.app;
-        flow
     }
 }
 
@@ -504,11 +314,10 @@ impl<S: FlowStore + 'static> FlowTracker<S> {
 
     /// Runs one unit of blocking tracker work on the blocking pool.
     ///
-    /// Naming a flow can write `SQLite` or ask the system, and the idle sweep can read the
-    /// host's whole TCP socket table; running either inline parks an async runtime worker
-    /// for the duration. [`Self::run`] awaits each unit before it starts the next, and each
-    /// holds `unit` against [`Self::save_unsaved`], so the tracker's state has one
-    /// writer.
+    /// Naming a flow can write `SQLite` or ask the system; running that inline parks an async
+    /// runtime worker for the duration. [`Self::run`] awaits each unit before it starts the
+    /// next, and each holds `unit` against [`Self::save_unsaved`], so the tracker's state has
+    /// one writer.
     ///
     /// A panic in the work is logged and yields `None`, so one bad event costs that
     /// unit of work instead of stopping connection logging.

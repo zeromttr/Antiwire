@@ -141,7 +141,7 @@ pub(crate) fn assemble_daemon_context(
         settings.notify_threat_detected,
     );
     let flow_tracker = Arc::new(
-        FlowTracker::with_processor(history.clone(), Some(Arc::clone(&flow_processor)))
+        FlowTracker::new(history.clone(), Arc::clone(&flow_processor))
             .with_collector_health(Arc::clone(&collector_health)),
     );
     let dns_interceptor = Arc::new(antiwire_dns::DnsInterceptorSlot::new());

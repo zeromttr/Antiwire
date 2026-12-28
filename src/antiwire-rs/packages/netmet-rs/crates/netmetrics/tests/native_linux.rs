@@ -6,6 +6,7 @@ use netmetrics::{
     ByteDelta, Collector, CollectorBuilder, DegradeReason, FlowEvent, FlowKey, LocalEndpoint,
     Protocol, endpoint_owner,
 };
+use netmetrics_core::test_support::{names_owner, owner_told};
 use socket2::SockRef;
 use std::collections::BTreeSet;
 use std::fs;
@@ -187,7 +188,7 @@ fn reported_keys(events: &[FlowEvent], connection: FlowKey) -> BTreeSet<FlowKey>
     events
         .iter()
         .filter_map(|event| match event {
-            FlowEvent::Opened(key, _) | FlowEvent::Bytes(key, _) | FlowEvent::Closed(key, _) => {
+            FlowEvent::Opened(key, _) | FlowEvent::Bytes(key, _) | FlowEvent::Closed(key) => {
                 Some(*key)
             }
             _ => None,
@@ -262,9 +263,7 @@ fn elevated_a_dual_stack_connection_is_one_ipv4_flow_per_end() {
     let pid = std::process::id();
     for end in [connection, accepted] {
         assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, FlowEvent::Opened(key, meta) if *key == end && meta.owner.pid() == Some(pid))),
+            names_owner(&events, end, pid),
             "{end:?} was not attributed to this process: {events:#?}"
         );
     }
@@ -607,14 +606,13 @@ fn finished_connection() -> FlowKey {
     }
 }
 
-/// The owners `events` report opening `wanted` with, one per open.
+/// The processes `events` name as the owner of `wanted`, one for each time they do.
 fn opened_by(events: &[FlowEvent], wanted: FlowKey) -> Vec<u32> {
     events
         .iter()
-        .filter_map(|event| match event {
-            FlowEvent::Opened(key, meta) if *key == wanted => meta.owner.pid(),
-            _ => None,
-        })
+        .filter_map(owner_told)
+        .filter(|(key, _)| *key == wanted)
+        .filter_map(|(_, owner)| owner.pid())
         .collect()
 }
 
@@ -706,7 +704,7 @@ fn close_positions(events: &[FlowEvent], key: FlowKey) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(position, event)| {
-            matches!(event, FlowEvent::Closed(closed, _) if *closed == key).then_some(position)
+            matches!(event, FlowEvent::Closed(closed) if *closed == key).then_some(position)
         })
         .collect()
 }
@@ -814,11 +812,7 @@ fn elevated_ebpf_that_cannot_start_falls_back_and_takes_over() {
         sharer: 0,
     };
     let pid = std::process::id();
-    let listed_by_procfs = |events: &[FlowEvent]| {
-        events.iter().any(|event| {
-            matches!(event, FlowEvent::Opened(key, meta) if *key == listed && meta.owner.pid() == Some(pid))
-        })
-    };
+    let listed_by_procfs = |events: &[FlowEvent]| names_owner(events, listed, pid);
     wait_until(WAIT, || listed_by_procfs(&events.lock().expect("events")));
     {
         let events = events.lock().expect("events");

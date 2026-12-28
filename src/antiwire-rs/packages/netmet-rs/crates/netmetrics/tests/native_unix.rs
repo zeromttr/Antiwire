@@ -5,10 +5,8 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use netmetrics::{
-    Collector, CookieSource, DegradeReason, FlowEvent, FlowKey, Protocol, endpoint_owner,
-};
-use netmetrics_core::test_support::{dns_message, dns_over_tcp};
+use netmetrics::{Collector, DegradeReason, FlowEvent, FlowKey, Protocol, endpoint_owner};
+use netmetrics_core::test_support::{dns_message, dns_over_tcp, names_owner};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::process::Command;
@@ -17,12 +15,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod common;
-
-/// Where a flow's cookie comes from when the kernel supplies it.
-#[cfg(target_os = "linux")]
-const KERNEL_COOKIE: CookieSource = CookieSource::LinuxSockCookie;
-#[cfg(target_os = "macos")]
-const KERNEL_COOKIE: CookieSource = CookieSource::MacosFlowId;
 
 /// Names the address a child of this test binary sends one datagram to.
 const DATAGRAM_TARGET: &str = "NETMETRICS_TEST_DATAGRAM_TARGET";
@@ -122,11 +114,11 @@ fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
-/// The collector names who owns a TCP connection, and which socket it is, when the
-/// connection is made. Neither end ever sends a byte of data.
+/// The collector names who owns a TCP connection when the connection is made. Neither end
+/// ever sends a byte of data.
 #[test]
 #[ignore = "requires root with working eBPF on Linux or NETMETRICS_PKTAP_INTERFACE on macOS"]
-fn elevated_a_connection_is_owned_and_identified_before_it_carries_data() {
+fn elevated_a_connection_is_owned_before_it_carries_data() {
     let session = Session::start(false);
     let listener = TcpListener::bind(loopback(0)).expect("listen");
     let server = listener.local_addr().expect("server address");
@@ -135,35 +127,19 @@ fn elevated_a_connection_is_owned_and_identified_before_it_carries_data() {
     let client = client.local_addr().expect("client address");
     let pid = std::process::id();
 
-    // The flow as either end sees it: `(local port, remote port)`.
-    let owned = |local: u16, remote: u16, cookie: Option<CookieSource>| {
-        session.wait_for(|events| {
-            events.iter().find_map(|event| match event {
-                FlowEvent::Opened(key, meta)
-                    if key.protocol == Protocol::Tcp
-                        && key.local_port == local
-                        && key.remote_port == remote
-                        && meta.owner.pid() == Some(pid)
-                        && cookie.is_none_or(|source| {
-                            meta.cookie.is_some_and(|cookie| cookie.source == source)
-                        }) =>
-                {
-                    Some(())
-                }
-                _ => None,
-            })
-        })
-    };
-    assert!(
-        owned(client.port(), server.port(), Some(KERNEL_COOKIE)).is_some(),
-        "the connecting end was not attributed to this process with a kernel cookie: {:#?}",
-        session.account()
-    );
-    assert!(
-        owned(server.port(), client.port(), None).is_some(),
-        "the accepting end was not attributed to this process: {:#?}",
-        session.account()
-    );
+    for (end, local, remote) in [
+        ("connecting", client, server),
+        ("accepting", server, client),
+    ] {
+        let flow = tcp_flow(local, remote);
+        assert!(
+            session
+                .wait_for(|events| names_owner(events, flow, pid).then_some(()))
+                .is_some(),
+            "the {end} end was not attributed to this process: {:#?}",
+            session.account()
+        );
+    }
     session.assert_available("cookie");
     session.assert_available("owner");
 }
@@ -195,7 +171,7 @@ fn closed_positions(events: &[FlowEvent], key: FlowKey) -> Vec<usize> {
     events
         .iter()
         .enumerate()
-        .filter(|(_, event)| matches!(event, FlowEvent::Closed(closed, _) if *closed == key))
+        .filter(|(_, event)| matches!(event, FlowEvent::Closed(closed) if *closed == key))
         .map(|(position, _)| position)
         .collect()
 }
@@ -390,7 +366,7 @@ fn elevated_a_refused_connection_is_never_a_flow() {
         .iter()
         .filter(|event| match event {
             FlowEvent::Opened(key, _)
-            | FlowEvent::Closed(key, _)
+            | FlowEvent::Closed(key)
             | FlowEvent::Bytes(key, _)
             | FlowEvent::Finishing(key) => names_attempt(key),
             _ => false,

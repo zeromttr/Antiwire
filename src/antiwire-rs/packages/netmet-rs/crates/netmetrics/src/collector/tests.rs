@@ -2,7 +2,7 @@ use super::engine::Engine;
 use super::supervisor::{Next, Observation, Schedule};
 use super::worker::{Chunker, Worker};
 use super::*;
-use netmetrics_core::test_support::moment;
+use netmetrics_core::test_support::{moment, owner_told};
 use netmetrics_core::{
     ByteDelta, ClosedUdpSocket, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent,
     DnsQueryObservation, FlowKey, FlowMeta, Owner, ProcessIdentity, ProcessInfo, Protocol,
@@ -11,6 +11,7 @@ use netmetrics_core::{
 use netmetrics_sys::{
     BackendConfig, BackendError, BackendErrorKind, BackendEvent, EventSink, MAX_FLOWS,
 };
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver};
@@ -351,7 +352,7 @@ fn loopback_events_are_filtered() {
         events.contains(&FlowEvent::Finishing(key))
             && events
                 .iter()
-                .any(|event| matches!(event, FlowEvent::Closed(closed, _) if *closed == key)),
+                .any(|event| matches!(event, FlowEvent::Closed(closed) if *closed == key)),
         "a kept loopback flow is reported finishing and closed: {events:?}"
     );
 }
@@ -465,7 +466,7 @@ fn a_dual_stack_sockets_records_reach_one_ipv4_flow() {
     let keys: std::collections::BTreeSet<_> = events
         .iter()
         .filter_map(|event| match event {
-            FlowEvent::Opened(key, _) | FlowEvent::Bytes(key, _) | FlowEvent::Closed(key, _) => {
+            FlowEvent::Opened(key, _) | FlowEvent::Bytes(key, _) | FlowEvent::Closed(key) => {
                 Some(*key)
             }
             _ => None,
@@ -501,7 +502,7 @@ fn a_dual_stack_sockets_records_reach_one_ipv4_flow() {
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, FlowEvent::Closed(key, _) if *key == udp)),
+            .any(|event| matches!(event, FlowEvent::Closed(key) if *key == udp)),
         "the `::` bind closing ends its IPv4 flow: {events:?}"
     );
 }
@@ -1014,13 +1015,16 @@ enum Step {
     Behind(u64, u64),
     /// Maintenance runs at this time, with this many native events dropped so far.
     Maintenance(u64, u64),
+    /// The flows are looked through for idle ones at this time, when the socket table lists
+    /// these TCP connections, or cannot be read.
+    IdleSweep(u64, Option<Vec<FlowKey>>),
     /// The backend generation ended.
     BackendEnded,
     /// The collector stops.
     Stop,
 }
 
-use Step::{BackendEnded, Behind, Event, Maintenance, Stop, Timer};
+use Step::{BackendEnded, Behind, Event, IdleSweep, Maintenance, Stop, Timer};
 
 /// Runs `steps` through an engine with the default configuration and returns what it
 /// published, in order.
@@ -1038,11 +1042,11 @@ fn trace_held(steps: Vec<Step>) -> Vec<FlowEvent> {
     trace_held_counted(steps).0
 }
 
-/// The flows `events` publishes as opened, in order.
-fn opened_in(events: &[FlowEvent]) -> Vec<FlowEvent> {
+/// What `events` says of who owns each flow, in order: that it opened, and each change since.
+fn owners_in(events: &[FlowEvent]) -> Vec<FlowEvent> {
     events
         .iter()
-        .filter(|event| matches!(event, FlowEvent::Opened(..)))
+        .filter(|event| owner_told(event).is_some())
         .cloned()
         .collect()
 }
@@ -1108,13 +1112,50 @@ fn run_steps(mut engine: Engine, steps: Vec<Step>) -> Vec<FlowEvent> {
             Timer(ms) => engine.on_timer(at(ms), at(ms), &mut out),
             Behind(ms, applied) => engine.on_timer(at(ms), at(applied), &mut out),
             Maintenance(ms, dropped) => engine.on_maintenance(at(ms), || dropped, &mut out),
+            IdleSweep(ms, listed) => {
+                if engine.close_idle_udp(at(ms), &mut out)
+                    && let Some(listed) = listed
+                {
+                    engine.close_idle_tcp(at(ms), |key| listed.contains(key), &mut out);
+                }
+            }
             BackendEnded => {
                 engine.end_generation(&mut out);
             }
             Stop => engine.flush_pending(&mut out),
         }
     }
+    check_flow_order(&out);
     out
+}
+
+/// What [`FlowEvent`] promises of the events of each flow: it opens once, changes owner only
+/// while it is open and only to another, and closes once, with nothing said of it before or
+/// after.
+fn check_flow_order(events: &[FlowEvent]) {
+    let mut open: HashMap<FlowKey, &Owner> = HashMap::new();
+    for event in events {
+        match event {
+            FlowEvent::Opened(key, meta) => {
+                assert_eq!(
+                    open.insert(*key, &meta.owner),
+                    None,
+                    "opened twice: {event:?}"
+                );
+            }
+            FlowEvent::OwnerChanged(key, owner) => {
+                let before = open.insert(*key, owner);
+                assert!(before.is_some_and(|before| before != owner), "{event:?}");
+            }
+            FlowEvent::Bytes(key, _) | FlowEvent::Finishing(key) => {
+                assert!(open.contains_key(key), "not open: {event:?}");
+            }
+            FlowEvent::Closed(key) => {
+                assert!(open.remove(key).is_some(), "not open: {event:?}");
+            }
+            _ => {}
+        }
+    }
 }
 
 /// One of more distinct flows than one port number can tell apart.
@@ -1141,7 +1182,6 @@ fn meta(pid: u32, opened: u64) -> FlowMeta {
     FlowMeta {
         owner,
         opened: moment(opened),
-        cookie: None,
     }
 }
 
@@ -1192,7 +1232,7 @@ fn a_flow_delivered_long_after_its_process_stopped_is_named_for_it() {
         Event(0, opened(key, 2_000)),
     ]);
     assert_eq!(
-        opened_in(&events),
+        owners_in(&events),
         [FlowEvent::Opened(key, named(42, identity(1_000), 2_000))]
     );
 }
@@ -1248,7 +1288,7 @@ fn a_flow_is_attributed_and_its_bytes_coalesce_until_it_closes() {
             announced(42, identity(1_000)),
             FlowEvent::Opened(key, flow.clone()),
             FlowEvent::Bytes(key, delta(15, 7)),
-            FlowEvent::Closed(key, flow),
+            FlowEvent::Closed(key),
         ]
     );
     assert!(netmetrics_core::ATTRIBUTION.snapshot().flows_process > closed_named);
@@ -1270,7 +1310,7 @@ fn bytes_wait_for_their_interval_and_flush_before_the_close() {
         [
             FlowEvent::Opened(key, meta(42, 1)),
             FlowEvent::Bytes(key, delta(8, 10)),
-            FlowEvent::Closed(key, meta(42, 1)),
+            FlowEvent::Closed(key),
         ]
     );
 }
@@ -1310,7 +1350,7 @@ fn a_multicast_datagram_is_received_by_its_listener_and_not_by_its_sender() {
                 (key.reverse(), LISTENER, delta(0, 680)),
             ] {
                 assert_eq!(
-                    opened_in(&events)
+                    owners_in(&events)
                         .into_iter()
                         .filter(|event| matches!(event, FlowEvent::Opened(at, _) if *at == flow))
                         .collect::<Vec<_>>(),
@@ -1330,15 +1370,12 @@ fn a_multicast_datagram_is_received_by_its_listener_and_not_by_its_sender() {
     }
 }
 
-/// The Windows sequence: ETW opens the flow with no identity, the owner-module poller
-/// supplies the cookie one interval later, and traffic spans both.
+/// The Windows sequence: ETW opens the flow with no socket identity, the owner-module poller
+/// supplies the cookie one interval later, and traffic spans both. It is one flow, and there
+/// is nothing about it to tell.
 #[test]
-fn cookie_enrichment_republishes_the_flow_and_keeps_its_bytes() {
+fn a_cookie_learned_later_publishes_nothing_and_keeps_the_flows_bytes() {
     let key = test_key(false, 50_010);
-    let enriched = FlowMeta {
-        cookie: Some(windows_cookie(777)),
-        ..meta(42, 1)
-    };
     assert_eq!(
         trace(vec![
             Event(0, opened(key, 1)),
@@ -1358,9 +1395,8 @@ fn cookie_enrichment_republishes_the_flow_and_keeps_its_bytes() {
         ]),
         [
             FlowEvent::Opened(key, meta(42, 1)),
-            FlowEvent::Opened(key, enriched.clone()),
             FlowEvent::Bytes(key, delta(15, 27)),
-            FlowEvent::Closed(key, enriched),
+            FlowEvent::Closed(key),
         ]
     );
 }
@@ -1402,17 +1438,13 @@ fn a_cookie_that_gives_a_flow_its_owner_names_the_owners_process() {
             ),
             Stop,
         ]);
-        let latest = events.iter().rev().find_map(|event| match event {
-            FlowEvent::Opened(opened, meta) if *opened == key => Some(meta),
-            _ => None,
-        });
-        let latest = latest.expect("the flow was published");
+        let latest = events.iter().rev().find_map(owner_told);
         let expected = if expected == 42 {
             named(42, identity(1_000), 1_100).owner
         } else {
             meta(expected, 1_100).owner
         };
-        assert_eq!(latest.owner, expected, "first owned by {first}");
+        assert_eq!(latest, Some((key, &expected)), "first owned by {first}");
     }
 }
 
@@ -1481,23 +1513,18 @@ fn the_far_end_of_a_loopback_connection_never_takes_this_end() {
             Stop,
         ],
     );
-    for event in &events {
-        if let FlowEvent::Opened(at, meta) | FlowEvent::Closed(at, meta) = event
-            && *at == key
-        {
-            assert_eq!(meta.owner.pid(), Some(client), "{events:#?}");
-        }
-    }
-    assert!(
-        events.contains(&FlowEvent::Closed(
-            key,
-            FlowMeta {
-                cookie: Some(linux_cookie(1)),
-                ..named(client, identity(950), 1_336)
-            }
-        )),
+    let owners: Vec<_> = events
+        .iter()
+        .filter_map(owner_told)
+        .filter(|(at, _)| *at == key)
+        .map(|(_, owner)| owner)
+        .collect();
+    assert_eq!(
+        owners,
+        [&named(client, identity(950), 1_336).owner],
         "{events:#?}"
     );
+    assert!(events.contains(&FlowEvent::Closed(key)), "{events:#?}");
 }
 
 #[test]
@@ -1521,7 +1548,7 @@ fn bytes_from_a_known_process_open_an_attributed_flow() {
 }
 
 #[test]
-fn a_late_open_republishes_the_owner_of_an_inferred_flow() {
+fn a_late_open_names_the_owner_of_an_inferred_flow() {
     let key = test_key(false, 50_003);
     assert_eq!(
         trace(vec![
@@ -1541,7 +1568,7 @@ fn a_late_open_republishes_the_owner_of_an_inferred_flow() {
         ]),
         [
             FlowEvent::Opened(key, meta(0, 1)),
-            FlowEvent::Opened(key, meta(99, 1)),
+            FlowEvent::OwnerChanged(key, meta(99, 1).owner),
             FlowEvent::Bytes(key, delta(1, 0)),
         ]
     );
@@ -1559,7 +1586,7 @@ fn an_ended_generation_flushes_its_bytes_before_closing_its_flows() {
         [
             FlowEvent::Opened(key, meta(42, 1)),
             FlowEvent::Bytes(key, delta(7, 3)),
-            FlowEvent::Closed(key, meta(42, 1)),
+            FlowEvent::Closed(key),
         ]
     );
 }
@@ -1749,14 +1776,14 @@ fn a_stop_that_first_names_a_process_publishes_its_start_before_the_stop() {
         [
             FlowEvent::Opened(key, meta(42, 250)),
             announced_by_stop(42, identity(200), 300),
-            FlowEvent::Opened(key, named(42, identity(200), 250)),
+            FlowEvent::OwnerChanged(key, named(42, identity(200), 250).owner),
             stop(42),
             announced(43, identity(200)),
             stop(43),
             stop(44),
             FlowEvent::Opened(later, named(42, identity(200), 325)),
-            FlowEvent::Closed(later, named(42, identity(200), 325)),
-            FlowEvent::Closed(key, named(42, identity(200), 250)),
+            FlowEvent::Closed(later),
+            FlowEvent::Closed(key),
         ]
     );
 }
@@ -1778,10 +1805,6 @@ fn a_close_from_before_the_flow_opened_neither_closes_it_nor_names_its_owner() {
         timestamp: moment(timestamp),
         start_key: 0,
     };
-    let with_cookie = |pid, cookie, opened| FlowMeta {
-        cookie: Some(windows_cookie(cookie)),
-        ..meta(pid, opened)
-    };
     assert_eq!(
         trace(vec![
             Event(0, open(replaced, 11, Some(1), 100)),
@@ -1796,15 +1819,67 @@ fn a_close_from_before_the_flow_opened_neither_closes_it_nor_names_its_owner() {
             BackendEnded,
         ]),
         [
-            FlowEvent::Opened(replaced, with_cookie(11, 1, 100)),
-            FlowEvent::Closed(replaced, with_cookie(11, 1, 100)),
-            FlowEvent::Opened(replaced, with_cookie(22, 2, 200)),
+            FlowEvent::Opened(replaced, meta(11, 100)),
+            FlowEvent::Closed(replaced),
+            FlowEvent::Opened(replaced, meta(22, 200)),
             FlowEvent::Opened(unnamed, meta(0, 200)),
             FlowEvent::Opened(named_by_close, meta(0, 200)),
-            FlowEvent::Closed(named_by_close, meta(11, 200)),
+            FlowEvent::OwnerChanged(named_by_close, meta(11, 200).owner),
+            FlowEvent::Closed(named_by_close),
             FlowEvent::Bytes(replaced, delta(10, 0)),
-            FlowEvent::Closed(replaced, with_cookie(22, 2, 200)),
-            FlowEvent::Closed(unnamed, meta(0, 200)),
+            FlowEvent::Closed(replaced),
+            FlowEvent::Closed(unnamed),
+        ]
+    );
+}
+
+/// A flow whose close never came ends once nothing has been heard of it for half an hour: a
+/// UDP one at once, a TCP one when the socket table no longer lists it, which it is asked
+/// again only after another half hour. While the table cannot be read, TCP flows stay. What
+/// an ended UDP flow carries later is a new flow, named by the event that brings it.
+#[test]
+fn a_flow_nothing_is_heard_of_ends_unless_the_socket_table_lists_it() {
+    const LIMIT: u64 = 30 * 60 * 1_000;
+    let udp = FlowKey {
+        protocol: Protocol::Udp,
+        ..test_key(false, 50_035)
+    };
+    let (gone, quiet, busy) = (
+        test_key(false, 50_036),
+        test_key(false, 50_037),
+        test_key(false, 50_038),
+    );
+    let listed = || Some(vec![quiet]);
+    let mut steps: Vec<_> = [udp, gone, quiet, busy]
+        .map(|key| Event(0, opened(key, 1)))
+        .into();
+    steps.extend([
+        IdleSweep(LIMIT, listed()),
+        Event(LIMIT, traffic(busy, 42, 1, 0, LIMIT)),
+        Timer(LIMIT + 1_000),
+        // Read too late or not at all, the table ends no connection.
+        IdleSweep(LIMIT + 1, None),
+        IdleSweep(LIMIT + 2, listed()),
+        // Its last answer holds for as long as an event would.
+        IdleSweep(2 * LIMIT, Some(Vec::new())),
+        Event(2 * LIMIT, traffic(udp, 42, 3, 0, 2 * LIMIT)),
+        IdleSweep(2 * LIMIT + 2, Some(Vec::new())),
+        Stop,
+    ]);
+    assert_eq!(
+        trace(steps),
+        [
+            FlowEvent::Opened(udp, meta(42, 1)),
+            FlowEvent::Opened(gone, meta(42, 1)),
+            FlowEvent::Opened(quiet, meta(42, 1)),
+            FlowEvent::Opened(busy, meta(42, 1)),
+            FlowEvent::Bytes(busy, delta(1, 0)),
+            FlowEvent::Closed(udp),
+            FlowEvent::Closed(gone),
+            FlowEvent::Closed(busy),
+            FlowEvent::Opened(udp, meta(42, 2 * LIMIT)),
+            FlowEvent::Closed(quiet),
+            FlowEvent::Bytes(udp, delta(3, 0)),
         ]
     );
 }
@@ -1828,10 +1903,6 @@ fn a_delayed_open_does_not_take_the_identity_of_a_later_process() {
 #[test]
 fn a_new_cookie_on_bytes_closes_the_flow_and_charges_the_new_one() {
     let key = test_key(false, 50_020);
-    let with_cookie = |pid, cookie, opened| FlowMeta {
-        cookie: Some(windows_cookie(cookie)),
-        ..meta(pid, opened)
-    };
     let bytes = |pid, sent, timestamp, cookie| BackendEvent::Bytes {
         key,
         pid,
@@ -1859,12 +1930,12 @@ fn a_new_cookie_on_bytes_closes_the_flow_and_charges_the_new_one() {
             Event(0, closed(key, 0, 4)),
         ]),
         [
-            FlowEvent::Opened(key, with_cookie(42, 1, 1)),
+            FlowEvent::Opened(key, meta(42, 1)),
             FlowEvent::Bytes(key, delta(10, 0)),
-            FlowEvent::Closed(key, with_cookie(42, 1, 1)),
-            FlowEvent::Opened(key, with_cookie(43, 2, 3)),
+            FlowEvent::Closed(key),
+            FlowEvent::Opened(key, meta(43, 3)),
             FlowEvent::Bytes(key, delta(5, 0)),
-            FlowEvent::Closed(key, with_cookie(43, 2, 3)),
+            FlowEvent::Closed(key),
         ]
     );
 }
@@ -1895,10 +1966,10 @@ fn a_finishing_flow_keeps_its_bytes_until_it_closes_or_is_replaced() {
             FlowEvent::Opened(closing, meta(42, 1)),
             FlowEvent::Finishing(closing),
             FlowEvent::Bytes(closing, delta(0, 17)),
-            FlowEvent::Closed(closing, meta(42, 1)),
+            FlowEvent::Closed(closing),
             FlowEvent::Opened(replaced, meta(42, 1)),
             FlowEvent::Finishing(replaced),
-            FlowEvent::Closed(replaced, meta(42, 1)),
+            FlowEvent::Closed(replaced),
             FlowEvent::Opened(replaced, meta(42, 3)),
         ]
     );
@@ -1928,7 +1999,7 @@ fn a_start_after_a_held_flow_opened_does_not_settle_it() {
         Timer(2),
         Event(3, started(42, opener.clone())),
     ]);
-    let published = opened_in(&events);
+    let published = owners_in(&events);
     assert_eq!(
         published,
         [FlowEvent::Opened(key, named(42, opener, 1_500))],
@@ -1967,7 +2038,7 @@ fn a_hold_does_not_expire_while_what_settles_it_may_still_be_queued() {
         Event(2_001, started(42, opener.clone())),
     ]);
     assert_eq!(
-        opened_in(&events),
+        owners_in(&events),
         [FlowEvent::Opened(key, named(42, opener, 1_500))],
         "{events:#?}"
     );
@@ -1976,7 +2047,7 @@ fn a_hold_does_not_expire_while_what_settles_it_may_still_be_queued() {
     let (events, counted) =
         trace_held_counted(vec![Event(0, opened(key, 1_500)), Behind(2_000, 300)]);
     assert_eq!(
-        opened_in(&events),
+        owners_in(&events),
         [FlowEvent::Opened(key, meta(42, 1_500))],
         "applied past its limit, it expires"
     );
@@ -1997,7 +2068,7 @@ fn a_start_long_before_a_held_flow_opened_does_not_settle_it() {
         Event(3, started(42, opener.clone())),
     ]);
     assert_eq!(
-        opened_in(&events),
+        owners_in(&events),
         [FlowEvent::Opened(key, named(42, opener, 1_500))],
         "{events:#?}"
     );
@@ -2026,7 +2097,7 @@ fn a_start_does_not_settle_a_flow_that_waits_for_its_key() {
         Event(5, started(42, keyed(1_495, 9))),
     ]);
     assert_eq!(
-        opened_in(&events),
+        owners_in(&events),
         [FlowEvent::Opened(key, named(42, keyed(1_495, 9), 1_500))],
         "{events:#?}"
     );
@@ -2049,12 +2120,12 @@ fn a_stop_renames_a_flow_whose_process_start_was_lost() {
         Timer(310),
         Event(400, stopped(42, 738, Some(lost.clone()))),
     ]);
-    let published = opened_in(&events);
+    let published = owners_in(&events);
     assert_eq!(
         published,
         [
             FlowEvent::Opened(key, named(42, next, 728)),
-            FlowEvent::Opened(key, named(42, lost, 728)),
+            FlowEvent::OwnerChanged(key, named(42, lost, 728).owner),
         ],
         "{events:#?}"
     );
@@ -2079,7 +2150,7 @@ fn a_stop_that_names_a_later_process_publishes_its_start_and_renames_its_flows()
             announced(42, before.clone()),
             FlowEvent::Opened(key, named(42, before, 700)),
             announced_by_stop(42, lost.clone(), 900),
-            FlowEvent::Opened(key, named(42, lost, 700)),
+            FlowEvent::OwnerChanged(key, named(42, lost, 700).owner),
             FlowEvent::ProcessStopped {
                 pid: 42,
                 stopped: moment(900),
@@ -2155,8 +2226,8 @@ fn a_late_start_does_not_name_a_flow_opened_after_its_process_stopped() {
             FlowEvent::Opened(key, meta(42, 2_000)),
             announced(42, first),
             announced(42, next.clone()),
-            FlowEvent::Opened(key, named(42, next.clone(), 2_000)),
-            FlowEvent::Closed(key, named(42, next, 2_000)),
+            FlowEvent::OwnerChanged(key, named(42, next.clone(), 2_000).owner),
+            FlowEvent::Closed(key),
         ]
     );
 }
@@ -2168,10 +2239,6 @@ fn a_recycled_tuple_is_named_for_the_process_that_opened_it_again() {
     let key = test_key(false, 50_044);
     let (first, next) = (quick("/bin/first", 1_000), quick("/bin/next", 3_000));
     let open = |cookie, timestamp| opened_by_socket(key, cookie, timestamp);
-    let owned = |process, cookie, opened| FlowMeta {
-        cookie: Some(windows_cookie(cookie)),
-        ..named(42, process, opened)
-    };
     assert_eq!(
         trace(vec![
             Event(1_000, started(42, first.clone())),
@@ -2182,14 +2249,14 @@ fn a_recycled_tuple_is_named_for_the_process_that_opened_it_again() {
         ]),
         [
             announced(42, first.clone()),
-            FlowEvent::Opened(key, owned(first.clone(), 1, 1_500)),
+            FlowEvent::Opened(key, named(42, first.clone(), 1_500)),
             FlowEvent::ProcessStopped {
                 pid: 42,
                 stopped: moment(2_000),
             },
             announced(42, next.clone()),
-            FlowEvent::Closed(key, owned(first, 1, 1_500)),
-            FlowEvent::Opened(key, owned(next, 2, 3_500)),
+            FlowEvent::Closed(key),
+            FlowEvent::Opened(key, named(42, next, 3_500)),
         ]
     );
 }
@@ -2221,7 +2288,7 @@ fn the_far_end_of_a_connection_is_named_for_when_it_opened() {
         Event(3_000, started(20, server.clone())),
         Event(3_500, open(far, 20, 3_500)),
     ]);
-    let opened = opened_in(&published);
+    let opened = owners_in(&published);
     assert_eq!(
         opened,
         [
@@ -2290,7 +2357,7 @@ fn both_ends_of_a_connection_on_this_host_are_told_apart() {
                 .filter(|event| {
                     matches!(event, FlowEvent::Opened(key, _)
                         | FlowEvent::Bytes(key, _)
-                        | FlowEvent::Closed(key, _) if *key == end)
+                        | FlowEvent::Closed(key) if *key == end)
                 })
                 .cloned()
                 .collect();
@@ -2300,7 +2367,7 @@ fn both_ends_of_a_connection_on_this_host_are_told_apart() {
                 [
                     FlowEvent::Opened(end, flow.clone()),
                     FlowEvent::Bytes(end, moved),
-                    FlowEvent::Closed(end, flow),
+                    FlowEvent::Closed(end),
                 ],
                 "keyed at open: {keyed_at_open}, {events:#?}"
             );
@@ -2324,9 +2391,9 @@ fn a_flow_timed_just_before_its_process_started_is_named_for_it() {
         [
             FlowEvent::Opened(before, meta(42, 1_000)),
             announced(42, process.clone()),
-            FlowEvent::Opened(before, named(42, process.clone(), 1_000)),
+            FlowEvent::OwnerChanged(before, named(42, process.clone(), 1_000).owner),
             FlowEvent::Opened(after, named(42, process.clone(), 1_100)),
-            FlowEvent::Closed(before, named(42, process, 1_000)),
+            FlowEvent::Closed(before),
         ]
     );
 }
@@ -2356,7 +2423,7 @@ fn maintenance_reports_each_loss_once() {
     };
     let evicting = |index: usize| {
         [
-            FlowEvent::Closed(numbered_flow(index - MAX_FLOWS), meta(42, 1)),
+            FlowEvent::Closed(numbered_flow(index - MAX_FLOWS)),
             FlowEvent::Opened(numbered_flow(index), meta(42, 1)),
         ]
     };
@@ -2417,7 +2484,8 @@ fn a_flow_is_named_for_its_own_generation_of_a_reused_pid() {
                 arrivals.push((start + late, 0, started(42, quick(&image(index, false), start))));
             }
         }
-        let mut owners = std::collections::HashMap::new();
+        // The generation that opened each flow of a key, in order, and whether it is known.
+        let mut owners = HashMap::new();
         for (flow, &(generation, open, close, late, skew, recycled)) in flows.iter().enumerate() {
             let index = generation % spans.len();
             let (start, end) = spans[index];
@@ -2446,44 +2514,47 @@ fn a_flow_is_named_for_its_own_generation_of_a_reused_pid() {
             if recycled && let Some(before) = index.checked_sub(1) {
                 let opened_before = spans[before].0;
                 arrivals.push((opened_before, 1, opened_by_socket(key, cookie + 1, opened_before)));
-                owners.insert(cookie + 1, (before, true));
+                owners.entry(key).or_insert_with(Vec::new).push((before, true));
             }
             arrivals.push((open + late, 1, opened_by_socket(key, cookie, clock(open))));
             arrivals.push((close + late, 1, closed(key, 42, clock(close))));
-            owners.insert(cookie, (index, held));
+            owners.entry(key).or_insert_with(Vec::new).push((index, held));
         }
         arrivals.sort_by_key(|&(arrival, order, _)| (arrival, order));
         let steps = arrivals.into_iter().map(|(arrival, _, event)| Event(arrival, event));
-        let (mut names, mut republished) = (std::collections::HashMap::new(), 0);
-        for event in trace(steps.collect()) {
-            let (key, meta) = match event {
-                FlowEvent::ProcessStarted { process, .. } => {
-                    prop_assert!(process.identity.start_ts >= republished, "{process:?}");
-                    republished = process.identity.start_ts;
-                    continue;
-                }
-                FlowEvent::Opened(key, meta) | FlowEvent::Closed(key, meta) => (key, meta),
-                _ => continue,
-            };
-            let cookie = meta.cookie.expect("a cookie").value;
-            let (index, held) = owners[&cookie];
-            let Owner::Process(ProcessInfo { identity: process, .. }) = meta.owner else {
-                prop_assert!(!held, "{key:?} was not named");
+        let (mut opens, mut names, mut last) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let (events, mut republished) = (trace(steps.collect()), 0);
+        for event in &events {
+            if let FlowEvent::ProcessStarted { process, .. } = event {
+                prop_assert!(process.identity.start_ts >= republished, "{process:?}");
+                republished = process.identity.start_ts;
+            }
+            let Some((key, owner)) = owner_told(event) else {
                 continue;
             };
+            let opened = opens.entry(key).or_insert(0);
+            *opened += usize::from(matches!(event, FlowEvent::Opened(..)));
+            let flow = (key, *opened - 1);
+            last.insert(flow, owner);
+            let Owner::Process(ProcessInfo { identity: process, .. }) = owner else { continue };
+            let index = owners[&key][flow.1].0;
             prop_assert_eq!(process.start_ts, spans[index].0, "{:?}", key);
             let images = [image(index, false), image(index, true)];
             prop_assert!(images.contains(&process.executable), "{key:?}");
-            let first = names.entry(cookie).or_insert_with(|| process.executable.clone());
+            let first = names.entry(flow).or_insert_with(|| process.executable.clone());
             prop_assert_eq!(&process.executable, first, "{:?} was renamed", key);
+        }
+        for ((key, nth), latest) in last {
+            let (_, held) = owners[&key][nth];
+            prop_assert!(!held || matches!(latest, Owner::Process(_)), "{key:?} was not named");
         }
     });
 }
 
-/// A process start that names a flow already open republishes the flow, so consumers learn
-/// its owner's process without waiting for the close.
+/// A process start that names a flow already open publishes its owner, so consumers learn it
+/// without waiting for the close.
 #[test]
-fn a_process_start_that_names_an_open_flow_republishes_it() {
+fn a_process_start_that_names_an_open_flow_publishes_its_owner() {
     let key = test_key(false, 50_050);
     let process = quick("/bin/process", 900);
     assert_eq!(
@@ -2494,13 +2565,13 @@ fn a_process_start_that_names_an_open_flow_republishes_it() {
         [
             FlowEvent::Opened(key, meta(42, 1_000)),
             announced(42, process.clone()),
-            FlowEvent::Opened(key, named(42, process, 1_000)),
+            FlowEvent::OwnerChanged(key, named(42, process, 1_000).owner),
         ]
     );
 }
 
 /// A flow named for its PID's earlier process, because the start of the process that ran
-/// when it opened arrived late, is renamed for that process and republished.
+/// when it opened arrived late, is renamed for that process.
 #[test]
 fn a_late_start_renames_a_flow_named_for_the_pids_earlier_process() {
     let key = test_key(false, 50_051);
@@ -2515,14 +2586,13 @@ fn a_late_start_renames_a_flow_named_for_the_pids_earlier_process() {
             announced(42, earlier.clone()),
             FlowEvent::Opened(key, named(42, earlier, 900)),
             announced(42, current.clone()),
-            FlowEvent::Opened(key, named(42, current, 900)),
+            FlowEvent::OwnerChanged(key, named(42, current, 900).owner),
         ]
     );
 }
 
 /// A late stop of the PID's earlier process can show that a flow it was named for opened
-/// after it stopped: the flow is renamed for the next process and republished, and the
-/// stop itself is not published, since the process consumers know of still runs.
+/// after it stopped: the flow is renamed for the next process, and the stop itself is not published, since the process consumers know of still runs.
 #[test]
 fn a_stale_stop_renames_a_flow_for_the_process_that_ran_when_it_opened() {
     let key = test_key(false, 50_052);
@@ -2538,7 +2608,7 @@ fn a_stale_stop_renames_a_flow_for_the_process_that_ran_when_it_opened() {
             announced(42, earlier.clone()),
             announced(42, current.clone()),
             FlowEvent::Opened(key, named(42, earlier, 950)),
-            FlowEvent::Opened(key, named(42, current, 950)),
+            FlowEvent::OwnerChanged(key, named(42, current, 950).owner),
         ]
     );
 }
@@ -2637,14 +2707,13 @@ fn a_flow_its_source_says_why_it_names_no_owner_for_is_unknown_for_that_reason()
         ]),
         [
             FlowEvent::Opened(key, unknown(UnknownCause::NoSource, 1)),
-            FlowEvent::Opened(key, unknown(UnknownCause::OutsideNamespace, 1)),
+            FlowEvent::OwnerChanged(key, unknown(UnknownCause::OutsideNamespace, 1).owner),
         ]
     );
 }
 
 /// On Windows a flow first owned by the kernel, PID 4, takes the first user process that
-/// follows, known only by its PID, and that process's start then names it by its path and
-/// republishes it (#27). Elsewhere PID 4 is a process like any other, and keeps the flow.
+/// follows, known only by its PID, and that process's start then names it by its path (#27). Elsewhere PID 4 is a process like any other, and keeps the flow.
 #[test]
 fn a_flow_the_kernel_opened_is_named_for_the_user_process_that_follows() {
     let key = test_key(false, 50_055);
@@ -2656,10 +2725,8 @@ fn a_flow_the_kernel_opened_is_named_for_the_user_process_that_follows() {
     ]);
     let owners: Vec<_> = events
         .iter()
-        .filter_map(|event| match event {
-            FlowEvent::Opened(_, meta) => Some(meta.owner.clone()),
-            _ => None,
-        })
+        .filter_map(owner_told)
+        .map(|(_, owner)| owner.clone())
         .collect();
     let expected = if cfg!(windows) {
         vec![
@@ -2695,7 +2762,7 @@ fn a_flow_that_opens_before_its_process_start_arrives_is_held_until_it_does() {
             announced(42, identity(1_490)),
             FlowEvent::Opened(key, opener.clone()),
             FlowEvent::Bytes(key, delta(10, 0)),
-            FlowEvent::Closed(key, opener),
+            FlowEvent::Closed(key),
         ]
     );
     assert_eq!((counted.holds_settled, counted.holds_expired), (1, 0));
@@ -2800,7 +2867,7 @@ fn a_later_start_of_another_process_does_not_settle_a_held_flow() {
         [
             announced(42, identity(1_499)),
             FlowEvent::Opened(key, opener.clone()),
-            FlowEvent::Closed(key, opener),
+            FlowEvent::Closed(key),
         ],
         "{events:#?}"
     );
@@ -2855,7 +2922,7 @@ fn an_open_with_a_start_key_settles_a_flow_its_bytes_hold() {
         Event(3, opened_keyed(key, 1_500, 7)),
     ]);
     assert_eq!(
-        opened_in(&events),
+        owners_in(&events),
         [FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500))],
         "{events:#?}"
     );
@@ -2976,7 +3043,7 @@ fn a_keyed_flow_whose_start_is_lost_is_published_for_no_process() {
         [
             FlowEvent::Opened(key, meta(42, 1_500)),
             announced(42, keyed(1_499, 8)),
-            FlowEvent::Opened(key, named(42, keyed(1_499, 8), 1_500)),
+            FlowEvent::OwnerChanged(key, named(42, keyed(1_499, 8), 1_500).owner),
         ],
         "{events:#?}"
     );
@@ -3013,15 +3080,15 @@ fn a_settled_flow_is_named_by_a_start_key_learned_after_it_was_released() {
         [
             FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500)),
             FlowEvent::Opened(stale, named(42, keyed(1_000, 7), 3_000)),
-            FlowEvent::Opened(key, meta(42, 1_500)),
+            FlowEvent::OwnerChanged(key, meta(42, 1_500).owner),
         ],
         "{events:#?}"
     );
 }
 
 /// A flow whose own events named no process is not held while no start keys are given, and
-/// takes the process TCPIP names for it afterwards, unless that was logged before the flow opened: then it is an earlier
-/// socket's on the same addresses.
+/// takes the process TCPIP names for it afterwards, unless that was logged before the flow
+/// opened: then it is an earlier socket's on the same addresses.
 #[test]
 fn an_unowned_flow_takes_the_owner_named_for_it_later() {
     let key = test_key(false, 51_039);
@@ -3038,7 +3105,7 @@ fn an_unowned_flow_takes_the_owner_named_for_it_later() {
         [
             FlowEvent::Opened(key, meta(0, 1_500)),
             FlowEvent::Opened(stale, meta(0, 3_000)),
-            FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500)),
+            FlowEvent::OwnerChanged(key, named(42, keyed(1_000, 7), 1_500).owner),
         ],
         "{events:#?}"
     );
@@ -3085,7 +3152,8 @@ fn a_flow_no_event_names_is_held_until_its_opener_is_named() {
     let keys = |given| Event(0, start_keys(given));
     let opener = || Event(1, started(42, keyed(1_000, 7)));
     for key in [tcp, udp] {
-        let named = || FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500));
+        let opener_of = || named(42, keyed(1_000, 7), 1_500);
+        let named = || FlowEvent::Opened(key, opener_of());
         let no_one = || FlowEvent::Opened(key, meta(0, 1_500));
 
         let (events, counted) = trace_held_counted(vec![
@@ -3096,9 +3164,9 @@ fn a_flow_no_event_names_is_held_until_its_opener_is_named() {
             Event(4, closed(key, 0, 1_510)),
             Event(5, opener_named(key, 42, 1_495)),
         ]);
-        assert_eq!(opened_in(&events), [named()], "{key:?}");
+        assert_eq!(owners_in(&events), [named()], "{key:?}");
         assert!(
-            matches!(events.last(), Some(FlowEvent::Closed(closed, _)) if *closed == key),
+            matches!(events.last(), Some(FlowEvent::Closed(closed)) if *closed == key),
             "{events:#?}"
         );
         assert_eq!(waits(&counted), (1, 1, 0, 0), "{key:?}");
@@ -3110,7 +3178,7 @@ fn a_flow_no_event_names_is_held_until_its_opener_is_named() {
             Event(3, opener_named(key, 42, 1_495)),
             Event(4, started(42, keyed(1_000, 7))),
         ]);
-        assert_eq!(opened_in(&events), [named()], "{key:?}");
+        assert_eq!(owners_in(&events), [named()], "{key:?}");
 
         // Named only after the limit.
         let (events, counted) = trace_held_counted(vec![
@@ -3120,13 +3188,14 @@ fn a_flow_no_event_names_is_held_until_its_opener_is_named() {
             Timer(310),
             Event(311, opener_named(key, 42, 1_495)),
         ]);
-        assert_eq!(opened_in(&events), [no_one(), named()], "{key:?}");
+        let renamed = FlowEvent::OwnerChanged(key, opener_of().owner);
+        assert_eq!(owners_in(&events), [no_one(), renamed], "{key:?}");
         assert_eq!(waits(&counted), (1, 0, 1, 0), "{key:?}");
         assert_eq!(counted.holds_corrected_late, 1, "{key:?}");
 
         // Keys are given no longer: nothing is left to wait for.
         let events = trace_held(vec![keys(true), Event(2, unowned(key, 1_500)), keys(false)]);
-        assert_eq!(opened_in(&events), [no_one()], "{key:?}");
+        assert_eq!(owners_in(&events), [no_one()], "{key:?}");
     }
 }
 
@@ -3162,7 +3231,7 @@ fn a_flow_no_event_names_is_not_given_another_sockets_process() {
                 steps.insert(3, Timer(310));
             }
             assert_eq!(
-                opened_in(&trace_held(steps)),
+                owners_in(&trace_held(steps)),
                 [FlowEvent::Opened(key, meta(0, 2_500))],
                 "held: {held}, {other:?}"
             );
@@ -3188,7 +3257,7 @@ fn a_flow_no_event_names_is_not_given_another_sockets_process() {
         Event(3, opener_named(udp, 42, 2_495)),
     ]);
     assert_eq!(
-        opened_in(&events),
+        owners_in(&events),
         [FlowEvent::Opened(
             udp,
             FlowMeta {
@@ -3226,7 +3295,7 @@ fn a_held_flow_its_later_events_name_waits_as_its_process_s_flows_do() {
             Event(5, reached(after)),
         ]);
         let (events, counted) = trace_held_counted(steps);
-        assert_eq!(opened_in(&events), [FlowEvent::Opened(udp, process())]);
+        assert_eq!(owners_in(&events), [FlowEvent::Opened(udp, process())]);
         assert_eq!(waits(&counted), (1, 0, 0, 1));
         assert_eq!(counted.holds_settled, 1);
     }
@@ -3239,7 +3308,7 @@ fn a_held_flow_its_later_events_name_waits_as_its_process_s_flows_do() {
         Event(4, started(42, keyed(1_490, 7))),
     ]);
     assert_eq!(
-        opened_in(&events),
+        owners_in(&events),
         [FlowEvent::Opened(udp, named(42, keyed(1_490, 7), 1_500))]
     );
 
@@ -3251,7 +3320,7 @@ fn a_held_flow_its_later_events_name_waits_as_its_process_s_flows_do() {
             steps.push(Event(5, opener_named(tcp, 42, 1_501)));
         }
         let (events, counted) = trace_held_counted(steps);
-        assert_eq!(opened_in(&events).len(), usize::from(key_comes));
+        assert_eq!(owners_in(&events).len(), usize::from(key_comes));
         assert_eq!(counted.holds_settled, u64::from(key_comes));
     }
 }
@@ -3286,7 +3355,7 @@ fn a_flow_of_the_system_process_is_held_until_tcpip_says_whose_it_is() {
                 owner,
                 ..meta(0, 1_500)
             };
-            assert_eq!(opened_in(&events), [FlowEvent::Opened(key, meta)]);
+            assert_eq!(owners_in(&events), [FlowEvent::Opened(key, meta)]);
             assert_eq!(waits(&counted), (1, 1, 0, 0));
         }
     }
@@ -3336,9 +3405,9 @@ fn a_closed_udp_sockets_flows_close_once_its_last_datagrams_are_counted() {
     assert_eq!(endings(&trace(steps(Behind(9_000, 2_099)))), []);
 
     let events = trace(steps(Timer(2_100)));
-    let closed = [FlowEvent::Closed(ended, meta(42, 1_000))];
+    let closed = [FlowEvent::Closed(ended)];
     assert_eq!(endings(&events), closed);
-    assert_eq!(opened_in(&events).len(), 2, "neither opened again");
+    assert_eq!(owners_in(&events).len(), 2, "neither opened again");
     assert_eq!(events.last(), Some(&closed[0]), "after its last bytes");
     let moved = events.iter().fold(delta(0, 0), |mut moved, event| {
         if let FlowEvent::Bytes(key, bytes) = event
@@ -3387,9 +3456,9 @@ fn processes_that_share_a_udp_port_are_counted_apart() {
             FlowEvent::Opened(shared, meta(42, 1_000)),
             FlowEvent::Opened(apart, meta(43, 1_000)),
             FlowEvent::Bytes(shared, delta(0, 30)),
-            FlowEvent::Closed(shared, meta(42, 1_000)),
+            FlowEvent::Closed(shared),
             FlowEvent::Bytes(apart, delta(0, 30)),
-            FlowEvent::Closed(apart, meta(43, 1_000)),
+            FlowEvent::Closed(apart),
         ]
     );
 
@@ -3403,8 +3472,8 @@ fn processes_that_share_a_udp_port_are_counted_apart() {
         .iter()
         .filter(|event| matches!(event, FlowEvent::Closed(..)))
         .collect();
-    assert_eq!(closes, [&FlowEvent::Closed(shared, meta(42, 1_000))]);
-    assert_eq!(opened_in(&events).len(), 2);
+    assert_eq!(closes, [&FlowEvent::Closed(shared)]);
+    assert_eq!(owners_in(&events).len(), 2);
     assert_eq!(events.last(), Some(&FlowEvent::Bytes(apart, delta(0, 5))));
 }
 
@@ -3426,7 +3495,7 @@ fn a_crowd_of_closed_udp_sockets_closes_the_earliest_early() {
     let closed: Vec<_> = trace(steps)
         .into_iter()
         .filter_map(|event| match event {
-            FlowEvent::Closed(key, _) => Some(key.local_port),
+            FlowEvent::Closed(key) => Some(key.local_port),
             _ => None,
         })
         .collect();
@@ -3473,7 +3542,7 @@ fn a_late_stop_does_not_unname_a_flow_of_a_keyless_process() {
         Event(3, reached(1_600)),
         Event(4, stopped(42, 1_300, Some(keyed(1_000, 7)))),
     ]);
-    let opened = opened_in(&events);
+    let opened = owners_in(&events);
     assert_eq!(
         opened,
         [FlowEvent::Opened(key, named(42, identity(1_400), 1_500))],
@@ -3539,7 +3608,7 @@ fn a_flow_its_bytes_open_is_named_for_their_start_key() {
         flows,
         [
             FlowEvent::Opened(key, named(42, keyed(1_501, 8), 1_500)),
-            FlowEvent::Closed(key, named(42, keyed(1_501, 8), 1_500)),
+            FlowEvent::Closed(key),
             FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_600)),
         ],
         "{events:#?}"
@@ -3590,7 +3659,7 @@ fn a_udp_bind_keys_the_held_flows_its_socket_opened() {
         Event(9, bind(51_047, 1_449)),
         Timer(310),
     ]);
-    let opened = opened_in(&events);
+    let opened = owners_in(&events);
     assert!(
         opened.contains(&FlowEvent::Opened(later, named(42, keyed(1_000, 7), 1_500))),
         "{opened:#?}"
@@ -3727,7 +3796,7 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
         Event(7, started(42, keyed(1_450, 8))),
     ]);
     assert_eq!(
-        opened_in(&events),
+        owners_in(&events),
         [FlowEvent::Opened(key, named(42, keyed(1_450, 8), 1_500))]
     );
     assert_eq!(waits(&counted), (1, 1, 0, 0));
@@ -3740,7 +3809,7 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
         Event(3, reached(1_600)),
         Timer(310),
     ]);
-    assert_eq!(opened_in(&events).len(), 1);
+    assert_eq!(owners_in(&events).len(), 1);
     assert_eq!(waits(&counted), (1, 0, 1, 0));
     assert_eq!((counted.holds_expired, counted.holds_settled), (1, 0));
 
@@ -3806,7 +3875,7 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
             Event(2, opened(key, 1_500)),
             Event(3, reached(1_600)),
         ]);
-        assert_eq!(opened_in(&events).len(), 1);
+        assert_eq!(owners_in(&events).len(), 1);
         assert_eq!(
             (counted.holds_awaited_key, counted.holds_settled),
             (0, 1),
@@ -3840,16 +3909,16 @@ fn a_flow_waiting_for_its_key_is_let_go_when_keys_stop() {
     };
 
     let (events, counted) = held_until_keys_stop(1_600, vec![]);
-    assert_eq!(opened_in(&events).len(), 1, "{events:?}");
+    assert_eq!(owners_in(&events).len(), 1, "{events:?}");
     assert_eq!(waits(&counted), (1, 0, 0, 1), "the wait is counted once");
     assert_eq!(counted.holds_settled, 1);
 
     // Not vouched for yet: the next progress releases it, as any other.
     let (events, counted) = held_until_keys_stop(1_400, vec![]);
-    assert_eq!(opened_in(&events).len(), 0, "{events:?}");
+    assert_eq!(owners_in(&events).len(), 0, "{events:?}");
     assert_eq!(waits(&counted), (1, 0, 0, 1));
     let (events, counted) = held_until_keys_stop(1_400, vec![Event(5, reached(1_600))]);
-    assert_eq!(opened_in(&events).len(), 1, "{events:?}");
+    assert_eq!(owners_in(&events).len(), 1, "{events:?}");
     assert_eq!(waits(&counted), (1, 0, 0, 1));
 
     // Keys given again: it does not wait again, and the progress releases it.
@@ -3857,7 +3926,7 @@ fn a_flow_waiting_for_its_key_is_let_go_when_keys_stop() {
         1_400,
         vec![Event(5, start_keys(true)), Event(6, reached(1_600))],
     );
-    assert_eq!(opened_in(&events).len(), 1, "{events:?}");
+    assert_eq!(owners_in(&events).len(), 1, "{events:?}");
     assert_eq!(waits(&counted), (1, 0, 0, 1));
 
     // A flow with its key waits on for its start, which settles it.
@@ -3871,7 +3940,7 @@ fn a_flow_waiting_for_its_key_is_let_go_when_keys_stop() {
         Event(6, started(42, keyed(1_450, 8))),
     ]);
     assert_eq!(
-        opened_in(&events),
+        owners_in(&events),
         [FlowEvent::Opened(key, named(42, keyed(1_450, 8), 1_500))]
     );
     assert_eq!(waits(&counted), (1, 1, 0, 0));
@@ -3896,7 +3965,7 @@ fn a_flow_opened_before_keys_were_given_does_not_wait_for_one() {
             Event(4, reached(1_600)),
             Timer(310),
         ]);
-        assert_eq!(opened_in(&events).len(), 1, "{events:#?}");
+        assert_eq!(owners_in(&events).len(), 1, "{events:#?}");
         assert_eq!(counted.holds_expired, waits(&counted).2);
         waits(&counted)
     };
@@ -4016,7 +4085,7 @@ fn an_open_with_another_start_key_is_a_new_flow() {
         flows,
         [
             FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500)),
-            FlowEvent::Closed(key, named(42, keyed(1_000, 7), 1_500)),
+            FlowEvent::Closed(key),
             FlowEvent::Opened(key, named(42, keyed(1_800, 8), 2_000)),
         ],
         "{events:#?}"
@@ -4037,7 +4106,7 @@ fn a_second_key_for_a_held_creation_time_names_no_flow() {
         Event(3, opened_keyed(first, 1_400, 7)),
         Event(4, opened_keyed(second, 1_600, 8)),
     ]);
-    let opened = opened_in(&events);
+    let opened = owners_in(&events);
     assert_eq!(
         opened,
         [
@@ -4059,7 +4128,7 @@ fn a_process_that_learns_its_key_does_not_rename_its_flows() {
         Event(2, reached(1_600)),
         Event(3, stopped(42, 2_000, Some(keyed(1_000, 7)))),
     ]);
-    let opened = opened_in(&events).len();
+    let opened = owners_in(&events).len();
     assert_eq!(opened, 1, "{events:#?}");
     assert_eq!(counted.holds_corrected_late, 0);
 }
@@ -4250,8 +4319,8 @@ fn a_flow_released_when_the_hold_runs_out_is_renamed_by_a_later_start() {
         [
             FlowEvent::Opened(key, named(42, identity(1_000), 1_500)),
             announced(42, identity(1_490)),
-            FlowEvent::Opened(key, opener.clone()),
-            FlowEvent::Closed(key, opener),
+            FlowEvent::OwnerChanged(key, opener.owner.clone()),
+            FlowEvent::Closed(key),
         ]
     );
     assert_eq!(
@@ -4360,7 +4429,7 @@ fn a_flow_closed_while_held_closes_when_released() {
         events[2..],
         [
             FlowEvent::Opened(key, opener.clone()),
-            FlowEvent::Closed(key, opener),
+            FlowEvent::Closed(key),
         ],
         "{events:#?}"
     );
@@ -4382,7 +4451,7 @@ fn a_new_open_on_a_held_closed_flow_releases_it_first() {
         [
             FlowEvent::Opened(key, meta(42, 1_500)),
             FlowEvent::Bytes(key, delta(10, 0)),
-            FlowEvent::Closed(key, meta(42, 1_500)),
+            FlowEvent::Closed(key),
         ]
     );
 }
@@ -4392,18 +4461,14 @@ fn a_new_open_on_a_held_closed_flow_releases_it_first() {
 #[test]
 fn a_held_flow_superseded_by_a_new_socket_is_released_and_closed() {
     let key = test_key(false, 51_012);
-    let first = FlowMeta {
-        cookie: Some(windows_cookie(1)),
-        ..meta(42, 1_500)
-    };
     assert_eq!(
         trace_held(vec![
             Event(1, opened_by_socket(key, 1, 1_500)),
             Event(2, opened_by_socket(key, 2, 1_600)),
         ]),
         [
-            FlowEvent::Opened(key, first.clone()),
-            FlowEvent::Closed(key, first),
+            FlowEvent::Opened(key, meta(42, 1_500)),
+            FlowEvent::Closed(key),
         ]
     );
 }

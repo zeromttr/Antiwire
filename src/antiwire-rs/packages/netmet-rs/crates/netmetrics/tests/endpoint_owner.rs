@@ -104,7 +104,7 @@ fn elevated_native_source_retains_a_closed_udp_sender() {
     let on_ports: Vec<_> = events
         .iter()
         .filter(|event| match event {
-            FlowEvent::Opened(key, _) | FlowEvent::Closed(key, _) | FlowEvent::Bytes(key, _) => {
+            FlowEvent::Opened(key, _) | FlowEvent::Closed(key) | FlowEvent::Bytes(key, _) => {
                 ports.contains(&key.local_port) || ports.contains(&key.remote_port)
             }
             FlowEvent::Degraded { .. } => true,

@@ -5,15 +5,12 @@ use antiwire_policy::AppIdentity;
 #[cfg(test)]
 use antiwire_store::NewConnectionLog;
 use antiwire_store::RemoteName;
+use antiwire_tuning::FLOW_BYTE_SAVE_INTERVAL;
 #[cfg(test)]
-use antiwire_tuning::{FLOW_ACTIVE_FLOWS_HARD_CAP, UNOWNED_FLOW_WRITE_DELAY};
-use antiwire_tuning::{FLOW_BYTE_SAVE_INTERVAL, FLOW_EVICTED_OWNERS_CAP, FLOW_IDLE_TIMEOUT};
+use antiwire_tuning::UNOWNED_FLOW_WRITE_DELAY;
 #[cfg(test)]
-use netmetrics_core::FlowEvent;
-use netmetrics_core::expiring_map::ExpiringMap;
-#[cfg(test)]
-use netmetrics_core::{ByteDelta, DegradeReason, FlowMeta, ProcessIdentity, Protocol};
-use netmetrics_core::{FlowKey, SocketCookie};
+use netmetrics_core::{ByteDelta, DegradeReason, FlowEvent, FlowMeta, Protocol};
+use netmetrics_core::{FlowKey, Timestamp};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -93,9 +90,7 @@ pub(super) struct CachedGeo {
 struct ActiveFlow {
     /// The flow's row in the store, reserved as it opened.
     row: i64,
-    app_id: i32,
-    app: AppIdentity,
-    pid: u32,
+    owner: FlowOwner,
     bytes_sent: u64,
     bytes_received: u64,
     /// The byte totals handed over for the row so far.
@@ -113,26 +108,19 @@ struct ActiveFlow {
     geo: Option<CachedGeo>,
     name_lookup: NameLookup,
     traffic_template: Option<Arc<antiwire_events::TrafficEvent>>,
-    /// Per-socket identity, when a backend resolved one for this flow.
-    cookie: Option<SocketCookie>,
-    /// Creation timestamp of `pid`, when netmet gave one. A later owner
-    /// netmet names for the flow is checked against it, so another process
-    /// that took the PID over cannot rename the flow.
-    process_start_ts: Option<u64>,
-    /// When that process started, and when the backend saw the flow open, as DNS hints
-    /// are stamped ([`netmetrics::counting_sleep`]).
-    process_started: Option<Instant>,
-    open_at: Instant,
+    /// When the backend saw the flow open, with its instant as DNS hints are stamped
+    /// ([`netmetrics::counting_sleep`]).
+    opened: Timestamp,
     /// Set once the backend reports the flow's connection no longer established
     /// (`FlowEvent::Finishing`). The flow is then no longer one of its
     /// application's connections, and still takes bytes until it closes.
     finishing: bool,
-    /// When it opened, was heard of and was last heard from. How long ago is asked of the
-    /// `Instant`s alone: the system clock can be set in between. The dates are its row's.
-    opened_at: OffsetDateTime,
+    /// When the tracker heard of it. How long ago is asked of this alone: the system clock
+    /// can be set in between.
     heard_at: Instant,
+    /// When its row says it opened and was last heard from.
+    opened_at: OffsetDateTime,
     last_seen: OffsetDateTime,
-    active_at: Instant,
 }
 
 impl ActiveFlow {
@@ -140,21 +128,17 @@ impl ActiveFlow {
     /// opened, though the system clock was set back in between.
     fn touch(&mut self) {
         self.last_seen = OffsetDateTime::now_utc().max(self.opened_at);
-        self.active_at = Instant::now();
     }
 }
 
-/// What names a flow's owner: its process, the application that process is filed under, and
-/// its socket.
-#[derive(Debug)]
+/// Who netmet says owns a flow, and the application that is filed under.
+#[derive(Debug, Clone)]
 struct FlowOwner {
     pid: u32,
-    process_start_ts: Option<u64>,
-    /// When the process started, as [`ActiveFlow::process_started`].
+    /// When the process started, on the clock of [`ActiveFlow::opened`], where known.
     process_started: Option<Instant>,
     app_id: i32,
     app: AppIdentity,
-    cookie: Option<SocketCookie>,
 }
 
 /// When an active flow's name should be looked up again, and what the
@@ -306,13 +290,9 @@ pub struct FlowTracker<S: FlowStore> {
     /// Held for each unit of work.
     unit: Mutex<()>,
     store: S,
-    processor: Option<Arc<FlowProcessor>>,
+    processor: Arc<FlowProcessor>,
+    /// The flows netmet has open, which it bounds.
     active: Mutex<HashMap<FlowKey, ActiveFlow>>,
-    /// The owners of the flows evicted while netmet still had them open, by when each was.
-    /// netmet names a flow's owner when it learns one, not again when the flow carries
-    /// bytes after being idle here, so an evicted flow could not be named again. Each is
-    /// kept until its flow is tracked again or closes; past the cap the oldest goes first.
-    evicted_owners: Mutex<ExpiringMap<FlowKey, FlowOwner>>,
     /// Bytes of finished flows per application identity, so an application's
     /// running total survives its connections closing.
     closed_app_bytes: Mutex<HashMap<String, (u64, u64)>>,
@@ -327,10 +307,6 @@ pub struct FlowTracker<S: FlowStore> {
     watchdog: WatchdogTiming,
     /// Closed connections by the kind of owner they ended with.
     closed_owners: [AtomicU64; 5],
-    /// Flows opened on their first bytes, because no open was heard for them, not counting
-    /// those evicted before. Such a flow has no owner until netmet names one.
-    inferred_opens: AtomicU64,
-    idle_timeout: Duration,
 }
 
 impl<S: FlowStore + Send + Sync + 'static> antiwire_dns::DnsHintSink for FlowTracker<S> {
@@ -346,9 +322,7 @@ impl<S: FlowStore + Send + Sync + 'static> antiwire_dns::DnsHintSink for FlowTra
     }
 
     fn record_resolution(&self, query: &str, answers: &[std::net::IpAddr]) {
-        if let Some(processor) = &self.processor {
-            processor.record_stub_resolution(query, answers);
-        }
+        self.processor.record_stub_resolution(query, answers);
     }
 }
 
@@ -363,24 +337,17 @@ impl<S: FlowStore> FlowTracker<S> {
         ttl_ms: u64,
         answered_at: Instant,
     ) {
-        if let Some(processor) = &self.processor {
-            processor.record_stub_hint(pid, query, answers, ttl_ms, answered_at);
-        }
+        self.processor
+            .record_stub_hint(pid, query, answers, ttl_ms, answered_at);
     }
 
     #[must_use]
-    pub fn new(store: S) -> Self {
-        Self::with_processor(store, None)
-    }
-
-    #[must_use]
-    pub fn with_processor(store: S, processor: Option<Arc<FlowProcessor>>) -> Self {
+    pub fn new(store: S, processor: Arc<FlowProcessor>) -> Self {
         Self {
             unit: Mutex::new(()),
             store,
             processor,
             active: Mutex::new(HashMap::new()),
-            evicted_owners: Mutex::new(ExpiringMap::new(FLOW_EVICTED_OWNERS_CAP)),
             closed_app_bytes: Mutex::new(HashMap::new()),
             reported_degradations: Mutex::new(HashSet::new()),
             attribution_report: Mutex::default(),
@@ -388,8 +355,6 @@ impl<S: FlowStore> FlowTracker<S> {
             progress: AtomicU64::new(0),
             watchdog: WatchdogTiming::default(),
             closed_owners: Default::default(),
-            inferred_opens: AtomicU64::new(0),
-            idle_timeout: FLOW_IDLE_TIMEOUT,
         }
     }
 
@@ -411,12 +376,6 @@ impl<S: FlowStore> FlowTracker<S> {
             .map(|count| count.load(Ordering::Relaxed))
     }
 
-    /// Flows opened on their first bytes, with no open heard for them.
-    #[must_use]
-    pub(crate) fn inferred_opens(&self) -> u64 {
-        self.inferred_opens.load(Ordering::Relaxed)
-    }
-
     /// Returns the number of flows currently tracked for connection logging.
     #[must_use]
     pub fn tracked_flow_count(&self) -> u32 {
@@ -432,7 +391,7 @@ impl<S: FlowStore> FlowTracker<S> {
         let active = self.active.lock();
         let apps: HashSet<String> = active
             .values()
-            .filter_map(|flow| program_key(&flow.app))
+            .filter_map(|flow| program_key(&flow.owner.app))
             .collect();
         u32::try_from(apps.len()).unwrap_or(u32::MAX)
     }
@@ -456,12 +415,12 @@ impl<S: FlowStore> FlowTracker<S> {
         {
             let active = self.active.lock();
             for (flow_key, flow) in active.iter() {
-                let Some(key) = program_key(&flow.app) else {
+                let Some(key) = program_key(&flow.owner.app) else {
                     continue;
                 };
                 let acc = apps.entry(key).or_insert_with(|| Acc {
-                    app_name: flow.app.name.clone(),
-                    app_path: flow.app.path.clone(),
+                    app_name: flow.owner.app.name.clone(),
+                    app_path: flow.owner.app.path.clone(),
                     count: 0,
                     sent: 0,
                     received: 0,
@@ -519,7 +478,7 @@ impl<S: FlowStore> FlowTracker<S> {
         let active = self.active.lock();
         active
             .iter()
-            .filter(|(_, flow)| program_key(&flow.app).as_ref() == Some(&wanted))
+            .filter(|(_, flow)| program_key(&flow.owner.app).as_ref() == Some(&wanted))
             .map(|(key, _)| *key)
             .collect()
     }

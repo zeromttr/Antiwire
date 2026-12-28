@@ -4,15 +4,14 @@ use crate::processor::hint_scopes::executable_key;
 use crate::system_services;
 use crate::test_support;
 use crate::test_support::{
-    dhcp_key, dhcp_server_key, instant_of, owner, ownerless_meta, test_processor, timestamp_of,
-    user_app,
+    dhcp_key, dhcp_server_key, instant_of, owner, program, test_processor, timestamp_of, user_app,
 };
 use crate::timestamps::unix_ms;
 use antiwire_policy::{AppIdentity, RuleDirection, RuleSnapshot, TargetType, normalize_rule};
 use antiwire_store::test_support::remote_name;
 use antiwire_store::{DnsCacheEntry, RemoteName, Store};
 use netmetrics_core::test_support::{at, moment};
-use netmetrics_core::{DnsHintAt, FlowMeta, ProcessIdentity, Protocol, Timestamp};
+use netmetrics_core::{DnsHintAt, ProcessIdentity, Protocol, Timestamp};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
@@ -666,41 +665,6 @@ fn system_test_fixture() -> (
     (dir, store, traffic_hub, alerts, processor)
 }
 
-fn app_meta(pid: u32, executable: &str, name: &str) -> FlowMeta {
-    FlowMeta {
-        owner: owner(
-            pid,
-            Some(ProcessIdentity {
-                executable: executable.to_owned(),
-                name: name.to_owned(),
-                start_ts: 0,
-                replaced: false,
-                start_key: 0,
-            }),
-        ),
-        opened: Timestamp::now(),
-        cookie: None,
-    }
-}
-
-fn verified_dhcp_meta(pid: u32, start_ts: u64) -> FlowMeta {
-    FlowMeta {
-        owner: owner(
-            pid,
-            Some(ProcessIdentity {
-                // The `::Dhcp` identity is the label a test gives the PID.
-                executable: String::new(),
-                name: String::new(),
-                start_ts,
-                replaced: false,
-                start_key: 0,
-            }),
-        ),
-        opened: Timestamp::now(),
-        cookie: None,
-    }
-}
-
 /// Base directory for building overlong test paths on any host.
 #[cfg(windows)]
 fn long_base() -> &'static str {
@@ -795,7 +759,7 @@ fn an_ownerless_dhcp_flow_is_not_folded_to_system() {
         true,
         system_services::windows(),
         &dhcp_key(),
-        &ownerless_meta(),
+        &owner(0, None),
     );
 
     // It is not `System`, and no application: it is the no-owner row of its protocol.
@@ -830,7 +794,7 @@ fn an_ownerless_flow_is_filed_under_the_system_protocol_it_speaks() {
     };
     let filed = |enabled, key: &FlowKey| {
         processor
-            .resolve_flow_app_inner(enabled, system_services::windows(), key, &ownerless_meta())
+            .resolve_flow_app_inner(enabled, system_services::windows(), key, &owner(0, None))
             .1
     };
     let received_mdns = udp("224.0.0.251", 5353, "192.168.68.75", 5353);
@@ -868,14 +832,13 @@ async fn system_fold_verified_dhcp_service() {
         "Dhcp (svchost.exe)",
         111_000,
     );
-    let meta = verified_dhcp_meta(pid, 111_000);
+    let owner = owner(pid, None);
     let resolved = processor.resolve_flow_app_identity_inner(
         true,
         system_services::windows(),
         &dhcp_key(),
-        &meta,
+        &owner,
     );
-    assert_eq!(resolved.start_ts, 111_000);
     assert!(resolved.app_id > 0);
     assert_eq!(resolved.app, AppIdentity::system());
     // The fold must not mint the service's row or alert on the way through.
@@ -905,7 +868,7 @@ fn system_rejects_forged_service_labels_from_metadata() {
     let forged = r"C:\Temp\evil.exe::Dnscache";
     #[cfg(not(windows))]
     let forged = "/tmp/evil::Dnscache";
-    let meta = app_meta(459_107, forged, "Dnscache (svchost.exe)");
+    let owner = program(459_107, forged, "Dnscache (svchost.exe)", 0);
     let dns = FlowKey {
         protocol: Protocol::Udp,
         local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 50)),
@@ -915,7 +878,7 @@ fn system_rejects_forged_service_labels_from_metadata() {
         sharer: 0,
     };
     let (app_id, _, app_name) =
-        processor.resolve_flow_app_inner(true, system_services::windows(), &dns, &meta);
+        processor.resolve_flow_app_inner(true, system_services::windows(), &dns, &owner);
     assert_ne!(app_name, "system", "a forged label must never fold");
     assert_ne!(app_id, 0, "the flow keeps its (unverified) attribution");
 }
@@ -927,9 +890,9 @@ async fn system_keeps_user_owner_on_client_shape() {
     let before = processor.system_attribution_stats();
 
     let (app_path, app_name) = user_app();
-    let meta = app_meta(459_102, app_path, app_name);
+    let owner = program(459_102, app_path, app_name, 0);
     let (app_id, resolved_path, resolved_name) =
-        processor.resolve_flow_app_inner(true, system_services::windows(), &dhcp_key(), &meta);
+        processor.resolve_flow_app_inner(true, system_services::windows(), &dhcp_key(), &owner);
 
     assert!(app_id > 0);
     assert_eq!(resolved_path, app_path);
@@ -959,12 +922,12 @@ async fn system_alerts_once_for_rogue_dhcp_server() {
             ("/tmp/evil.exe", "evil.exe")
         }
     };
-    let meta = app_meta(459_103, evil_path, evil_name);
+    let owner = program(459_103, evil_path, evil_name, 0);
     let (app_id, app_path, app_name) = processor.resolve_flow_app_inner(
         true,
         system_services::windows(),
         &dhcp_server_key(),
-        &meta,
+        &owner,
     );
 
     // The record keeps its real attribution.
@@ -982,7 +945,7 @@ async fn system_alerts_once_for_rogue_dhcp_server() {
         true,
         system_services::windows(),
         &dhcp_server_key(),
-        &meta,
+        &owner,
     );
     assert!(
         recv_until_type!(events, "SYSTEM_SERVICE_IMPERSONATION").is_none(),
@@ -1002,7 +965,7 @@ async fn system_alert_keeps_evidence_despite_long_paths() {
     // display width too, so the message budget is proven, not assumed.
     let long_path = format!("{}{}", long_base(), "A".repeat(2000));
     let long_name = "€".repeat(256);
-    let meta = app_meta(459_108, &long_path, &long_name);
+    let owner = program(459_108, &long_path, &long_name, 0);
     let key = FlowKey {
         protocol: Protocol::Udp,
         local_addr: "fe80::1".parse().unwrap(),
@@ -1012,7 +975,7 @@ async fn system_alert_keeps_evidence_despite_long_paths() {
         sharer: 0,
     };
     let (_, app_path, _) =
-        processor.resolve_flow_app_inner(true, system_services::windows(), &key, &meta);
+        processor.resolve_flow_app_inner(true, system_services::windows(), &key, &owner);
     assert_eq!(app_path, long_path);
 
     let event =
@@ -1043,7 +1006,7 @@ fn system_disabled_mode_counts_without_folding() {
         false,
         system_services::windows(),
         &dhcp_key(),
-        &ownerless_meta(),
+        &owner(0, None),
     );
     assert_eq!(label, "Unknown (No Owner)");
 
@@ -1054,9 +1017,9 @@ fn system_disabled_mode_counts_without_folding() {
         "Dhcp (svchost.exe)",
         111_000,
     );
-    let meta = verified_dhcp_meta(pid, 111_000);
+    let owner = owner(pid, None);
     let (_, _, name) =
-        processor.resolve_flow_app_inner(false, system_services::windows(), &dhcp_key(), &meta);
+        processor.resolve_flow_app_inner(false, system_services::windows(), &dhcp_key(), &owner);
     assert!(
         name.contains("svchost.exe"),
         "audit mode must keep the resolved owner, got '{name}'"
@@ -1070,13 +1033,9 @@ fn system_disabled_mode_counts_without_folding() {
 #[test]
 fn system_never_folds_daemon_pid() {
     let (_dir, _, _, _, processor) = system_test_fixture();
-    let meta = FlowMeta {
-        owner: owner(std::process::id(), None),
-        opened: Timestamp::now(),
-        cookie: None,
-    };
+    let owner = owner(std::process::id(), None);
     let (app_id, app_path, app_name) =
-        processor.resolve_flow_app_inner(true, system_services::windows(), &dhcp_key(), &meta);
+        processor.resolve_flow_app_inner(true, system_services::windows(), &dhcp_key(), &owner);
     assert!(app_id > 0, "the daemon resolves to its real identity");
     assert_ne!(app_path, "");
     assert_ne!(app_name, "system");
@@ -1088,13 +1047,9 @@ fn system_pid_four_returns_system_without_further_rule() {
     let (_dir, _, _, _, processor) = system_test_fixture();
     let before = processor.system_attribution_stats();
 
-    let meta = FlowMeta {
-        owner: owner(4, None),
-        opened: Timestamp::now(),
-        cookie: None,
-    };
+    let owner = owner(4, None);
     let (app_id, app_path, app_name) =
-        processor.resolve_flow_app_inner(true, system_services::windows(), &dhcp_key(), &meta);
+        processor.resolve_flow_app_inner(true, system_services::windows(), &dhcp_key(), &owner);
 
     assert!(app_id > 0);
     assert_eq!(app_path, "System");
@@ -1276,13 +1231,9 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
         },
         seen: timestamp_of(now_ms),
     });
-    let meta = FlowMeta {
-        owner: owner(pid, Some(identity)),
-        opened: Timestamp::now(),
-        cookie: None,
-    };
+    let owner = owner(pid, Some(identity));
 
-    let connection = processor.resolve_app(&meta);
+    let connection = processor.resolve_app(&owner);
     let image = processor.hint_image(pid, instant_of(now_ms));
 
     assert_ne!(image.executable, 0, "a running process has an image");

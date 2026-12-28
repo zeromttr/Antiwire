@@ -311,6 +311,17 @@ impl Owner {
             Self::Kernel | Self::Unknown(_) => None,
         }
     }
+
+    /// When the owning process was created, in Unix epoch milliseconds, when that is known.
+    #[must_use]
+    pub fn start_ts(&self) -> Option<u64> {
+        let start_ts = match self {
+            Self::Process(process) => process.identity.start_ts,
+            Self::Partial { start_ts, .. } => *start_ts,
+            Self::Kernel | Self::Unknown(_) => 0,
+        };
+        (start_ts > 0).then_some(start_ts)
+    }
 }
 
 /// Why a flow's owner is not known.
@@ -337,20 +348,13 @@ pub enum UnknownCause {
     OutsideNamespace,
 }
 
-/// Attribution attached to flow lifecycle events.
+/// Who opened a flow, and when.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FlowMeta {
-    /// The flow's owner, which a later event may name better: a flow keeps the first
-    /// process it is given, and is renamed only for that process's path or for the
-    /// process that had its PID when it opened.
+    /// The flow's owner, which a later [`FlowEvent::OwnerChanged`] may name better.
     pub owner: Owner,
     /// When it opened.
     pub opened: Timestamp,
-    /// Per-socket identity, when the platform exposed one for this observation.
-    ///
-    /// Absent is common and never means "different socket": UDP on Windows, inferred opens,
-    /// and any flow seen before its backend could resolve a token all report `None`.
-    pub cookie: Option<SocketCookie>,
 }
 
 /// Incremental byte counts. Values are never absolute counters.
@@ -505,10 +509,22 @@ pub struct DnsFlushStats {
 }
 
 /// Unified event stream emitted on every supported operating system.
+///
+/// The events of one flow come in order, and its [`FlowKey`] is all that tells it from the
+/// others: a flow is opened once, then its owner may change, it moves bytes and it may
+/// finish, and it is closed once. Nothing is said of a key before its flow opens or after it
+/// closes, and a new flow on the same key opens only after the old one has closed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FlowEvent {
     /// A flow became visible to the native source.
     Opened(FlowKey, FlowMeta),
+    /// An open flow's owner is known better than it was, and is this one from here on.
+    ///
+    /// A flow keeps the first process it is given, and is renamed only for more of that
+    /// process, such as its path, or for the process that had its PID when it opened. On
+    /// Windows, one first owned by the kernel, which sends for others, takes the first user
+    /// process.
+    OwnerChanged(FlowKey, Owner),
     /// A flow's TCP connection is no longer established, and its socket is still open.
     ///
     /// This end has sent its FIN: the application shut down its sending side and may still
@@ -520,8 +536,10 @@ pub enum FlowEvent {
     /// that sees a connection change state: Linux eBPF and macOS packet capture. Windows
     /// and the socket-table fallbacks report only `Closed`.
     Finishing(FlowKey),
-    /// A flow terminated or aged out.
-    Closed(FlowKey, FlowMeta),
+    /// A flow ended, owned by the owner last named for it: its socket closed, or nothing had
+    /// been heard of it for 30 minutes and, of a TCP connection, the socket table no longer
+    /// shows it.
+    Closed(FlowKey),
     /// Incremental byte accounting for a flow.
     Bytes(FlowKey, ByteDelta),
     /// A process began, or was found running.

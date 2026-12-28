@@ -1,6 +1,6 @@
 use super::attribution::closed_owner_kind;
 use super::*;
-use crate::test_support::owner;
+use crate::test_support::program;
 use crate::test_support::{allocations, processor, saved_fixture};
 use antiwire_events::TrafficStreamingHub;
 use antiwire_policy::AppIdentity;
@@ -19,18 +19,8 @@ fn key(port: u16) -> FlowKey {
 
 fn metadata(pid: u32, path: &str, name: &str, start_ts: u64) -> FlowMeta {
     FlowMeta {
-        owner: owner(
-            pid,
-            Some(ProcessIdentity {
-                executable: path.to_owned(),
-                name: name.to_owned(),
-                start_ts,
-                replaced: false,
-                start_key: 0,
-            }),
-        ),
+        owner: program(pid, path, name, start_ts),
         opened: Timestamp::now(),
-        cookie: None,
     }
 }
 
@@ -39,7 +29,7 @@ fn byte_deltas_without_subscribers_allocate_no_identity_strings() {
     let f = saved_fixture();
     let traffic = TrafficStreamingHub::with_capacity(4);
     let p = processor(&f, traffic.clone());
-    let tracker = FlowTracker::with_processor(|_logs: &[NewConnectionLog]| {}, Some(p));
+    let tracker = FlowTracker::new(|_logs: &[NewConnectionLog]| {}, p);
     let name = format!("{}.exe", "n".repeat(83));
     let path = format!(r"C:\AllocationValidation\{}\{name}", "p".repeat(257));
     let k = key(59101);

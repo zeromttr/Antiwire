@@ -38,18 +38,15 @@ impl Backoff {
 pub const PROCESS_TABLE_CAP: usize = 65_536;
 /// How long a service or DLL host's label is kept before it is asked for again.
 pub const HOST_LABEL_CACHE_TTL_MS: u64 = 60 * 60_000;
-/// Host processes whose label is kept. Kept well above the active flow hard
-/// cap (`FLOW_ACTIVE_FLOWS_HARD_CAP`) so a busy host does not evict live
-/// flows' labels and ask the service database again for each.
+/// Host processes whose label is kept, as many as the flows netmet has open at
+/// most, so a busy host does not evict live flows' labels and ask the service
+/// database again for each.
 pub const HOST_LABEL_CACHE_CAP: u64 = 65_536;
 
 // ---- FlowTracker ----
 pub const FLOW_EVENT_QUEUE_CAPACITY: usize = 8192;
-pub const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-pub const FLOW_ACTIVE_FLOWS_HARD_CAP: usize = 32_768;
-/// Flows evicted from tracking while the collector still has them open, whose owners are
-/// kept in case they carry bytes again. With the tracked ones, as many as it tracks.
-pub const FLOW_EVICTED_OWNERS_CAP: usize = 32_768;
+/// Events the collector may be ahead of the tracker by before it waits.
+pub const FLOW_FORWARD_QUEUE_CAPACITY: usize = 65_536;
 /// Cadence for persisting what is new about active flows to SQLite: rows, names, owners,
 /// and the bytes of a flow whose bytes were last written at least a
 /// `FLOW_BYTE_SAVE_INTERVAL` ago. 100 ms matches the write coalescing window below.
@@ -59,7 +56,8 @@ pub const FLOW_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// daemon that is killed loses, so it trades write rate for latency. One second matches
 /// how often the records page reads them.
 pub const FLOW_BYTE_SAVE_INTERVAL: Duration = Duration::from_secs(1);
-pub const FLOW_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the tracker's counters are logged and the collector's event lag is checked.
+pub const FLOW_TELEMETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Least time between two info lines on how flows were attributed.
 pub const FLOW_ATTRIBUTION_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// How late the collector's source may deliver its events before the dashboard says so.

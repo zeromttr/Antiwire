@@ -8,7 +8,8 @@
 
 #![cfg(target_os = "macos")]
 
-use netmetrics::{Collector, CookieSource, DegradeReason, FlowEvent, Protocol, endpoint_owner};
+use netmetrics::{Collector, DegradeReason, FlowEvent, Protocol, endpoint_owner};
+use netmetrics_core::test_support::owner_told;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
 use std::time::Duration;
@@ -61,12 +62,11 @@ fn a_capture_that_cannot_start_falls_back_and_still_lists_connections() {
     let client_port = client.local_addr().expect("client address").port();
     let pid = std::process::id();
     let listed = || {
-        events.lock().expect("events").iter().any(|event| {
-            matches!(event, FlowEvent::Opened(key, meta)
-                if key.protocol == Protocol::Tcp
-                    && key.local_port == client_port
-                    && meta.owner.pid() == Some(pid)
-                    && meta.cookie.is_some_and(|cookie| cookie.source == CookieSource::Synthetic))
+        let events = events.lock().expect("events");
+        events.iter().filter_map(owner_told).any(|(key, owner)| {
+            key.protocol == Protocol::Tcp
+                && key.local_port == client_port
+                && owner.pid() == Some(pid)
         })
     };
     common::wait_until(WAIT, listed);

@@ -34,6 +34,9 @@ const SETTLE_SKEW: Duration = Duration::from_millis(50);
 /// were logged, and the close may be delivered at once. Closed before those came, a flow
 /// would be opened again by them, with nothing left to close it.
 const UDP_CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// How long a flow may go without an event before it is asked whether it is still open. Its
+/// close was lost, as when a queue was full, or its source gives none.
+const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// Most closed UDP sockets waiting. Beyond it, those that waited longest are closed early.
 const MAX_CLOSED_UDP: usize = 4_096;
 
@@ -292,6 +295,41 @@ impl Engine {
         }
     }
 
+    /// Closes the UDP flows no event came for in [`IDLE_LIMIT`] by `now`, and returns whether
+    /// a TCP connection was quiet as long, which [`Self::close_idle_tcp`] is to settle.
+    pub(super) fn close_idle_udp(&mut self, now: Instant, out: &mut Vec<FlowEvent>) -> bool {
+        let Some(since) = now.checked_sub(IDLE_LIMIT) else {
+            return false;
+        };
+        for key in self.flows.idle(Protocol::Udp, since) {
+            let closed = self.flows.close(&key);
+            self.close_displaced(closed, out);
+        }
+        !self.flows.idle(Protocol::Tcp, since).is_empty()
+    }
+
+    /// Closes the TCP flows no event came for in [`IDLE_LIMIT`] by `now`, but for those
+    /// `established` finds in the socket table, read since they were that quiet. A connection
+    /// may be quiet for hours, so it is asked for again once the limit has passed anew.
+    pub(super) fn close_idle_tcp(
+        &mut self,
+        now: Instant,
+        established: impl Fn(&FlowKey) -> bool,
+        out: &mut Vec<FlowEvent>,
+    ) {
+        let Some(since) = now.checked_sub(IDLE_LIMIT) else {
+            return;
+        };
+        for key in self.flows.idle(Protocol::Tcp, since) {
+            if established(&key) {
+                self.flows.still_open(&key, now);
+            } else {
+                let closed = self.flows.close(&key);
+                self.close_displaced(closed, out);
+            }
+        }
+    }
+
     /// Releases everything held, then publishes every pending byte count.
     pub(super) fn flush_pending(&mut self, out: &mut Vec<FlowEvent>) {
         if let Some((dns, flows)) = self.hold.as_mut().map(Hold::take_all) {
@@ -309,7 +347,7 @@ impl Engine {
         self.flush_pending(out);
         let flushed = out.len();
         for record in self.flows.close_all() {
-            publish_close(record, out);
+            publish_close(&record, out);
         }
         self.released_unsettled.clear();
         self.closed_udp.clear();
@@ -410,16 +448,19 @@ impl Engine {
         let Some(opened) = self.flows.opened(&key).filter(|&opened| opened <= at) else {
             return;
         };
-        if pid > 0 {
-            let process = self.processes.at(pid, opened);
-            self.flows.adopt_pid_if_present(key, pid, process);
-        }
+        let renamed = pid > 0
+            && self
+                .flows
+                .adopt_pid_if_present(key, pid, self.processes.at(pid, opened));
         // A held flow closes once it is released, so a start that arrives in the meantime
         // still names it.
         if let Some(held) = self.hold.as_mut().and_then(|hold| hold.flow_mut(&key)) {
             held.closing = true;
             self.own_held(key, now, out);
             return;
+        }
+        if renamed {
+            self.publish_owner(key, out);
         }
         let closed = self.flows.close(&key);
         self.close_displaced(closed, out);
@@ -522,7 +563,7 @@ impl Engine {
         out: &mut Vec<FlowEvent>,
     ) {
         let (pid, start_ts) = (process.pid, process.identity.start_ts);
-        // A start for an earlier, older or unverified generation is not republished.
+        // A start for an earlier, older or unverified generation is not published.
         let latest = self.processes.started(process, seen).cloned();
         if let Some(identity) = latest {
             out.push(FlowEvent::ProcessStarted {
@@ -563,7 +604,7 @@ impl Engine {
     /// and names the flow for it; a flow with no owner, or the kernel's, is given
     /// that process first. A held flow is released, with the DNS events its process sent
     /// before it, when the process table holds that start, or when the process is the kernel,
-    /// which has none to wait for. Another is republished when its name changes.
+    /// which has none to wait for. Another's owner is published when it changes.
     ///
     /// A key logged before the flow opened, by more than the clocks can disagree, is an
     /// earlier socket's on the same addresses, and its process may be one the table no longer
@@ -599,10 +640,8 @@ impl Engine {
         let renamed = self
             .flows
             .name_by_start_key(key, pid, start_key, &self.processes);
-        if (adopted || renamed)
-            && let Some(record) = self.flows.get(&key)
-        {
-            self.publish_renamed(record.key, record.meta, out);
+        if adopted || renamed {
+            self.publish_owner(key, out);
         }
     }
 
@@ -791,17 +830,17 @@ impl Engine {
     }
 
     /// Names `pid`'s flows again, each for the process the table now says opened it, by its
-    /// start key or else the time, and republishes those it names better. A held flow is
-    /// published under its new name when it is released.
+    /// start key or else the time, and publishes the owners of those it names better. A held
+    /// flow is published under its new name when it is released.
     fn rename_flows(&mut self, pid: u32, out: &mut Vec<FlowEvent>) {
-        for record in self.flows.update_process(pid, &self.processes) {
-            self.publish_renamed(record.key, record.meta, out);
+        for key in self.flows.update_process(pid, &self.processes) {
+            self.publish_owner(key, out);
         }
     }
 
-    /// Republishes a flow under the name it was given again, unless it is held: a held flow
-    /// is published under its name when it is released.
-    fn publish_renamed(&mut self, key: FlowKey, meta: FlowMeta, out: &mut Vec<FlowEvent>) {
+    /// Publishes the owner the flow at `key` was given in place of the one it had, unless it
+    /// is held: a held flow is published under its name when it is released.
+    fn publish_owner(&mut self, key: FlowKey, out: &mut Vec<FlowEvent>) {
         if self.is_held(key) {
             return;
         }
@@ -810,7 +849,9 @@ impl Engine {
         {
             hold.count_corrected_late();
         }
-        out.push(FlowEvent::Opened(key, meta));
+        if let Some(FlowRecord { meta, .. }) = self.flows.get(&key) {
+            out.push(FlowEvent::OwnerChanged(key, meta.owner));
+        }
     }
 
     fn stop_process(
@@ -874,9 +915,9 @@ impl Engine {
         }
     }
 
-    /// Closes the rows an upsert displaced, then republishes the flow when its identity
-    /// changed. A new flow whose owner has not settled is held instead, and a held flow is
-    /// published as it is when it is released. `start_key` is the start key of the process
+    /// Closes the rows an upsert displaced, then publishes a new flow, or the owner of one
+    /// tracked before when that changed. A new flow whose owner has not settled is held
+    /// instead, and a held flow is published as it is when it is released. `start_key` is the start key of the process
     /// that opened a new flow, or zero when unknown.
     fn publish_upsert(
         &mut self,
@@ -889,21 +930,21 @@ impl Engine {
         // A superseded row must close before the replacement opens, so consumers see a clean
         // boundary between the two sockets rather than an overlap.
         self.close_displaced(outcome.superseded, out);
-        if !(outcome.inserted || outcome.attribution_changed || outcome.cookie_learned) {
-            return;
-        }
-        if self.is_held(outcome.key) {
-            // With a start key, the caller keys the held flow ([`Self::key_flow`]).
-            if outcome.attribution_changed && start_key == 0 {
-                self.own_held(outcome.key, now, out);
+        if !outcome.inserted {
+            if outcome.attribution_changed {
+                if !self.is_held(outcome.key) {
+                    self.publish_owner(outcome.key, out);
+                } else if start_key == 0 {
+                    // With a start key, the caller keys the held flow ([`Self::key_flow`]).
+                    self.own_held(outcome.key, now, out);
+                }
             }
             return;
         }
         let Some(record) = self.flows.get(&outcome.key) else {
             return;
         };
-        if outcome.inserted
-            && let Some(hold) = self.hold.as_mut()
+        if let Some(hold) = self.hold.as_mut()
             && let Some(opened) = self.flows.opened(&outcome.key)
         {
             let owner = &record.meta.owner;
@@ -1147,7 +1188,7 @@ impl Engine {
             if let Some(delta) = self.coalescer.take(&record.key) {
                 out.push(FlowEvent::Bytes(record.key, delta));
             }
-            publish_close(record, out);
+            publish_close(&record, out);
         }
     }
 }
@@ -1198,9 +1239,9 @@ fn request_tcpip_events() {
 }
 
 /// Publishes the close of the flow `record`, counting the owner it closed with.
-fn publish_close(record: FlowRecord, out: &mut Vec<FlowEvent>) {
+fn publish_close(record: &FlowRecord, out: &mut Vec<FlowEvent>) {
     ATTRIBUTION.flow_closed(&record.meta.owner);
-    out.push(FlowEvent::Closed(record.key, record.meta));
+    out.push(FlowEvent::Closed(record.key));
 }
 
 /// The flow an event is about, for the five events keyed by one.

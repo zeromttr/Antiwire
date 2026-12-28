@@ -12,7 +12,7 @@ use antiwire_policy::{AppIdentity, DomainBlockSource, FIREWALL_RULE_LABEL, RuleE
 use antiwire_store::{NewConnectionLog, Store};
 use arc_swap::ArcSwap;
 use netmetrics_core::{
-    ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, ProcessInfo, Protocol, WINDOWS_SYSTEM_PID,
+    ByteDelta, FlowEvent, FlowKey, Owner, Protocol, Timestamp, WINDOWS_SYSTEM_PID,
 };
 use parking_lot::{Mutex, RwLock};
 use time::OffsetDateTime;
@@ -223,7 +223,11 @@ impl FlowProcessor {
                     .process_started(process, *seen);
                 // A reused PID must not inherit its predecessor's names as
                 // confirmed. Hints recorded since the start are this process's.
-                if let Some(started) = self.process_start(process.pid, process.identity.start_ts) {
+                if let Some(started) = self
+                    .app_resolver
+                    .processes()
+                    .start_of(process.pid, process.identity.start_ts)
+                {
                     self.dns_hints
                         .write()
                         .forget_before(process.pid, netmetrics::counting_sleep(started));
@@ -237,7 +241,7 @@ impl FlowProcessor {
             } if self
                 .app_resolver
                 .processes()
-                .must_ask(ReportedOwner::of(attribution).pid, *observed_at) =>
+                .must_ask(owner_pid(attribution), *observed_at) =>
             {
                 return false;
             }
@@ -258,7 +262,7 @@ impl FlowProcessor {
                 ttl_ms,
                 observed_at,
             } => {
-                let pid = ReportedOwner::of(attribution).pid;
+                let pid = owner_pid(attribution);
                 // Parsed once, which also canonicalizes IPv6 spellings and drops
                 // what is not an address.
                 let addresses: Vec<IpAddr> = answers
@@ -285,14 +289,21 @@ impl FlowProcessor {
 
     /// The application of the owner netmet names for a flow. netmet names the process
     /// that had the PID when the flow opened, never one that took the PID over since.
-    pub(crate) fn resolve_app(&self, meta: &FlowMeta) -> ResolvedApplication {
-        let identity = self.app_resolver.processes().identity_of(&meta.owner);
-        self.app_resolver.application_for(identity)
+    pub(crate) fn resolve_app(&self, owner: &Owner) -> ResolvedApplication {
+        let identity = self.app_resolver.processes().identity_of(owner);
+        self.app_resolver.application_for(identity.app)
     }
 
-    /// When the process of `pid` that netmet dates `start_ts` started, if it reported it.
-    pub(crate) fn process_start(&self, pid: u32, start_ts: u64) -> Option<Instant> {
-        self.app_resolver.processes().start_of(pid, start_ts)
+    /// When the process `owner` names started, for a flow that opened at `opened`: as netmet
+    /// reported it, or else by the date it gives. Both are as DNS hints are stamped
+    /// ([`netmetrics::counting_sleep`]).
+    pub(crate) fn process_started(&self, owner: &Owner, opened: Timestamp) -> Option<Instant> {
+        let start_ts = owner.start_ts()?;
+        self.app_resolver
+            .processes()
+            .start_of(owner_pid(owner), start_ts)
+            .map(netmetrics::counting_sleep)
+            .or_else(|| opened.back_to(start_ts))
     }
 
     /// Enrich a log whose byte counters represent the flow's lifetime totals.
@@ -489,23 +500,12 @@ impl FlowProcessor {
     }
 }
 
-/// Which process netmet says owns a flow: its PID, zero for none, and the creation time
-/// it gives. The kernel is the System process's PID on Windows and no owner elsewhere.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ReportedOwner {
-    pub(crate) pid: u32,
-    pub(crate) start_ts: Option<u64>,
-}
-
-impl ReportedOwner {
-    pub(crate) fn of(owner: &Owner) -> Self {
-        let (pid, start_ts) = match owner {
-            Owner::Process(ProcessInfo { pid, identity }) => (*pid, Some(identity.start_ts)),
-            Owner::Partial { pid, start_ts, .. } => (*pid, Some(*start_ts)),
-            Owner::Kernel if cfg!(windows) => (WINDOWS_SYSTEM_PID, None),
-            _ => (0, None),
-        };
-        Self { pid, start_ts }
+/// The PID of `owner`, zero when it is no process. On Windows the kernel is the System
+/// process.
+pub(crate) fn owner_pid(owner: &Owner) -> u32 {
+    match owner {
+        Owner::Kernel if cfg!(windows) => WINDOWS_SYSTEM_PID,
+        owner => owner.pid().unwrap_or(0),
     }
 }
 

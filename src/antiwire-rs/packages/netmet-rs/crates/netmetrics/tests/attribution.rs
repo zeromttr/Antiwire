@@ -305,8 +305,8 @@ fn slice<T>(list: Option<&Vec<T>>) -> &[T] {
 /// The collector's events and the truth lines, indexed for the join.
 #[derive(Default)]
 struct Index<'a> {
-    /// Each event's owner, and whether the event was the close.
-    owners: HashMap<Join, Vec<(bool, &'a FlowMeta)>>,
+    /// Each owner named for a flow, and whether the flow had opened with another.
+    owners: HashMap<Join, Vec<(bool, FlowMeta)>>,
     /// Each helper's use of the endpoints: its PID, and when the use began and ended.
     uses: HashMap<Join, Vec<(u32, u64, u64)>>,
     blamed: HashMap<String, Vec<&'a Owner>>,
@@ -321,39 +321,41 @@ impl<'a> Index<'a> {
     fn new<'t>(events: &'a [FlowEvent], truths: impl IntoIterator<Item = &'t Truth>) -> Self {
         let mut index = Self::default();
         // The bytes of each open flow, and its last owner.
-        let mut open: HashMap<FlowKey, (u64, Option<u32>)> = HashMap::new();
-        let mut count = |key: FlowKey, (bytes, owner)| {
-            *index.counted.entry((join(key), owner)).or_default() += bytes;
+        let mut open: HashMap<FlowKey, (u64, FlowMeta)> = HashMap::new();
+        let mut count = |key: FlowKey, (bytes, meta): (u64, FlowMeta)| {
+            *index
+                .counted
+                .entry((join(key), meta.owner.pid()))
+                .or_default() += bytes;
         };
         for event in events {
-            match event {
+            let (key, renamed) = match event {
                 FlowEvent::Opened(key, meta) => {
-                    open.entry(*key).or_default().1 = meta.owner.pid();
+                    open.insert(*key, (0, meta.clone()));
+                    (key, false)
+                }
+                FlowEvent::OwnerChanged(key, owner) => {
+                    open.get_mut(key).expect("an open flow").1.owner = owner.clone();
+                    (key, true)
                 }
                 FlowEvent::Bytes(key, delta) => {
-                    open.entry(*key).or_default().0 += delta.sent + delta.received;
+                    open.get_mut(key).expect("an open flow").0 += delta.sent + delta.received;
+                    continue;
                 }
-                FlowEvent::Closed(key, meta) => {
-                    let (bytes, _) = open.remove(key).unwrap_or_default();
-                    count(*key, (bytes, meta.owner.pid()));
+                FlowEvent::Closed(key) => {
+                    count(*key, open.remove(key).expect("an open flow"));
+                    continue;
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            let owners = index.owners.entry(join(*key)).or_default();
+            owners.push((renamed, open[key].1.clone()));
         }
         for (key, flow) in open {
             count(key, flow);
         }
         for event in events {
             let (name, owner) = match event {
-                FlowEvent::Opened(key, meta) | FlowEvent::Closed(key, meta) => {
-                    let closed = matches!(event, FlowEvent::Closed(..));
-                    index
-                        .owners
-                        .entry(join(*key))
-                        .or_default()
-                        .push((closed, meta));
-                    continue;
-                }
                 FlowEvent::DnsQuery(query) => (&query.name, &query.requester),
                 FlowEvent::DnsResolvedWithMetadata {
                     query, attribution, ..
@@ -378,7 +380,7 @@ impl<'a> Index<'a> {
         index
     }
 
-    /// Scores a flow by the worst owner on its events that opened during its use, or
+    /// Scores a flow by the worst owner named for those that opened during its use, or
     /// Unknown. Scores a DNS question with [`dns_score`].
     fn score(&self, truth: &Truth) -> Score {
         let key = match &truth.observed {
@@ -391,7 +393,7 @@ impl<'a> Index<'a> {
         };
         let owners = slice(self.owners.get(&key)).iter();
         let owners = owners.filter(|(_, meta)| self.counts(key, truth, meta));
-        let score = |(_, meta): &(bool, &FlowMeta)| owner_score(truth, &meta.owner);
+        let score = |(_, meta): &(bool, FlowMeta)| owner_score(truth, &meta.owner);
         owners.map(score).max().unwrap_or(Score::Unknown)
     }
 
@@ -421,13 +423,13 @@ impl<'a> Index<'a> {
             Observed::Flow(key) => join(*key),
             Observed::Dns(name) => return format!("{truth} <- {:?}", slice(self.blamed.get(name))),
         };
-        let owner = |&(closed, meta): &(bool, &FlowMeta)| {
+        let owner = |(renamed, meta): &(bool, FlowMeta)| {
             let mark = if self.counts(key, truth, meta) {
                 "*"
             } else {
                 ""
             };
-            let event = if closed { "closed" } else { "opened" };
+            let event = if *renamed { "renamed" } else { "opened" };
             let owner = match &meta.owner {
                 Owner::Process(ProcessInfo { pid, identity }) => format!(
                     "pid {pid} {} started {} key {}",
@@ -1269,7 +1271,6 @@ fn owner(pid: u32, executable: &str, name: &str, start_ts: u64) -> FlowMeta {
     FlowMeta {
         owner,
         opened: moment(1_000_150),
-        cookie: None,
     }
 }
 
@@ -1405,7 +1406,8 @@ fn bytes_are_compared_by_process() {
         FlowEvent::Bytes(key, delta(512, 0)),
         FlowEvent::Opened(apart, owner(41, &truth.path, "", 999_900)),
         FlowEvent::Bytes(apart, delta(0, 256)),
-        FlowEvent::Closed(key, right.clone()),
+        FlowEvent::OwnerChanged(key, right.owner.clone()),
+        FlowEvent::Closed(key),
         FlowEvent::Opened(key, right),
         FlowEvent::Bytes(key, delta(100, 28)),
     ];
@@ -1420,7 +1422,7 @@ fn bytes_are_compared_by_process() {
     assert_eq!(index.bytes(&[question]), [0; 3]);
     // The bytes of both counted for one are not those of the other.
     let all = FlowEvent::Bytes(key, delta(2_048, 0));
-    let events = [events[5].clone(), all];
+    let events = [events[6].clone(), all];
     let index = Index::new(&events, [&truth, &other]);
     assert_eq!(index.bytes(&[truth, other]), [2_048, 1_024, 1_024]);
     assert_eq!(percent(1_024, 2_047), "50.0%");

@@ -27,7 +27,7 @@ impl<S: FlowStore> FlowTracker<S> {
     }
 
     pub(crate) fn flow_pid_for_test(&self, key: &FlowKey) -> Option<u32> {
-        self.active.lock().get(key).map(|flow| flow.pid)
+        self.active.lock().get(key).map(|flow| flow.owner.pid)
     }
 
     /// Says the tracker heard of the flow at `key` long enough ago that its row is no
@@ -47,9 +47,8 @@ impl<S: FlowStore> FlowTracker<S> {
     }
 
     pub(crate) fn flow_identity_for_test(&self, key: &FlowKey) -> Option<(i32, String, String)> {
-        self.active
-            .lock()
-            .get(key)
-            .map(|flow| (flow.app_id, flow.app.path.clone(), flow.app.name.clone()))
+        let active = self.active.lock();
+        let owner = &active.get(key)?.owner;
+        Some((owner.app_id, owner.app.path.clone(), owner.app.name.clone()))
     }
 }

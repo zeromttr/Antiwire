@@ -18,8 +18,6 @@ use std::time::Duration;
 #[test]
 #[ignore = "requires Windows sudo; starts a real kernel ETW session"]
 fn live_traffic_reaches_the_store_with_byte_deltas() {
-    // A production processor (not the bare tracker) so the System-service
-    // attribution path runs exactly as the daemon runs it.
     let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(16);
     let (processor, _, history) = test_support::build_processor(
@@ -30,10 +28,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
     );
     let processor = Arc::new(processor);
 
-    let tracker = Arc::new(FlowTracker::with_processor(
-        history,
-        Some(Arc::clone(&processor)),
-    ));
+    let tracker = Arc::new(FlowTracker::new(history, Arc::clone(&processor)));
 
     let mut bridge = NetmetBridge::new();
     let rx = bridge
@@ -59,6 +54,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
         while let Some(event) = rx.recv().await {
             let name = match &event {
                 netmetrics_core::FlowEvent::Opened(..) => "opened",
+                netmetrics_core::FlowEvent::OwnerChanged(..) => "owner changed",
                 netmetrics_core::FlowEvent::Closed(..) => "closed",
                 netmetrics_core::FlowEvent::Bytes(_, delta) => {
                     let mut t = totals.lock().unwrap();

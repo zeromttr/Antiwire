@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 /// When attribution was last reported at info level, and the counts it showed.
 ///
-/// Maintenance runs every few seconds; the report comes at most once per
+/// The counters are read every few seconds; the report comes at most once per
 /// [`FLOW_ATTRIBUTION_REPORT_INTERVAL`], and only when flows went unowned, the owner
 /// sources disagreed, or owner records or process lifecycle events were dropped since the
 /// last one.
@@ -70,13 +70,9 @@ impl<S: FlowStore> FlowTracker<S> {
         let closed_owners = self.closed_owner_stats();
         let attribution = netmetrics::attribution_stats();
         let event_lag = netmetrics::event_clock_lag();
-        let system_folds = self
-            .processor
-            .as_ref()
-            .map(|processor| processor.system_attribution_stats());
+        let system_folds = self.processor.system_attribution_stats();
         tracing::debug!(
             ?closed_owners,
-            inferred_opens = self.inferred_opens(),
             ?attribution,
             ?event_lag,
             ?system_folds,
@@ -92,11 +88,9 @@ impl<S: FlowStore> FlowTracker<S> {
         if let Some(health) = &self.collector_health {
             report_event_lag(health, event_lag);
         }
-        if let Some(processor) = &self.processor {
-            let domains = processor.domain_lookup_stats();
-            let dns_event_flushes = netmetrics::dns_event_flush_stats();
-            tracing::debug!(?domains, ?dns_event_flushes, "connection domain telemetry");
-        }
+        let domains = self.processor.domain_lookup_stats();
+        let dns_event_flushes = netmetrics::dns_event_flush_stats();
+        tracing::debug!(?domains, ?dns_event_flushes, "connection domain telemetry");
     }
 
     /// Reports a collector capability loss, once per stable reason category.

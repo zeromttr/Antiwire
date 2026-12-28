@@ -83,7 +83,8 @@ impl Queue {
                     return None;
                 }
             }
-            FlowEvent::Opened(key, _) | FlowEvent::Closed(key, _) => {
+            // Bytes that follow are of the next flow on the key.
+            FlowEvent::Closed(key) => {
                 self.merge.remove(key);
             }
             _ => {}
@@ -190,10 +191,11 @@ impl<E: Fn(&FlowEvent) -> bool> CollectorForwarder<E> {
         tx: mpsc::Sender<FlowEvent>,
         take_evidence: E,
     ) -> std::io::Result<(Self, QueueLimit)> {
-        let capacity = antiwire_tuning::FLOW_ACTIVE_FLOWS_HARD_CAP
-            .saturating_mul(2)
-            .max(1024);
-        Self::with_capacity(tx, capacity, take_evidence)
+        Self::with_capacity(
+            tx,
+            antiwire_tuning::FLOW_FORWARD_QUEUE_CAPACITY,
+            take_evidence,
+        )
     }
 
     fn with_capacity(
@@ -290,7 +292,6 @@ mod tests {
         FlowMeta {
             owner: owner(42, None),
             opened: Timestamp::now(),
-            cookie: None,
         }
     }
 
@@ -299,19 +300,21 @@ mod tests {
         false
     }
 
-    /// Bytes counted before a flow's open or close reach the tracker ahead of
-    /// it, and bytes counted after it never merge backwards across it.
+    /// Bytes counted before a flow's close reach the tracker ahead of it, and
+    /// those of the next flow on the key never merge backwards across it.
     #[test]
     fn a_batch_reaches_the_tracker_in_collector_order() {
         let (tx, mut rx) = mpsc::channel(1);
         let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 16, queue_all).unwrap();
         let bytes = |sent| FlowEvent::Bytes(key(), ByteDelta { sent, received: 0 });
         let mut events = vec![
-            bytes(1),
             FlowEvent::Opened(key(), meta()),
+            bytes(1),
             bytes(2),
+            FlowEvent::Closed(key()),
+            FlowEvent::Opened(key(), meta()),
             bytes(3),
-            FlowEvent::Closed(key(), meta()),
+            bytes(4),
         ];
         forwarder.on_batch(&mut events);
         assert_eq!(events, []);
@@ -325,10 +328,11 @@ mod tests {
             matches!(
                 seen[..],
                 [
-                    FlowEvent::Bytes(_, ByteDelta { sent: 1, .. }),
                     FlowEvent::Opened(..),
-                    FlowEvent::Bytes(_, ByteDelta { sent: 5, .. }),
+                    FlowEvent::Bytes(_, ByteDelta { sent: 3, .. }),
                     FlowEvent::Closed(..),
+                    FlowEvent::Opened(..),
+                    FlowEvent::Bytes(_, ByteDelta { sent: 7, .. }),
                 ]
             ),
             "got {seen:?}"
@@ -349,7 +353,7 @@ mod tests {
                 },
             )]);
         }
-        forwarder.on_batch(&mut vec![FlowEvent::Closed(key(), meta())]);
+        forwarder.on_batch(&mut vec![FlowEvent::Closed(key())]);
         drop(forwarder);
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -387,8 +391,7 @@ mod tests {
         let bytes = |sent| FlowEvent::Bytes(key(), ByteDelta { sent, received: 0 });
         let mut queue = Queue::new(2);
         assert!(queue.push(bytes(1)).is_none());
-        let closed = meta();
-        assert!(queue.push(FlowEvent::Closed(key(), closed)).is_none());
+        assert!(queue.push(FlowEvent::Closed(key())).is_none());
         // The flow's close ends merging into its bytes, so these need a slot.
         assert!(matches!(queue.push(bytes(2)), Some(FlowEvent::Bytes(..))));
         assert!(matches!(

@@ -9,7 +9,7 @@ use moka::sync::Cache;
 use time::OffsetDateTime;
 use tracing::warn;
 
-use crate::process_resolver::{ProcessIdentities, ResolvedIdentity};
+use crate::process_resolver::ProcessIdentities;
 use crate::sanitize;
 
 /// Re-points persisted firewall rules when an application's executable moves.
@@ -39,12 +39,11 @@ pub struct AppIdResolver {
     processes: ProcessIdentities,
 }
 
-/// Application attribution and the process-instance evidence that selected it.
+/// An application, and its row.
 pub(crate) struct ResolvedApplication {
-    /// Its row, or zero when the store would not take one.
+    /// Zero when the store would not take one.
     pub app_id: i32,
     pub app: AppIdentity,
-    pub start_ts: u64,
 }
 
 /// What tells one application from another here: its kind, and its path or, when it is
@@ -97,18 +96,12 @@ impl AppIdResolver {
         &self.processes
     }
 
-    /// The application row for an already resolved identity, created on first sight.
-    pub(crate) fn application_for(&self, identity: ResolvedIdentity) -> ResolvedApplication {
+    /// `app` with its row, created on first sight.
+    pub(crate) fn application_for(&self, app: AppIdentity) -> ResolvedApplication {
         ResolvedApplication {
-            app_id: self.get_or_create_app_id(&identity.app),
-            app: identity.app,
-            start_ts: identity.start_ts,
+            app_id: self.get_or_create_app_id(&app),
+            app,
         }
-    }
-
-    /// The application row for `app`, an owner that is no process.
-    pub(crate) fn application_without_process(&self, app: AppIdentity) -> ResolvedApplication {
-        self.application_for(ResolvedIdentity { app, start_ts: 0 })
     }
 
     /// Returns the database id for `app`, creating the application row when needed, or

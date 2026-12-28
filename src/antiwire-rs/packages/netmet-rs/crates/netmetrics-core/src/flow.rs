@@ -15,7 +15,11 @@ mod tests;
 #[derive(Debug)]
 struct FlowEntry {
     meta: FlowMeta,
-    /// When the latest event on it happened.
+    /// Its socket's identity, when a source gave one. Without one, nothing says that the
+    /// flow is another socket's than its events are.
+    cookie: Option<SocketCookie>,
+    /// When the latest event on it happened, or when the socket table last showed it open
+    /// ([`FlowTable::still_open`]).
     last_event: Instant,
     generation: u64,
     /// True once the backend reported the connection no longer established
@@ -59,8 +63,6 @@ pub struct UpsertOutcome {
     pub inserted: bool,
     /// Whether a pre-existing flow gained or changed PID/process attribution.
     pub attribution_changed: bool,
-    /// Whether a pre-existing flow adopted a socket cookie it did not previously have.
-    pub cookie_learned: bool,
     /// Least-recently-used row displaced by the insert.
     pub evicted: Option<FlowRecord>,
     /// Row displaced because its cookie proved the tuple is now a different socket.
@@ -185,7 +187,7 @@ impl FlowTable {
         }
         let first = self.entries.get(&key);
         let owner = first.and_then(|flow| {
-            let same_socket = cookie.is_some() && flow.meta.cookie == cookie;
+            let same_socket = cookie.is_some() && flow.cookie == cookie;
             flow.meta.owner.pid().filter(|_| !same_socket)
         });
         if owner == Some(pid) {

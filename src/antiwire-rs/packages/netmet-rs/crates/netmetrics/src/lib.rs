@@ -39,10 +39,9 @@ pub use collector::system_resolver::is_system_resolver;
 pub use collector::{Collector, FlowConsumer};
 pub use config::CollectorBuilder;
 pub use netmetrics_core::{
-    AttributionStats, ByteDelta, CookieSource, DegradeReason, DnsCallerIdentity, DnsCorrelationId,
-    DnsFlushStats, DnsQueryEvent, FlowEvent, FlowKey, FlowMeta, LocalEndpoint, MetricsError, Owner,
-    Ownership, ProcessIdentity, ProcessInfo, Protocol, SocketCookie, SocketOwnerSnapshot,
-    UnknownCause,
+    AttributionStats, ByteDelta, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsFlushStats,
+    DnsQueryEvent, FlowEvent, FlowKey, FlowMeta, LocalEndpoint, MetricsError, Owner, Ownership,
+    ProcessIdentity, ProcessInfo, Protocol, SocketOwnerSnapshot, UnknownCause,
 };
 #[cfg(target_os = "linux")]
 pub use netmetrics_linux::process_executable;

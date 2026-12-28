@@ -23,11 +23,6 @@ fn set_identity(step: i64, identity: &mut ProcessIdentity) {
     identity.start_ts = date(step, identity.start_ts);
 }
 
-fn set_meta(step: i64, meta: &mut FlowMeta) {
-    meta.opened.unix_ms = date(step, meta.opened.unix_ms);
-    set_owner(step, &mut meta.owner);
-}
-
 fn set_owner(step: i64, owner: &mut Owner) {
     if let Owner::Process(process) = owner {
         set_identity(step, &mut process.identity);
@@ -70,14 +65,18 @@ fn sourced(step: i64, mut event: BackendEvent) -> BackendEvent {
 fn published(step: i64, mut event: FlowEvent) -> FlowEvent {
     let set = |time: &mut Timestamp| time.unix_ms = date(step, time.unix_ms);
     match &mut event {
-        FlowEvent::Opened(_, meta) | FlowEvent::Closed(_, meta) => set_meta(step, meta),
+        FlowEvent::Opened(_, meta) => {
+            set(&mut meta.opened);
+            set_owner(step, &mut meta.owner);
+        }
+        FlowEvent::OwnerChanged(_, owner) => set_owner(step, owner),
         FlowEvent::DnsQuery(query) => set_owner(step, &mut query.requester),
         FlowEvent::ProcessStarted { process, seen } => {
             set(seen);
             set_identity(step, &mut process.identity);
         }
         FlowEvent::ProcessStopped { stopped, .. } => set(stopped),
-        FlowEvent::Bytes(..) => {}
+        FlowEvent::Bytes(..) | FlowEvent::Closed(..) => {}
         other => panic!("no script publishes {other:?}"),
     }
     event
@@ -261,12 +260,9 @@ fn a_set_clock_changes_the_dates_and_nothing_else() {
             .map(|(name, script)| (name, trace_held(script)))
             .collect();
         for (name, events) in &unset {
-            let last = events.iter().rev().find_map(|event| match event {
-                FlowEvent::Closed(_, meta) => Some(&meta.owner),
-                _ => None,
-            });
+            let last = events.iter().rev().find_map(owner_told);
             assert!(
-                matches!(last, Some(Owner::Process(_))),
+                matches!(last, Some((_, Owner::Process(_)))),
                 "{name}: {events:#?}"
             );
         }

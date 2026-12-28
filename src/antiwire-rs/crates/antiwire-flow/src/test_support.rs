@@ -37,6 +37,21 @@ pub fn owner(pid: u32, process: Option<ProcessIdentity>) -> Owner {
     }
 }
 
+/// [`owner`] for a process that runs `executable` and started at `start_ts`, zero when that
+/// is not known.
+pub fn program(pid: u32, executable: &str, name: &str, start_ts: u64) -> Owner {
+    owner(
+        pid,
+        Some(ProcessIdentity {
+            executable: executable.to_owned(),
+            name: name.to_owned(),
+            start_ts,
+            replaced: false,
+            start_key: 0,
+        }),
+    )
+}
+
 /// The instant `unix_ms`, in Unix epoch milliseconds, is by the system clock. For a time
 /// before any the host can say, one of some while ago: a host up for minutes may know none
 /// from an hour before.
@@ -261,7 +276,6 @@ pub fn ownerless_meta() -> FlowMeta {
     FlowMeta {
         owner: owner(0, None),
         opened: Timestamp::now(),
-        cookie: None,
     }
 }
 

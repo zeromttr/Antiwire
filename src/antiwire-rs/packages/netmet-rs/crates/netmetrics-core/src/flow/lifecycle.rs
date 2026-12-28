@@ -68,7 +68,6 @@ impl FlowTable {
             Entry::Occupied(occupied)
                 if occupied
                     .get()
-                    .meta
                     .cookie
                     .zip(cookie)
                     .is_some_and(|(stored, incoming)| stored.contradicts(incoming)) =>
@@ -88,9 +87,8 @@ impl FlowTable {
                         named(entry.meta.opened.at),
                         self.counters,
                     );
-                let cookie_learned = Self::should_upgrade_cookie(entry.meta.cookie, cookie);
-                if cookie_learned {
-                    entry.meta.cookie = cookie;
+                if Self::should_upgrade_cookie(entry.cookie, cookie) {
+                    entry.cookie = cookie;
                 }
                 let generation = Self::next_generation(&mut self.generation);
                 entry.generation = generation;
@@ -99,7 +97,6 @@ impl FlowTable {
                     key,
                     inserted: false,
                     attribution_changed: owner_changed,
-                    cookie_learned,
                     evicted: None,
                     superseded: None,
                 };
@@ -118,8 +115,8 @@ impl FlowTable {
                 meta: FlowMeta {
                     owner: named(timestamp.at).owner(),
                     opened: timestamp,
-                    cookie,
                 },
+                cookie,
                 last_event: timestamp.at,
                 generation,
                 finishing: false,
@@ -131,7 +128,6 @@ impl FlowTable {
             key,
             inserted: true,
             attribution_changed: false,
-            cookie_learned: false,
             evicted,
             superseded,
         }
@@ -179,7 +175,7 @@ impl FlowTable {
                     return None;
                 }
                 if let Some(vanished) = cookie
-                    && let Some(stored) = entry.meta.cookie
+                    && let Some(stored) = entry.cookie
                     && stored.contradicts(vanished)
                 {
                     return None;
@@ -232,6 +228,26 @@ impl FlowTable {
         keys.into_iter()
             .filter_map(|key| self.close(&key))
             .collect()
+    }
+
+    /// The flows of `protocol` with no event since `since`, in key order.
+    #[must_use]
+    pub fn idle(&self, protocol: Protocol, since: Instant) -> Vec<FlowKey> {
+        let mut keys: Vec<FlowKey> = self
+            .entries
+            .iter()
+            .filter(|(key, entry)| key.protocol == protocol && entry.last_event <= since)
+            .map(|(key, _)| *key)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// The flow at `key` was found open at `at`, though no event said so.
+    pub fn still_open(&mut self, key: &FlowKey, at: Instant) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_event = entry.last_event.max(at);
+        }
     }
 
     /// Marks the flow at `key` as finishing: its connection is no longer established, and
