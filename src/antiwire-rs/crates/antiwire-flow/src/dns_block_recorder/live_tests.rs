@@ -17,7 +17,7 @@ use super::DnsBlockRecorder;
 use super::attribution::attributed_requesting_pid;
 use crate::NetmetBridge;
 use crate::correlator::DnsQueryCorrelator;
-use crate::test_support::{processor_with_correlator, saved_fixture};
+use crate::test_support::{history_writer, processor_with_correlator, saved_fixture};
 
 const LOOKUPS: usize = 8;
 
@@ -60,6 +60,7 @@ fn a_blocked_lookup_names_who_asked_while_the_tracker_is_stalled() {
     let recorder = DnsBlockRecorder::with_correlator(
         Arc::clone(&fixture.resolver),
         Arc::clone(&fixture.store),
+        history_writer(&fixture.store, &fixture.resolver),
         fixture.publisher.clone(),
         fixture.siem.clone(),
         Arc::clone(&correlator),

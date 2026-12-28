@@ -106,7 +106,7 @@ pub(crate) struct DomainLookupSnapshot {
     /// Closed connections whose name could still change but which were not
     /// held, because as many as are held at once already were.
     pub closed_names_shed: u64,
-    /// DNS answers dropped because the store was failing and the buffer was full.
+    /// DNS answers dropped because the store was failing and too many were waiting.
     pub dns_answers_shed: u64,
 }
 
@@ -140,9 +140,10 @@ impl DomainLookupStats {
         self.closed_names_shed.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts DNS answers dropped instead of buffered, returning the new total.
-    pub(crate) fn record_dns_answers_shed(&self, count: u64) -> u64 {
-        self.dns_answers_shed.fetch_add(count, Ordering::Relaxed) + count
+    /// Counts DNS answers there was no room for.
+    pub(crate) fn record_dns_answers_shed(&self, count: usize) {
+        self.dns_answers_shed
+            .fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     pub(crate) fn snapshot(&self) -> DomainLookupSnapshot {
@@ -180,8 +181,8 @@ mod tests {
         stats.record_lookup(LookupOutcome::ProcessHint);
         stats.record_hint(HintSource::Etw, HintOwner::System);
         stats.record_hint(HintSource::Stub, HintOwner::Unowned);
-        assert_eq!(stats.record_dns_answers_shed(2), 2);
-        assert_eq!(stats.record_dns_answers_shed(3), 5);
+        stats.record_dns_answers_shed(2);
+        stats.record_dns_answers_shed(3);
 
         let snapshot = stats.snapshot();
         assert_eq!((snapshot.process_hint, snapshot.unresolved), (1, 1));

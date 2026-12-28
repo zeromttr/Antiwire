@@ -1,5 +1,4 @@
 use std::net::IpAddr;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -10,10 +9,8 @@ use antiwire_events::{
 use antiwire_geo::GeoIpLookup;
 use antiwire_platform::SiemExporter;
 use antiwire_policy::{AppIdentity, DomainBlockSource, FIREWALL_RULE_LABEL, RuleEngine, Verdict};
-use antiwire_store::NewConnectionLog;
-use antiwire_tuning::{FLOW_FLUSH_INTERVAL, SEEN_DOMAINS_CAP};
+use antiwire_store::{NewConnectionLog, Store};
 use arc_swap::ArcSwap;
-use lru::LruCache;
 use netmetrics_core::{
     ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, ProcessInfo, Protocol, WINDOWS_SYSTEM_PID,
 };
@@ -23,21 +20,20 @@ use time::OffsetDateTime;
 use crate::app_resolver::{AppIdResolver, ResolvedApplication};
 use crate::correlator::DnsQueryCorrelator;
 use crate::domain_stats::{DomainLookupSnapshot, DomainLookupStats, HintSource};
+use crate::history::HistoryWriter;
 use crate::sanitize;
-use crate::store::DomainStore;
+use crate::sightings::DomainSightings;
 use crate::system_services::SystemAttributor;
 use crate::timestamps::unix_secs;
 
 mod closed_names;
-mod dns_answers;
 mod dns_hints;
 mod domain_names;
 mod hint_scopes;
 mod newly_named;
 mod system_attribution;
 
-use closed_names::{ClosedNames, ReadyUpgrade};
-use dns_answers::DnsAnswerBuffer;
+use closed_names::ClosedNames;
 use domain_names::needs_dns_sanitization;
 use hint_scopes::HintScopes;
 pub(crate) use hint_scopes::Opening;
@@ -117,29 +113,22 @@ pub struct FlowProcessor {
     app_resolver: Arc<AppIdResolver>,
     geo: Option<Arc<ArcSwap<GeoIpLookup>>>,
     rule_engine: Arc<RwLock<RuleEngine>>,
-    store: Arc<dyn DomainStore>,
+    store: Arc<Store>,
+    history: HistoryWriter,
     traffic_hub: TrafficStreamingHub,
     alerts: AlertPublisher,
     siem: SiemExporter,
     correlator: Arc<DnsQueryCorrelator>,
     dns_hints: RwLock<HintScopes>,
-    /// DNS answers not yet in the store, and the thread that saves them.
-    dns_answers: DnsAnswerBuffer,
-    /// Domains already recorded in `seen_domains`, so a repeated close does not
-    /// compile and run an `INSERT OR IGNORE` for a domain it has already seen.
-    /// A domain that falls out is announced again, which the store ignores.
-    seen_domains: Mutex<LruCache<String, ()>>,
+    sightings: DomainSightings,
     /// Inferred-to-confirmed domain upgrades performed by enrichment.
     domain_upgrades: AtomicU64,
     /// Which lookup step named each connection, and where hints came from.
-    domain_stats: Arc<DomainLookupStats>,
+    domain_stats: DomainLookupStats,
     /// Closed connections whose name could still change.
     closed_names: Mutex<ClosedNames>,
     /// Addresses DNS evidence has arrived for since the tracker last asked.
     newly_named: Mutex<NewlyNamed>,
-    /// Names for closed connections' written or queued rows, oldest first,
-    /// with write attempts left.
-    ready_domain_upgrades: Mutex<Vec<ReadyUpgrade>>,
     /// Rate-limited impersonation alert gate for system-service signatures.
     system_attributor: SystemAttributor,
 }
@@ -162,46 +151,37 @@ impl FlowProcessor {
         app_resolver: Arc<AppIdResolver>,
         geo: Option<Arc<ArcSwap<GeoIpLookup>>>,
         rule_engine: Arc<RwLock<RuleEngine>>,
-        store: Arc<impl DomainStore + 'static>,
+        store: Arc<Store>,
+        history: HistoryWriter,
         traffic_hub: TrafficStreamingHub,
         alerts: AlertPublisher,
         siem: SiemExporter,
         correlator: Arc<DnsQueryCorrelator>,
     ) -> Self {
-        let store: Arc<dyn DomainStore> = store;
-        let domain_stats = Arc::new(DomainLookupStats::default());
         Self {
             app_resolver,
             geo,
             rule_engine,
-            dns_answers: DnsAnswerBuffer::start(
-                Arc::clone(&store),
-                Arc::clone(&domain_stats),
-                FLOW_FLUSH_INTERVAL,
-            ),
+            sightings: DomainSightings::new(Arc::clone(&store), siem.clone()),
             store,
+            history,
             traffic_hub,
             alerts,
             siem,
             correlator,
             dns_hints: RwLock::new(HintScopes::new()),
-            seen_domains: Mutex::new(bounded(SEEN_DOMAINS_CAP)),
             domain_upgrades: AtomicU64::new(0),
-            domain_stats,
+            domain_stats: DomainLookupStats::default(),
             closed_names: Mutex::new(ClosedNames::default()),
             newly_named: Mutex::new(NewlyNamed::default()),
-            ready_domain_upgrades: Mutex::new(Vec::new()),
             system_attributor: SystemAttributor::new(),
         }
     }
 
-    /// Saves the DNS answers still buffered and stops their writer thread,
-    /// waiting a bounded time for it.
-    ///
-    /// Call it once nothing records answers any more: after the resolver
-    /// and the flow tracker have stopped.
-    pub async fn shutdown(&self) {
-        self.dns_answers.shutdown().await;
+    /// The writer this hands names and answers over to.
+    #[cfg(test)]
+    pub(crate) fn history(&self) -> HistoryWriter {
+        self.history.clone()
     }
 
     /// Number of inferred domains that process-scoped evidence upgraded.
@@ -357,10 +337,6 @@ impl FlowProcessor {
             request,
             geo_resolved,
         } = ctx;
-        if log.app_id <= 0 {
-            log.app_id = self.app_resolver.get_or_create_app_id(app);
-        }
-
         let naming = match request {
             NameRequest::Keep => None,
             NameRequest::Judge { opening, replaces } => {
@@ -478,7 +454,8 @@ impl FlowProcessor {
         self.traffic_hub.publish(traffic_event_from_log(app, log));
         self.maybe_notify_blocked_traffic(&app.name, log);
         self.siem.queue_connection_event(log, &app.name, &app.path);
-        self.maybe_queue_new_domain(log, &app.name, &app.path);
+        self.sightings
+            .note(log.dst_domain.as_str(), log.last_seen, app);
     }
 
     fn maybe_notify_blocked_traffic(&self, app_name: &str, log: &NewConnectionLog) {
@@ -538,11 +515,6 @@ pub(crate) fn protocol_label(protocol: Protocol) -> &'static str {
         Protocol::Tcp => "TCP",
         Protocol::Udp => "UDP",
     }
-}
-
-/// An LRU holding at most `capacity` entries, and at least one.
-fn bounded<K: std::hash::Hash + Eq, V>(capacity: usize) -> LruCache<K, V> {
-    LruCache::new(NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN))
 }
 
 fn connection_block_labels(engine: &RuleEngine, app_path: &str, dest_domain: &str) -> Vec<String> {

@@ -9,7 +9,7 @@ use antiwire_policy::{AppIdentity, RuleEngine};
 mod fixtures;
 use antiwire_store::NewConnectionLog;
 use antiwire_store::Store;
-pub use fixtures::{build_processor, fixture, open_store};
+pub use fixtures::{build_processor, fixture, history_writer, open_store};
 use netmetrics_core::{
     DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, FlowKey, FlowMeta, Protocol, Timestamp,
 };
@@ -19,7 +19,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
-use crate::{AppIdResolver, DnsQueryCorrelator, FlowProcessor};
+use crate::{AppIdResolver, DnsQueryCorrelator, FlowProcessor, HistoryWriter};
 
 /// The owner netmet names for a flow its events give `pid` and `process`: none for PID
 /// zero, the kernel for the System process on Windows, and otherwise the process, by its
@@ -102,6 +102,16 @@ pub fn app_path(stem: &str) -> String {
     }
 }
 
+/// A history writer over `store`, for a test with no resolver of its own.
+pub fn history(store: &Arc<Store>) -> HistoryWriter {
+    let resolver = AppIdResolver::new(
+        Arc::clone(store),
+        AlertPublisher::unsaved(NotificationHub::new(), None),
+        SiemExporter::new(SiemConfig::default()),
+    );
+    history_writer(store, &Arc::new(resolver))
+}
+
 /// The row of connections no process was seen to own.
 pub fn no_owner_app_id(store: &Store) -> i32 {
     store
@@ -165,6 +175,7 @@ pub fn processor_with_correlator(
         None,
         Arc::new(RwLock::new(RuleEngine::new())),
         f.store.clone(),
+        history_writer(&f.store, &f.resolver),
         traffic,
         f.publisher.clone(),
         f.siem.clone(),

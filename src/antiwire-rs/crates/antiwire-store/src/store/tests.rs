@@ -1,9 +1,9 @@
 use super::*;
 use crate::RemoteName;
 use crate::models::{
-    Application, ConnectionDomainUpgrade, ConnectionLog, ConnectionLogQuery, DaemonSetting,
-    DnsBypass, DnsCacheEntry, DomainDecision, FirewallRule, NetworkDevice, NetworkDeviceWatch,
-    NewAlert, NewConnectionLog, activity_bucket_start, format_timestamp,
+    Application, ConnectionLog, ConnectionLogQuery, DaemonSetting, DnsBypass, DnsCacheEntry,
+    DomainDecision, FirewallRule, NetworkDevice, NetworkDeviceWatch, NewAlert, NewConnectionLog,
+    activity_bucket_start, format_timestamp,
 };
 use crate::test_support::test_decision;
 use antiwire_policy::{AppIdentity, AppKind, RuleTargetKind};
@@ -2145,46 +2145,25 @@ fn close_of_unknown_connection_inserts_born_closed_row() {
 }
 
 #[test]
-fn dns_batch_rolls_back_history_and_activity_together() {
+fn a_batch_rolls_back_history_and_activity_together() {
     let (_file, store) = temp_store();
     let now = datetime!(2026-03-01 12:00:00 UTC);
     store.db.execute("CREATE TRIGGER reject_activity BEFORE INSERT ON activity_buckets BEGIN SELECT RAISE(ABORT, 'test failure'); END", []).unwrap();
-    let rows = vec![
-        (
-            1,
-            "ads.example".to_owned(),
-            now,
-            String::new(),
-            String::new()
-        );
-        256
-    ];
-    assert!(store.insert_dns_block_logs(&rows).is_err());
-    assert_eq!(
+    let rows: Vec<_> = (0..256).map(|_| test_log(now)).collect();
+    let saved = || {
         store
             .query_connection_logs(&ConnectionLogQuery::default())
             .unwrap()
-            .total_count,
-        0
-    );
-    let sightings: i64 = store
-        .db
-        .query_row("SELECT COUNT(*) FROM seen_domains", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(sightings, 0);
+            .total_count
+    };
+    assert!(store.insert_connection_logs(&rows).is_err());
+    assert_eq!(saved(), 0);
     store
         .db
         .execute("DROP TRIGGER reject_activity", [])
         .unwrap();
-    let first_sightings = store.insert_dns_block_logs(&rows).unwrap();
-    assert_eq!(first_sightings.iter().filter(|&&first| first).count(), 1);
-    assert_eq!(
-        store
-            .query_connection_logs(&ConnectionLogQuery::default())
-            .unwrap()
-            .total_count,
-        256
-    );
+    store.insert_connection_logs(&rows).unwrap();
+    assert_eq!(saved(), 256);
 }
 
 #[test]
@@ -2236,38 +2215,30 @@ fn history_uses_exact_subsecond_filter_and_retention_boundaries() {
     );
 }
 
-/// A later name replaces the row's own, whichever is the stronger, once the log that
-/// closes the row is written: that log would put the old name back.
+/// A later name replaces the row's own, whichever is the stronger.
 #[test]
-fn a_closed_row_takes_the_name_judged_for_it_since() {
+fn a_row_takes_the_name_judged_for_it_since() {
     let (_file, store) = temp_store();
     let now = datetime!(2026-03-01 12:00:00 UTC);
-    let row = |closed: bool| NewConnectionLog {
+    let row = || NewConnectionLog {
         dst_domain: RemoteName::confirmed("first.example"),
-        is_close: closed,
         ..test_log(now)
     };
-    let (open, closed, withdrawn) = (row(false), row(true), row(true));
+    let (weakened, withdrawn, unwritten) = (row(), row(), row());
     store
-        .insert_connection_logs(&[open.clone(), closed.clone(), withdrawn.clone()])
+        .insert_connection_logs(&[weakened.clone(), withdrawn.clone()])
         .unwrap();
-    let upgrade = |log: &NewConnectionLog, dst_domain: RemoteName| ConnectionDomainUpgrade {
-        id: log.id,
-        dst_domain,
-    };
-    let found = store
-        .upgrade_connection_domains(&[
-            upgrade(&closed, RemoteName::inferred("second.example")),
-            upgrade(&withdrawn, RemoteName::default()),
-            upgrade(&open, RemoteName::confirmed("second.example")),
-            upgrade(&test_log(now), RemoteName::confirmed("unwritten.example")),
+    let second = RemoteName::inferred("second.example");
+    store
+        .rename_connections([
+            (weakened.id, &second),
+            (withdrawn.id, &RemoteName::default()),
+            (unwritten.id, &second),
         ])
         .unwrap();
-    assert_eq!(found, [true, true, false, false]);
     let name = |log: &NewConnectionLog| row_of(&store, log).dst_domain;
-    assert_eq!(name(&closed), RemoteName::inferred("second.example"));
+    assert_eq!(name(&weakened), second);
     assert_eq!(name(&withdrawn), RemoteName::default());
-    assert_eq!(name(&open), RemoteName::confirmed("first.example"));
 }
 
 #[test]
@@ -2275,13 +2246,14 @@ fn dns_block_log_appends_each_block_as_its_own_row() {
     let (_file, store) = temp_store();
     let now = datetime!(2026-03-01 12:00:00 UTC);
     store
-        .insert_dns_block_log(
+        .insert_connection_logs(&[NewConnectionLog::blocked_query(
+            next_row(),
             1,
-            r"C:\Apps\browser.exe",
-            "ads.example",
+            r"C:\Apps\browser.exe".to_owned(),
+            "ads.example".to_owned(),
             now,
-            "hagezi_light",
-        )
+            "hagezi_light".to_owned(),
+        )])
         .expect("insert dns block");
 
     let page = store
@@ -2296,13 +2268,14 @@ fn dns_block_log_appends_each_block_as_its_own_row() {
 
     let later = now + time::Duration::seconds(30);
     store
-        .insert_dns_block_log(
+        .insert_connection_logs(&[NewConnectionLog::blocked_query(
+            next_row(),
             1,
-            r"C:\Apps\browser.exe",
-            "ads.example",
+            r"C:\Apps\browser.exe".to_owned(),
+            "ads.example".to_owned(),
             later,
-            "hagezi_light\nhagezi_tif",
-        )
+            "hagezi_light\nhagezi_tif".to_owned(),
+        )])
         .expect("second block is a new row");
     let page = store
         .query_connection_logs(&ConnectionLogQuery::default())
@@ -2310,13 +2283,14 @@ fn dns_block_log_appends_each_block_as_its_own_row() {
     assert_eq!(page.total_count, 2);
 
     store
-        .insert_dns_block_log(
+        .insert_connection_logs(&[NewConnectionLog::blocked_query(
+            next_row(),
             1,
-            r"C:\Apps\browser.exe",
-            "ads.example",
+            r"C:\Apps\browser.exe".to_owned(),
+            "ads.example".to_owned(),
             later + time::Duration::seconds(30),
-            "",
-        )
+            String::new(),
+        )])
         .expect("third block is a new row");
     let page = store
         .query_connection_logs(&ConnectionLogQuery::default())

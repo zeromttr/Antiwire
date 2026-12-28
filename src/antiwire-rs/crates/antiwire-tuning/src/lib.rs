@@ -66,26 +66,26 @@ pub const FLOW_ATTRIBUTION_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// Flows that arrive after their process stopped are named for it only while the
 /// collector still remembers the process, and their rows show times that have passed.
 pub const FLOW_EVENT_LAG_REPORT: Duration = Duration::from_secs(10);
-pub const FLOW_WRITE_BATCH_SIZE: i32 = 250;
+/// Rows changed that are written without waiting for more to join them.
+pub const FLOW_WRITE_BATCH_SIZE: usize = 250;
+/// How long a changed row waits for others to share its transaction.
 pub const FLOW_WRITE_COALESCE_WINDOW: Duration = Duration::from_millis(100);
-/// Consecutive store-flush failures tolerated before the collector is reported
-/// degraded to the UI. A single failure is usually a transient busy database.
+/// Failed writes in a row tolerated before the collector is reported degraded to the UI.
+/// A single failure is usually a transient busy database.
 pub const FLOW_FLUSH_FAILURES_BEFORE_DEGRADED: u32 = 3;
-/// Rejections in a row one flush sits through while it writes a failing
-/// queue an entry at a time. That many entries side by side can be at
-/// fault and still be told from an outage; a flush retries every
-/// `FLOW_FLUSH_INTERVAL`, so an outage costs this many failed writes each.
+/// Rejections in a row one pass over the waiting rows sits through. That many rows side by
+/// side can be at fault and still be told from an outage, which costs this many failed
+/// writes each pass.
 pub const FLOW_ISOLATION_MAX_REJECTIONS: usize = 128;
-/// How long one flush spends on those rejections. An entry at fault is
+/// How long one pass spends on those rejections. A row at fault is
 /// rejected at once. A busy database or a failing disk takes seconds to
 /// say no, and sitting through `FLOW_ISOLATION_MAX_REJECTIONS` of those
 /// would hold every other write up for minutes.
 pub const FLOW_ISOLATION_BUDGET: Duration = Duration::from_millis(250);
-/// Ceiling on connection logs held in memory while the store is unwritable.
+/// Ceiling on the rows whose changes are held in memory while the store is unwritable.
 ///
-/// A failing flush keeps its batch for the next attempt, so the backlog only
-/// grows. Shedding the newest records beats exhausting memory on a machine whose
-/// disk is already in trouble.
+/// Changes to a row already waiting join it, so only new rows add to these. Shedding the
+/// newest beats exhausting memory on a machine whose disk is already in trouble.
 pub const FLOW_PENDING_WRITE_HARD_CAP: usize = 50_000;
 /// How long before the tracker hears of a flow its open event's own time is believed.
 /// Open events reach it within seconds: ETW sessions flush every second and the
@@ -96,8 +96,8 @@ pub const FLOW_OPEN_TIME_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 /// How long the row of a flow nothing names an owner for is put off, so that an
 /// owner the collector names in that time is the one the row is created with.
 pub const UNOWNED_FLOW_WRITE_DELAY: Duration = Duration::from_secs(5);
-/// DNS answers buffered for the store's address cache before their writer
-/// thread is woken ahead of `FLOW_FLUSH_INTERVAL`.
+/// DNS answers waiting for the store's address cache that are written without waiting for
+/// more to join them.
 pub const FLOW_DNS_ANSWER_WRITE_AT: usize = 8_192;
 /// Ceiling on those answers, the batch being written included. A writer
 /// this far behind has a store that is not taking writes, so answers for

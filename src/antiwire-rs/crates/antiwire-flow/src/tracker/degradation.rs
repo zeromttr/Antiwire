@@ -1,7 +1,7 @@
 //! Degradation and health reporting for the flow tracker, de-duplicated by reason.
 
 use super::FlowTracker;
-use crate::store::FlowStore;
+use crate::history::FlowStore;
 use antiwire_events::CollectorHealth;
 use antiwire_tuning::{FLOW_ATTRIBUTION_REPORT_INTERVAL, FLOW_EVENT_LAG_REPORT};
 use netmetrics_core::{AttributionStats, DegradeReason};
@@ -164,22 +164,6 @@ impl<S: FlowStore> FlowTracker<S> {
         );
         if let Some(health) = &self.collector_health {
             health.clear_snapshot_fallback();
-        }
-    }
-
-    /// Reports that observed traffic is not reaching the database.
-    ///
-    /// Not a collector fault: a store outage is usually transient, and has its own slot
-    /// that clears when writes recover.
-    pub(super) fn report_store_unavailable(&self, detail: &str) {
-        if let Some(health) = &self.collector_health {
-            health.mark_store_unavailable(detail);
-        }
-    }
-
-    pub(super) fn report_store_recovered(&self) {
-        if let Some(health) = &self.collector_health {
-            health.clear_store_unavailable();
         }
     }
 }

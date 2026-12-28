@@ -4,8 +4,8 @@ use super::degradation::degradation_key;
 use super::persistence::should_defer_unknown_persist;
 
 use super::*;
+use crate::history::HistoryWriter;
 use crate::processor::FlowProcessor;
-use crate::store::StoreFlowAdapter;
 use crate::test_support;
 use crate::test_support::{
     dhcp_key, dhcp_server_key, instant_of, owner, ownerless_meta, test_processor, timestamp_of,
@@ -49,10 +49,6 @@ fn sample_key() -> FlowKey {
     test_support::sample_key(Ipv4Addr::new(203, 0, 113, 5))
 }
 
-fn store_error(message: &str) -> crate::FlowError {
-    crate::FlowError::Store(antiwire_store::StoreError::Database(message.to_owned()))
-}
-
 #[test]
 fn the_row_of_an_unowned_flow_is_put_off_for_the_write_delay() {
     let mut flow = active_flow();
@@ -70,7 +66,6 @@ fn the_final_flush_writes_a_deferred_unknown_flow() {
     let sink = Arc::clone(&written);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         sink.lock().extend_from_slice(logs);
-        Ok(())
     });
     let key = sample_key();
     tracker.handle_event(&FlowEvent::Bytes(
@@ -87,10 +82,10 @@ fn the_final_flush_writes_a_deferred_unknown_flow() {
         .is_some_and(should_defer_unknown_persist);
     assert!(deferred, "a fresh unattributed flow starts deferred");
 
-    tracker.flush_active_flows().expect("periodic flush");
+    tracker.flush_active_flows();
     assert!(written.lock().is_empty(), "the periodic flush waits");
 
-    tracker.flush_active_flows_final().expect("final flush");
+    tracker.save_unsaved();
     let written = written.lock();
     assert_eq!(written.len(), 1);
     assert_eq!(written[0].bytes_sent, 100);
@@ -98,7 +93,7 @@ fn the_final_flush_writes_a_deferred_unknown_flow() {
 
 #[test]
 fn zero_pid_open_never_downgrades_known_flow() {
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| {});
     let key = sample_key();
     tracker.handle_event(&FlowEvent::Opened(
         key,
@@ -166,8 +161,8 @@ fn duplicate_ownerless_open_never_displaces_a_real_owner() {
             received: 0,
         },
     ));
-    tracker.flush_active_flows().expect("flush active");
-    tracker.flush().expect("flush");
+    tracker.flush_active_flows();
+    tracker.flush();
     let page = store
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
         .expect("query logs");
@@ -220,79 +215,10 @@ fn an_ownerless_open_does_not_block_a_later_owner() {
     assert_eq!(tracker.flow_pid_for_test(&key), Some(pid));
 }
 
-#[test]
-fn coalescing_flush_does_not_scan_or_persist_active_flows() {
-    let writes = Arc::new(StdMutex::new(Vec::new()));
-    let writes_clone = Arc::clone(&writes);
-    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
-        writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
-    });
-    let key = sample_key();
-    tracker.handle_event(&FlowEvent::Opened(
-        key,
-        FlowMeta {
-            owner: owner(100, None),
-            opened: Timestamp::now(),
-            cookie: None,
-        },
-    ));
-    tracker.handle_event(&FlowEvent::Bytes(
-        key,
-        ByteDelta {
-            sent: 100,
-            received: 200,
-        },
-    ));
-
-    tracker.flush().expect("flush closed queue");
-
-    assert!(writes.lock().expect("lock").is_empty());
-    assert_eq!(tracker.tracked_flow_count(), 1);
-}
-
-#[test]
-fn failed_store_write_remains_queued_for_retry() {
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let writes = Arc::new(StdMutex::new(Vec::new()));
-    let attempts_clone = Arc::clone(&attempts);
-    let writes_clone = Arc::clone(&writes);
-    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
-        if attempts_clone.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Err(store_error("injected failure"));
-        }
-        writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
-    });
-    let key = sample_key();
-    let meta = FlowMeta {
-        owner: owner(100, None),
-        opened: Timestamp::now(),
-        cookie: None,
-    };
-    tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
-    tracker.handle_event(&FlowEvent::Bytes(
-        key,
-        ByteDelta {
-            sent: 100,
-            received: 200,
-        },
-    ));
-    tracker.handle_event(&FlowEvent::Closed(key, meta));
-
-    assert!(tracker.flush().is_err());
-    tracker.flush().expect("retry succeeds");
-
-    let writes = writes.lock().expect("lock");
-    assert_eq!(writes.len(), 1);
-    assert_eq!(writes[0].bytes_sent, 100);
-    assert_eq!(writes[0].bytes_received, 200);
-}
-
-fn system_tracker(store: &Arc<Store>) -> FlowTracker<StoreFlowAdapter> {
+fn system_tracker(store: &Arc<Store>) -> FlowTracker<HistoryWriter> {
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(Arc::clone(store), traffic_hub.clone()));
-    FlowTracker::with_processor(StoreFlowAdapter::new(Arc::clone(store)), Some(processor))
+    FlowTracker::with_processor(processor.history(), Some(processor))
 }
 
 /// A flow first heard of by its bytes is opened with no owner and counted. Its wire
@@ -313,7 +239,7 @@ fn an_ownerless_dhcp_flow_stays_unknown() {
 
     let (_, app_path, _) = tracker.flow_identity_for_test(&key).expect("flow");
     assert_ne!(app_path, "System");
-    tracker.flush_active_flows().expect("flush active");
+    tracker.flush_active_flows();
 
     // The reply arrives on the same key, then the flow closes: one row.
     tracker.handle_event(&FlowEvent::Bytes(
@@ -324,7 +250,7 @@ fn an_ownerless_dhcp_flow_stays_unknown() {
         },
     ));
     tracker.handle_event(&FlowEvent::Closed(key, ownerless_meta()));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let page = store
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
@@ -346,17 +272,14 @@ fn an_ownerless_dhcp_flow_stays_unknown() {
 async fn rogue_dhcp_server_keeps_app_and_alerts() {
     let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
-    let (processor, publisher) = test_support::build_processor(
+    let (processor, publisher, history) = test_support::build_processor(
         Arc::clone(&store),
         traffic_hub.clone(),
         RuleEngine::new(),
         8,
     );
     let mut events = publisher.subscribe();
-    let tracker = FlowTracker::with_processor(
-        StoreFlowAdapter::new(Arc::clone(&store)),
-        Some(Arc::new(processor)),
-    );
+    let tracker = FlowTracker::with_processor(history, Some(Arc::new(processor)));
 
     let (evil_path, evil_name) = {
         #[cfg(windows)]
@@ -414,7 +337,7 @@ async fn rogue_dhcp_server_keeps_app_and_alerts() {
         },
     ));
     tracker.handle_event(&FlowEvent::Closed(key, meta));
-    tracker.flush().expect("flush");
+    tracker.flush();
     let page = store
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
         .expect("query logs");
@@ -424,8 +347,8 @@ async fn rogue_dhcp_server_keeps_app_and_alerts() {
 
 #[test]
 fn periodic_flush_on_empty_tracker_is_noop() {
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
-    tracker.flush_active_flows().expect("flush active");
+    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| {});
+    tracker.flush_active_flows();
 }
 
 #[test]
@@ -434,7 +357,6 @@ fn periodic_flush_persists_active_flow_bytes() {
     let writes_clone = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
     });
 
     let key = sample_key();
@@ -452,7 +374,7 @@ fn periodic_flush_persists_active_flow_bytes() {
             received: 5_000_000,
         },
     ));
-    tracker.flush_active_flows().expect("flush active");
+    tracker.flush_active_flows();
 
     let batch = writes.lock().expect("lock");
     assert_eq!(batch.len(), 1);
@@ -468,7 +390,7 @@ fn periodic_flush_persists_active_flow_bytes() {
             received: 3_000_000,
         },
     ));
-    tracker.flush_active_flows().expect("flush active again");
+    tracker.flush_active_flows();
 
     let batch = writes.lock().expect("lock");
     assert_eq!(batch.len(), 2);
@@ -483,8 +405,7 @@ fn late_domain_still_backfills_an_already_persisted_active_flow() {
     let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(Arc::clone(&store), traffic_hub));
-    let tracker =
-        FlowTracker::with_processor(StoreFlowAdapter::new(Arc::clone(&store)), Some(processor));
+    let tracker = FlowTracker::with_processor(processor.history(), Some(processor));
     let key = sample_key();
     tracker.handle_event(&FlowEvent::Opened(
         key,
@@ -504,18 +425,14 @@ fn late_domain_still_backfills_an_already_persisted_active_flow() {
     // No resolver cache entry is relied on: expire the unknown-flow
     // grace window so the provisional row is written on the first flush.
     tracker.expire_unknown_grace_for_test(&key);
-    tracker
-        .flush_active_flows()
-        .expect("persist before the domain is known");
+    tracker.flush_active_flows();
 
     // The answer arrives the way every answer does. It is what prompts the
     // flow to be looked up again: an idle flow is not retried on a timer.
     let processor = tracker.processor.as_ref().expect("processor");
     insert_dns_metadata(processor, &key, 0, "late.example");
 
-    tracker
-        .flush_active_flows()
-        .expect("backfill domain on a zero-byte tick");
+    tracker.flush_active_flows();
 
     let page = store
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
@@ -534,7 +451,7 @@ fn enriched_flow_setup(
     tempfile::TempDir,
     Arc<Store>,
     Arc<FlowProcessor>,
-    FlowTracker<StoreFlowAdapter>,
+    FlowTracker<HistoryWriter>,
     FlowKey,
 ) {
     enriched_flow_setup_with_policy(
@@ -562,7 +479,7 @@ fn enriched_flow_setup_with_policy(
     tempfile::TempDir,
     Arc<Store>,
     Arc<FlowProcessor>,
-    FlowTracker<StoreFlowAdapter>,
+    FlowTracker<HistoryWriter>,
     FlowKey,
 ) {
     let (dir, store) = test_support::fixture();
@@ -571,10 +488,7 @@ fn enriched_flow_setup_with_policy(
         traffic_hub,
         engine,
     ));
-    let tracker = FlowTracker::with_processor(
-        StoreFlowAdapter::new(Arc::clone(&store)),
-        Some(Arc::clone(&processor)),
-    );
+    let tracker = FlowTracker::with_processor(processor.history(), Some(Arc::clone(&processor)));
     let key = sample_key();
     tracker.handle_event(&FlowEvent::Opened(
         key,
@@ -601,7 +515,7 @@ fn enriched_flow_setup_with_policy(
         },
     ));
     tracker.heard_of_for_test(&key, a_minute_ago());
-    tracker.flush_active_flows().expect("persist initial bytes");
+    tracker.flush_active_flows();
     (dir, store, processor, tracker, key)
 }
 
@@ -642,16 +556,14 @@ fn single_persisted_domain(store: &Store) -> String {
 fn persisted_inferred_domain_upgrades_without_new_bytes() {
     let (_dir, store, processor, tracker, key) = enriched_flow_setup(71_010);
     insert_dns_metadata(&processor, &key, 0, "inferred.example");
-    tracker.flush_active_flows().expect("persist inferred");
+    tracker.flush_active_flows();
     assert_eq!(
         single_persisted_domain(&store),
         "inferred.example (inferred)"
     );
 
     insert_dns_metadata(&processor, &key, 71_010, "inferred.example");
-    tracker
-        .flush_active_flows()
-        .expect("upgrade on a zero-byte tick");
+    tracker.flush_active_flows();
 
     assert_eq!(
         single_persisted_domain(&store),
@@ -690,7 +602,7 @@ fn a_flow_is_named_by_the_answer_just_before_it_however_the_system_clock_was_set
             let answered = instant_of(opened - ago_ms);
             insert_dns_metadata_at(&processor, &key, pid, name, answered);
         }
-        tracker.flush_active_flows().expect("flush");
+        tracker.flush_active_flows();
 
         assert_eq!(
             single_persisted_domain(&store),
@@ -712,10 +624,8 @@ fn a_reused_pid_takes_no_name_from_the_process_before_however_the_clock_was_set(
         let (_dir, store) = test_support::fixture();
         let hub = TrafficStreamingHub::with_capacity(4);
         let processor = Arc::new(test_processor(Arc::clone(&store), hub));
-        let tracker = FlowTracker::with_processor(
-            StoreFlowAdapter::new(Arc::clone(&store)),
-            Some(Arc::clone(&processor)),
-        );
+        let tracker =
+            FlowTracker::with_processor(processor.history(), Some(Arc::clone(&processor)));
         let key = sample_key();
         let opened = netmetrics_core::unix_now_ms();
         let answered = instant_of(opened - 10_000);
@@ -750,7 +660,7 @@ fn a_reused_pid_takes_no_name_from_the_process_before_however_the_clock_was_set(
                 cookie: None,
             },
         ));
-        tracker.flush_active_flows().expect("flush");
+        tracker.flush_active_flows();
 
         assert_eq!(
             single_persisted_domain(&store),
@@ -768,7 +678,6 @@ fn a_row_ends_no_earlier_than_it_opened_when_the_clock_was_set_back() {
     let sink = Arc::clone(&written);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         sink.lock().extend_from_slice(logs);
-        Ok(())
     });
     let key = sample_key();
     tracker.handle_event(&FlowEvent::Opened(key, ownerless_meta()));
@@ -779,7 +688,7 @@ fn a_row_ends_no_earlier_than_it_opened_when_the_clock_was_set_back() {
         .expect("the flow is open")
         .opened_at += time::Duration::seconds(2);
     tracker.handle_event(&FlowEvent::Closed(key, ownerless_meta()));
-    tracker.flush().expect("flush the closed flow");
+    tracker.flush();
 
     let written = written.lock();
     let [log] = written.as_slice() else {
@@ -823,7 +732,7 @@ fn an_unconfirmed_flow_is_looked_up_again_only_when_evidence_arrives_for_its_add
                 received: 10,
             },
         ));
-        tracker.flush_active_flows().expect("persist bytes");
+        tracker.flush_active_flows();
     }
     assert_eq!(lookups(), baseline, "no lookup without new evidence");
 
@@ -831,15 +740,15 @@ fn an_unconfirmed_flow_is_looked_up_again_only_when_evidence_arrives_for_its_add
     let mut elsewhere = key;
     elsewhere.remote_addr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
     insert_dns_metadata(&processor, &elsewhere, 71_040, "elsewhere.example");
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(lookups(), baseline);
 
     // An answer for its address, from another process, names it by inference.
     insert_dns_metadata(&processor, &key, 71_041, "site.example");
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(lookups(), baseline + 1);
     assert_eq!(single_persisted_domain(&store), "site.example (inferred)");
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(
         lookups(),
         baseline + 1,
@@ -848,11 +757,11 @@ fn an_unconfirmed_flow_is_looked_up_again_only_when_evidence_arrives_for_its_add
 
     // One from its own process confirms it, after which it is never looked up.
     insert_dns_metadata(&processor, &key, 71_040, "site.example");
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(lookups(), baseline + 2);
     assert_eq!(single_persisted_domain(&store), "site.example");
     insert_dns_metadata(&processor, &key, 71_041, "other.example");
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(lookups(), baseline + 2);
 }
 
@@ -912,7 +821,7 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
     ));
     tracker.heard_of_for_test(&key, opened_at);
     let before = lookups();
-    tracker.flush_active_flows().expect("persist the flow");
+    tracker.flush_active_flows();
     assert_eq!(
         lookups().0,
         before.0 + 1,
@@ -935,7 +844,7 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
     hint(pid, "asked-much-later.example", now_ms);
     hint(pid + 1, "someone-else.example", now_ms);
     for _ in 0..3 {
-        tracker.flush_active_flows().expect("flush");
+        tracker.flush_active_flows();
     }
     assert_eq!(lookups(), settled, "a settled name is not looked up again");
 }
@@ -943,7 +852,7 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
 /// A second flow of `pid` to an address of its own, opened at `opened_at` by its open event
 /// and heard of at `heard_ms`, with its first row written.
 fn flow_opened_ago(
-    tracker: &FlowTracker<StoreFlowAdapter>,
+    tracker: &FlowTracker<HistoryWriter>,
     first: FlowKey,
     pid: u32,
     opened_at: u64,
@@ -977,7 +886,7 @@ fn flow_opened_ago(
         },
     ));
     tracker.heard_of_for_test(&key, heard_ms);
-    tracker.flush_active_flows().expect("first write");
+    tracker.flush_active_flows();
     key
 }
 
@@ -1030,7 +939,7 @@ fn a_hint_from_before_the_opening_that_arrives_late_corrects_a_confirmed_name() 
     );
 
     hint_at(&processor, &key, pid, "just-asked.example", opened_at - 100);
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(domain_of(&store, &key), "just-asked.example (inferred)");
 
     // A name asked for after the flow opened says nothing about it.
@@ -1042,7 +951,7 @@ fn a_hint_from_before_the_opening_that_arrives_late_corrects_a_confirmed_name() 
         "asked-later.example",
         netmetrics_core::unix_now_ms(),
     );
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(domain_of(&store, &key), "just-asked.example (inferred)");
     assert_eq!(
         processor.domain_lookup_stats().nearest_hint,
@@ -1073,7 +982,7 @@ fn a_late_hint_corrects_a_confirmed_name_when_the_clock_was_set_ahead() {
     assert_eq!(domain_of(&store, &key), "earlier.example");
 
     hint_at(&processor, &key, pid, "just-asked.example", opened_at - 100);
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(domain_of(&store, &key), "just-asked.example (inferred)");
 }
 
@@ -1099,7 +1008,7 @@ fn a_confirmed_name_is_final_soon_after_it_was_heard_of_when_the_clock_was_set_b
     assert_eq!(domain_of(&store, &key), "earlier.example");
 
     hint_at(&processor, &key, pid, "just-asked.example", opened_at - 100);
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(domain_of(&store, &key), "earlier.example");
 }
 
@@ -1128,16 +1037,10 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
             cookie: None,
         },
     ));
-    // The hint arrives before the log that closes the row has been written.
-    // That log carries the name the flow closed with, so the correction has
-    // to wait for it, or the log would put the old name back.
+    // The log that closes the row has been handed over, with the name the flow closed
+    // with. It must not put that name back, whether or not it is written yet.
     hint_at(&processor, &key, pid, "just-asked.example", opened_at - 100);
-    tracker.flush_active_flows().expect("flush");
-    assert_eq!(domain_of(&store, &key), "earlier.example");
-    tracker.flush().expect("flush the closed flow");
-    assert_eq!(domain_of(&store, &key), "earlier.example");
-
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(domain_of(&store, &key), "just-asked.example (inferred)");
     assert_eq!(processor.domain_lookup_stats().late_upgrades, 1);
 }
@@ -1152,7 +1055,7 @@ fn settled_flow_and_a_hint_from_before_it_opened(
     tempfile::TempDir,
     Arc<Store>,
     Arc<FlowProcessor>,
-    FlowTracker<StoreFlowAdapter>,
+    FlowTracker<HistoryWriter>,
     FlowKey,
     u64,
 ) {
@@ -1185,7 +1088,7 @@ fn evidence_that_arrived_in_time_corrects_a_name_however_late_the_flush() {
     // run since.
     processor.note_named_at([key.remote_addr], instant_of(opened_at + 3_000));
 
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(domain_of(&store, &key), "just-asked.example (inferred)");
 }
 
@@ -1206,7 +1109,7 @@ fn evidence_that_arrived_in_time_corrects_a_flow_that_closes_before_the_flush() 
             cookie: None,
         },
     ));
-    tracker.flush().expect("flush the closed flow");
+    tracker.flush();
     assert_eq!(domain_of(&store, &key), "just-asked.example (inferred)");
 }
 
@@ -1241,7 +1144,7 @@ fn a_confirmed_name_is_final_once_every_hint_from_the_opening_is_in() {
     );
     hint_at(&processor, &key, pid, "asked-later.example", now_ms);
     for _ in 0..3 {
-        tracker.flush_active_flows().expect("flush");
+        tracker.flush_active_flows();
     }
     assert_eq!(domain_of(&store, &key), "opened-with.example");
     let stats = processor.domain_lookup_stats();
@@ -1267,11 +1170,11 @@ fn a_late_hint_for_the_process_confirms_a_closed_row() {
             cookie: None,
         },
     ));
-    tracker.flush().expect("flush closed flow");
+    tracker.flush();
     assert_eq!(single_persisted_domain(&store), "late.example (inferred)");
 
     insert_dns_metadata(&processor, &key, 71_031, "other-process.example");
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(
         single_persisted_domain(&store),
         "late.example (inferred)",
@@ -1279,7 +1182,7 @@ fn a_late_hint_for_the_process_confirms_a_closed_row() {
     );
 
     insert_dns_metadata(&processor, &key, 71_030, "late.example");
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(single_persisted_domain(&store), "late.example");
     assert_eq!(processor.domain_lookup_stats().late_upgrades, 1);
 }
@@ -1301,14 +1204,10 @@ fn domain_upgrade_without_new_bytes_preserves_observed_allowed_action() {
         TrafficStreamingHub::with_capacity(4),
     );
     insert_dns_metadata(&processor, &key, 0, "before-upgrade.example");
-    tracker
-        .flush_active_flows()
-        .expect("persist inferred domain");
+    tracker.flush_active_flows();
 
     insert_dns_metadata(&processor, &key, 71_017, "upgrade-blocked.example");
-    tracker
-        .flush_active_flows()
-        .expect("upgrade without new bytes");
+    tracker.flush_active_flows();
 
     let page = store
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
@@ -1343,7 +1242,7 @@ async fn close_after_flushed_bytes_publishes_observed_allowed_action() {
             cookie: None,
         },
     ));
-    tracker.flush().expect("flush closed flow");
+    tracker.flush();
 
     let event = tokio::time::timeout(Duration::from_secs(1), subscription.recv())
         .await
@@ -1360,10 +1259,10 @@ async fn close_after_flushed_bytes_publishes_observed_allowed_action() {
 fn inferred_domain_is_replaced_by_a_different_confirmed_domain() {
     let (_dir, store, processor, tracker, key) = enriched_flow_setup(71_011);
     insert_dns_metadata(&processor, &key, 0, "first.example");
-    tracker.flush_active_flows().expect("persist inferred");
+    tracker.flush_active_flows();
 
     insert_dns_metadata(&processor, &key, 71_011, "second.example");
-    tracker.flush_active_flows().expect("replace inferred");
+    tracker.flush_active_flows();
 
     assert_eq!(single_persisted_domain(&store), "second.example");
     assert_eq!(processor.domain_upgrade_count(), 1);
@@ -1373,11 +1272,11 @@ fn inferred_domain_is_replaced_by_a_different_confirmed_domain() {
 fn shared_evidence_never_upgrades_an_inferred_domain() {
     let (_dir, store, processor, tracker, key) = enriched_flow_setup(71_012);
     insert_dns_metadata(&processor, &key, 0, "shared.example");
-    tracker.flush_active_flows().expect("persist inferred");
+    tracker.flush_active_flows();
 
     // Another shared answer, even for a different name, is the same tier.
     insert_dns_metadata(&processor, &key, 0, "other.example");
-    tracker.flush_active_flows().expect("zero-byte tick");
+    tracker.flush_active_flows();
 
     assert_eq!(single_persisted_domain(&store), "shared.example (inferred)");
     assert_eq!(processor.domain_upgrade_count(), 0);
@@ -1387,10 +1286,10 @@ fn shared_evidence_never_upgrades_an_inferred_domain() {
 fn evidence_for_another_pid_never_upgrades_an_inferred_domain() {
     let (_dir, store, processor, tracker, key) = enriched_flow_setup(71_013);
     insert_dns_metadata(&processor, &key, 0, "shared.example");
-    tracker.flush_active_flows().expect("persist inferred");
+    tracker.flush_active_flows();
 
     insert_dns_metadata(&processor, &key, 999_999, "process.example");
-    tracker.flush_active_flows().expect("zero-byte tick");
+    tracker.flush_active_flows();
 
     assert_eq!(single_persisted_domain(&store), "shared.example (inferred)");
     assert_eq!(processor.domain_upgrade_count(), 0);
@@ -1400,11 +1299,11 @@ fn evidence_for_another_pid_never_upgrades_an_inferred_domain() {
 fn an_existing_confirmed_domain_remains_stable() {
     let (_dir, store, processor, tracker, key) = enriched_flow_setup(71_014);
     insert_dns_metadata(&processor, &key, 71_014, "stable.example");
-    tracker.flush_active_flows().expect("persist confirmed");
+    tracker.flush_active_flows();
     assert_eq!(single_persisted_domain(&store), "stable.example");
 
     insert_dns_metadata(&processor, &key, 0, "later.example");
-    tracker.flush_active_flows().expect("zero-byte tick");
+    tracker.flush_active_flows();
 
     assert_eq!(single_persisted_domain(&store), "stable.example");
     assert_eq!(processor.domain_upgrade_count(), 0);
@@ -1423,7 +1322,7 @@ fn repeated_identical_evidence_produces_no_extra_write() {
     let tracker = FlowTracker::with_processor(
         move |logs: &[NewConnectionLog]| {
             counter.fetch_add(1, Ordering::SeqCst);
-            real.insert_connection_logs(logs).map_err(Into::into)
+            real.insert_connection_logs(logs).expect("write");
         },
         Some(Arc::clone(&processor)),
     );
@@ -1453,12 +1352,12 @@ fn repeated_identical_evidence_produces_no_extra_write() {
         },
     ));
     insert_dns_metadata(&processor, &key, 0, "repeat.example");
-    tracker.flush_active_flows().expect("persist inferred");
+    tracker.flush_active_flows();
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     assert_eq!(single_persisted_domain(&store), "repeat.example (inferred)");
 
     insert_dns_metadata(&processor, &key, 0, "repeat.example");
-    tracker.flush_active_flows().expect("zero-byte tick");
+    tracker.flush_active_flows();
 
     assert_eq!(
         writes.load(Ordering::SeqCst),
@@ -1476,16 +1375,14 @@ fn repeated_identical_evidence_produces_no_extra_write() {
 fn recovered_process_caller_triggers_persisted_domain_upgrade() {
     let (_dir, store, processor, tracker, key) = enriched_flow_setup(71_016);
     insert_dns_metadata(&processor, &key, 0, "recovered.example");
-    tracker.flush_active_flows().expect("persist inferred");
+    tracker.flush_active_flows();
     assert_eq!(
         single_persisted_domain(&store),
         "recovered.example (inferred)"
     );
 
     insert_dns_metadata(&processor, &key, 71_016, "recovered.example");
-    tracker
-        .flush_active_flows()
-        .expect("upgrade the persisted domain");
+    tracker.flush_active_flows();
 
     assert_eq!(single_persisted_domain(&store), "recovered.example");
     assert_eq!(processor.domain_upgrade_count(), 1);
@@ -1497,7 +1394,6 @@ fn batches_closed_flow_writes() {
     let writes_clone = Arc::clone(&writes);
     let store = move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
     };
 
     let tracker = FlowTracker::new(store);
@@ -1517,7 +1413,7 @@ fn batches_closed_flow_writes() {
         },
     ));
     tracker.handle_event(&FlowEvent::Closed(key, meta));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let batch = writes.lock().expect("lock");
     assert_eq!(batch.len(), 1);
@@ -1528,7 +1424,7 @@ fn batches_closed_flow_writes() {
 
 #[test]
 fn active_count_tracks_open_and_closed_flows() {
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| {});
     let key_a = sample_key();
     let key_b = FlowKey {
         local_port: 50_001,
@@ -1779,7 +1675,6 @@ fn inferred_flow_persists_as_unknown_no_owner_not_app_id_zero() {
     let tracker = FlowTracker::with_processor(
         move |logs: &[NewConnectionLog]| {
             writes_clone.lock().expect("lock").extend_from_slice(logs);
-            Ok(())
         },
         Some(processor),
     );
@@ -1800,7 +1695,7 @@ fn inferred_flow_persists_as_unknown_no_owner_not_app_id_zero() {
             cookie: None,
         },
     ));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let batch = writes.lock().expect("lock");
     assert_eq!(batch.len(), 1);
@@ -1821,8 +1716,7 @@ fn unattributed_flow_still_surfaces_as_unknown_in_persisted_logs() {
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(Arc::clone(&store), traffic_hub));
     let unknown = test_support::no_owner_app_id(&store);
-    let tracker =
-        FlowTracker::with_processor(StoreFlowAdapter::new(Arc::clone(&store)), Some(processor));
+    let tracker = FlowTracker::with_processor(processor.history(), Some(processor));
 
     // Port 443: no system signature matches, so this stays the unknown path.
     let key = FlowKey {
@@ -1848,7 +1742,7 @@ fn unattributed_flow_still_surfaces_as_unknown_in_persisted_logs() {
             cookie: None,
         },
     ));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let page = store
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
@@ -1884,10 +1778,7 @@ fn late_pid_attribution_moves_already_persisted_unknown_row() {
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(Arc::clone(&store), traffic_hub.clone()));
     let unknown_app_id = test_support::no_owner_app_id(&store);
-    let tracker = FlowTracker::with_processor(
-        StoreFlowAdapter::new(Arc::clone(&store)),
-        Some(Arc::clone(&processor)),
-    );
+    let tracker = FlowTracker::with_processor(processor.history(), Some(Arc::clone(&processor)));
     let key = sample_key();
     tracker.handle_event(&FlowEvent::Bytes(
         key,
@@ -1897,9 +1788,7 @@ fn late_pid_attribution_moves_already_persisted_unknown_row() {
         },
     ));
     tracker.expire_unknown_grace_for_test(&key);
-    tracker
-        .flush_active_flows()
-        .expect("persist provisional row");
+    tracker.flush_active_flows();
 
     let provisional = store
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
@@ -1924,9 +1813,7 @@ fn late_pid_attribution_moves_already_persisted_unknown_row() {
             cookie: None,
         },
     ));
-    tracker
-        .flush_active_flows()
-        .expect("apply late attribution");
+    tracker.flush_active_flows();
 
     let resolved_app_id = store
         .find_application_by_name("browser.exe")
@@ -1949,7 +1836,7 @@ fn late_pid_attribution_moves_already_persisted_unknown_row() {
 #[test]
 fn reopened_tuple_starts_a_new_connection_row() {
     let (_dir, store) = test_support::fixture();
-    let tracker = FlowTracker::new(StoreFlowAdapter::new(Arc::clone(&store)));
+    let tracker = FlowTracker::new(test_support::history(&store));
     let key = sample_key();
     let meta = FlowMeta {
         owner: owner(100, None),
@@ -1966,7 +1853,7 @@ fn reopened_tuple_starts_a_new_connection_row() {
         },
     ));
     tracker.handle_event(&FlowEvent::Closed(key, meta.clone()));
-    tracker.flush().expect("flush first connection");
+    tracker.flush();
 
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -1977,7 +1864,7 @@ fn reopened_tuple_starts_a_new_connection_row() {
         },
     ));
     tracker.handle_event(&FlowEvent::Closed(key, meta));
-    tracker.flush().expect("flush second connection");
+    tracker.flush();
 
     let page = store
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
@@ -1999,7 +1886,7 @@ fn reopened_tuple_starts_a_new_connection_row() {
 #[test]
 fn close_of_fully_flushed_flow_records_close_in_store() {
     let (_dir, store) = test_support::fixture();
-    let tracker = FlowTracker::new(StoreFlowAdapter::new(Arc::clone(&store)));
+    let tracker = FlowTracker::new(test_support::history(&store));
     let key = sample_key();
     let meta = FlowMeta {
         owner: owner(100, None),
@@ -2015,9 +1902,9 @@ fn close_of_fully_flushed_flow_records_close_in_store() {
             received: 200,
         },
     ));
-    tracker.flush_active_flows().expect("flush bytes");
+    tracker.flush_active_flows();
     tracker.handle_event(&FlowEvent::Closed(key, meta));
-    tracker.flush().expect("flush close");
+    tracker.flush();
 
     let page = store
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
@@ -2042,7 +1929,6 @@ fn an_unknown_flow_takes_the_owner_its_close_names() {
     let tracker = FlowTracker::with_processor(
         move |logs: &[NewConnectionLog]| {
             writes_clone.lock().expect("lock").extend_from_slice(logs);
-            Ok(())
         },
         Some(processor),
     );
@@ -2070,7 +1956,7 @@ fn an_unknown_flow_takes_the_owner_its_close_names() {
 
     tracker.handle_event(&FlowEvent::Opened(key, open_meta));
     tracker.handle_event(&FlowEvent::Closed(key, close_meta));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let batch = writes.lock().expect("lock");
     assert_eq!(batch.len(), 1);
@@ -2082,7 +1968,7 @@ fn an_unknown_flow_takes_the_owner_its_close_names() {
 /// for none). Windows names such a process by its bare image name in the
 /// flow; elsewhere only a process start without a path names it.
 fn open_placeholder_flow(
-    tracker: &FlowTracker<impl crate::store::FlowStore>,
+    tracker: &FlowTracker<impl FlowStore>,
     key: FlowKey,
     pid: u32,
     name: &str,
@@ -2114,8 +2000,7 @@ fn placeholder_flow_upgrades_at_close_with_creation_time_evidence() {
     let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(Arc::clone(&store), traffic_hub.clone()));
-    let tracker =
-        FlowTracker::with_processor(StoreFlowAdapter::new(Arc::clone(&store)), Some(processor));
+    let tracker = FlowTracker::with_processor(processor.history(), Some(processor));
 
     let pid = 451_005;
     let key = sample_key();
@@ -2137,7 +2022,7 @@ fn placeholder_flow_upgrades_at_close_with_creation_time_evidence() {
             cookie: None,
         },
     ));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let apps = store.list_applications().expect("apps");
     let real = apps
@@ -2177,7 +2062,7 @@ fn a_flow_takes_the_owner_netmet_names_it_again_for() {
         opened: Timestamp::now(),
         cookie: None,
     };
-    let path = |tracker: &FlowTracker<StoreFlowAdapter>| {
+    let path = |tracker: &FlowTracker<HistoryWriter>| {
         tracker.flow_identity_for_test(&key).expect("flow").1
     };
     tracker.handle_event(&FlowEvent::Opened(
@@ -2231,14 +2116,11 @@ fn a_renamed_flow_leaves_the_application_ids_other_flows_hold() {
         Arc::clone(&store),
         TrafficStreamingHub::with_capacity(4),
     ));
-    let tracker = FlowTracker::with_processor(
-        StoreFlowAdapter::new(Arc::clone(&store)),
-        Some(Arc::clone(&processor)),
-    );
+    let tracker = FlowTracker::with_processor(processor.history(), Some(Arc::clone(&processor)));
     let key = sample_key();
     open_placeholder_flow(&tracker, key, 453_001, "shared.exe", 111_000);
     let old_id = tracker.flow_identity_for_test(&key).expect("flow").0;
-    tracker.flush_active_flows().expect("first persistence");
+    tracker.flush_active_flows();
     let mut other = key;
     other.local_port += 1;
     open_placeholder_flow(&tracker, other, 453_002, "shared.exe", 0);
@@ -2264,9 +2146,7 @@ fn a_renamed_flow_leaves_the_application_ids_other_flows_hold() {
         tracker.flow_identity_for_test(&key).expect("flow").1,
         UPGRADE_PATH
     );
-    tracker
-        .flush_active_flows()
-        .expect("recovery and pending persistence");
+    tracker.flush_active_flows();
     assert!(
         store
             .list_applications()
@@ -2321,7 +2201,6 @@ fn the_reverse_of_a_flow_is_a_flow_of_its_own() {
         let writes_clone = Arc::clone(&writes);
         let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
             writes_clone.lock().expect("lock").extend_from_slice(logs);
-            Ok(())
         });
         let flow = |pid, cookie: Option<u64>| FlowMeta {
             owner: owner(pid, None),
@@ -2349,7 +2228,7 @@ fn the_reverse_of_a_flow_is_a_flow_of_its_own() {
         ));
         tracker.handle_event(&FlowEvent::Closed(key.reverse(), flow(200, listener)));
         tracker.handle_event(&FlowEvent::Closed(key, flow(100, sender)));
-        tracker.flush().expect("flush");
+        tracker.flush();
 
         let mut moved: Vec<_> = writes
             .lock()
@@ -2370,7 +2249,6 @@ fn processes_that_share_a_udp_port_have_a_row_each() {
     let writes_clone = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
     });
     let shared = FlowKey {
         protocol: Protocol::Udp,
@@ -2392,7 +2270,7 @@ fn processes_that_share_a_udp_port_have_a_row_each() {
     assert_eq!(tracker.tracked_flow_count(), 2);
     tracker.handle_event(&FlowEvent::Closed(shared, flow(100)));
     tracker.handle_event(&FlowEvent::Closed(apart, flow(200)));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let rows = writes.lock().expect("lock");
     let received: Vec<_> = rows
@@ -2410,7 +2288,7 @@ async fn publishes_attributed_update_after_opened_and_bytes() {
     let mut subscription = traffic_hub.subscribe();
     let processor = Arc::new(test_processor(store, traffic_hub.clone()));
     let tracker = FlowTracker::with_processor(
-        |_logs: &[NewConnectionLog]| Ok(()),
+        |_logs: &[NewConnectionLog]| {},
         Some(Arc::clone(&processor)),
     );
 
@@ -2460,7 +2338,7 @@ async fn the_event_loop_names_closed_and_open_flows_from_hints_that_arrive_late(
         TrafficStreamingHub::with_capacity(4),
     ));
     let tracker = Arc::new(FlowTracker::with_processor(
-        StoreFlowAdapter::new(Arc::clone(&store)),
+        processor.history(),
         Some(Arc::clone(&processor)),
     ));
     let (tx, rx) = mpsc::channel(32);
@@ -2556,14 +2434,14 @@ async fn the_event_loop_names_closed_and_open_flows_from_hints_that_arrive_late(
     assert_eq!(processor.domain_lookup_stats().late_upgrades, 1);
 
     drop(tx);
-    running.await.expect("join").expect("tracker run");
+    running.await.expect("join");
 }
 
 #[test]
 fn losing_byte_accounting_is_reported_to_the_ipc_layer() {
     let health = Arc::new(CollectorHealth::default());
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()))
-        .with_collector_health(Arc::clone(&health));
+    let tracker =
+        FlowTracker::new(|_: &[NewConnectionLog]| {}).with_collector_health(Arc::clone(&health));
 
     assert!(health.snapshot().byte_accounting_available);
 
@@ -2606,8 +2484,8 @@ fn restored() -> FlowEvent {
 #[test]
 fn a_fallback_is_retracted_when_the_native_source_is_back_and_reported_again_later() {
     let health = Arc::new(CollectorHealth::default());
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()))
-        .with_collector_health(Arc::clone(&health));
+    let tracker =
+        FlowTracker::new(|_: &[NewConnectionLog]| {}).with_collector_health(Arc::clone(&health));
 
     tracker.handle_event(&snapshot_only());
     assert!(!health.snapshot().byte_accounting_available);
@@ -2630,8 +2508,8 @@ fn a_fallback_is_retracted_when_the_native_source_is_back_and_reported_again_lat
 #[test]
 fn a_restored_source_leaves_a_missing_privilege_reported() {
     let health = Arc::new(CollectorHealth::default());
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()))
-        .with_collector_health(Arc::clone(&health));
+    let tracker =
+        FlowTracker::new(|_: &[NewConnectionLog]| {}).with_collector_health(Arc::clone(&health));
 
     tracker.handle_event(&FlowEvent::Degraded {
         reason: DegradeReason::PermissionDenied {
@@ -2648,8 +2526,8 @@ fn a_restored_source_leaves_a_missing_privilege_reported() {
 #[test]
 fn unrelated_degradation_leaves_byte_accounting_alone() {
     let health = Arc::new(CollectorHealth::default());
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()))
-        .with_collector_health(Arc::clone(&health));
+    let tracker =
+        FlowTracker::new(|_: &[NewConnectionLog]| {}).with_collector_health(Arc::clone(&health));
 
     tracker.handle_event(&FlowEvent::Degraded {
         reason: DegradeReason::BufferOverflow { dropped: 3 },
@@ -2688,7 +2566,6 @@ fn recycled_tuple_with_a_new_cookie_splits_into_separate_logs() {
     let writes_clone = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
     });
     let key = sample_key();
 
@@ -2712,7 +2589,7 @@ fn recycled_tuple_with_a_new_cookie_splits_into_separate_logs() {
         },
     ));
     tracker.handle_event(&FlowEvent::Closed(key, second));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let writes = writes.lock().expect("lock");
     assert_eq!(writes.len(), 2, "each socket must produce its own log row");
@@ -2731,7 +2608,6 @@ fn repeated_open_with_the_same_cookie_stays_one_flow() {
     let writes_clone = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
     });
     let key = sample_key();
 
@@ -2745,7 +2621,7 @@ fn repeated_open_with_the_same_cookie_stays_one_flow() {
     ));
     tracker.handle_event(&FlowEvent::Opened(key, meta_with_cookie(100, 1)));
     tracker.handle_event(&FlowEvent::Closed(key, meta_with_cookie(100, 1)));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let writes = writes.lock().expect("lock");
     assert_eq!(writes.len(), 1);
@@ -2758,7 +2634,6 @@ fn open_without_a_cookie_never_splits_an_existing_flow() {
     let writes_clone = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
     });
     let key = sample_key();
 
@@ -2779,7 +2654,7 @@ fn open_without_a_cookie_never_splits_an_existing_flow() {
     };
     tracker.handle_event(&FlowEvent::Opened(key, no_cookie.clone()));
     tracker.handle_event(&FlowEvent::Closed(key, no_cookie));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let writes = writes.lock().expect("lock");
     assert_eq!(writes.len(), 1);
@@ -2792,7 +2667,6 @@ fn a_late_cookie_is_adopted_without_splitting() {
     let writes_clone = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
     });
     let key = sample_key();
 
@@ -2822,7 +2696,7 @@ fn a_late_cookie_is_adopted_without_splitting() {
         },
     ));
     tracker.handle_event(&FlowEvent::Closed(key, meta_with_cookie(100, 42)));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let writes = writes.lock().expect("lock");
     assert_eq!(writes.len(), 1, "adopting a cookie is not a socket change");
@@ -2830,10 +2704,7 @@ fn a_late_cookie_is_adopted_without_splitting() {
 }
 
 /// Builds `count` distinct flows and drives them open-then-closed through `run`.
-async fn drive_open_close_flows<S: crate::store::FlowStore + 'static>(
-    tracker: &Arc<FlowTracker<S>>,
-    count: u16,
-) {
+async fn drive_open_close_flows<S: FlowStore + 'static>(tracker: &Arc<FlowTracker<S>>, count: u16) {
     let (tx, rx) = tokio::sync::mpsc::channel(usize::from(count) * 2 + 8);
     for index in 0..count {
         let key = FlowKey {
@@ -2857,63 +2728,30 @@ async fn drive_open_close_flows<S: crate::store::FlowStore + 'static>(
             .expect("send close");
     }
     drop(tx);
-    let _ = tracker.run(rx).await;
+    tracker.run(rx).await;
 }
 
-/// The regression this guards: one panicking flush ended `run`, and
+/// The regression this guards: one panic in the tracker's work ended `run`, and
 /// connection logging stayed off until the daemon restarted.
 #[tokio::test]
-async fn a_panicking_flush_does_not_end_the_event_loop() {
+async fn a_panic_does_not_end_the_event_loop() {
     let calls = Arc::new(AtomicUsize::new(0));
     let written = Arc::new(AtomicUsize::new(0));
     let (calls_clone, written_clone) = (Arc::clone(&calls), Arc::clone(&written));
     let tracker = Arc::new(FlowTracker::new(move |rows: &[NewConnectionLog]| {
         assert!(
             calls_clone.fetch_add(1, Ordering::SeqCst) > 0,
-            "first flush panics"
+            "the first panics"
         );
         written_clone.fetch_add(rows.len(), Ordering::SeqCst);
-        Ok(())
     }));
 
-    let flows = u16::try_from(FLOW_WRITE_BATCH_SIZE).expect("batch size") * 3;
+    // The batch that panics is given up, so it takes a second to see the loop go on.
+    let flows = u16::try_from(RECEIVE_BATCH_LIMIT).expect("small");
     drive_open_close_flows(&tracker, flows).await;
 
     assert!(calls.load(Ordering::SeqCst) > 1);
     assert!(written.load(Ordering::SeqCst) > 0);
-}
-
-/// A store that keeps failing must not end the event loop.
-///
-/// `run` used to `?` the flush error straight out, so the task logged one line
-/// and exited: every later connection went unrecorded, the UI showed zeros, and
-/// nothing said why. The loop now has to drain every event and report the
-/// outage through `CollectorHealth` instead.
-#[tokio::test]
-async fn a_failing_store_does_not_end_the_event_loop() {
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let attempts_clone = Arc::clone(&attempts);
-
-    let tracker = Arc::new(FlowTracker::new(move |_: &[NewConnectionLog]| {
-        attempts_clone.fetch_add(1, Ordering::SeqCst);
-        Err(store_error("disk is on fire"))
-    }));
-
-    // Enough flows to cross the batch threshold several times over, so the
-    // pre-fix code would have bailed out around the first quarter of them.
-    let flows = u16::try_from(FLOW_WRITE_BATCH_SIZE).expect("batch size") * 3;
-    drive_open_close_flows(&tracker, flows).await;
-
-    assert!(
-        attempts.load(Ordering::SeqCst) > 1,
-        "the loop must keep flushing after the first failure, got {} attempt(s)",
-        attempts.load(Ordering::SeqCst)
-    );
-    assert_eq!(
-        tracker.pending.lock().len(),
-        usize::from(flows),
-        "every event must still have been handled once the store started failing"
-    );
 }
 
 /// A tracker that dies while the daemon is running has to say so, because the
@@ -2921,7 +2759,7 @@ async fn a_failing_store_does_not_end_the_event_loop() {
 #[tokio::test]
 async fn a_panicking_tracker_is_reported_through_collector_health() {
     let health = Arc::new(CollectorHealth::default());
-    let tracker = Arc::new(FlowTracker::new(|_: &[NewConnectionLog]| -> Result<()> {
+    let tracker = Arc::new(FlowTracker::new(|_: &[NewConnectionLog]| {
         panic!("store exploded")
     }));
     let (tx, rx) = mpsc::channel(8);
@@ -2955,7 +2793,7 @@ async fn a_panicking_tracker_is_reported_through_collector_health() {
 #[tokio::test]
 async fn a_tracker_that_stops_with_shutdown_reports_healthy() {
     let health = Arc::new(CollectorHealth::default());
-    let tracker = Arc::new(FlowTracker::new(|_: &[NewConnectionLog]| Ok(())));
+    let tracker = Arc::new(FlowTracker::new(|_: &[NewConnectionLog]| {}));
     let (tx, rx) = mpsc::channel(1);
     drop(tx);
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -2975,7 +2813,7 @@ async fn a_tracker_that_stops_with_shutdown_reports_healthy() {
 #[tokio::test]
 async fn an_early_tracker_exit_is_reported_without_a_panic() {
     let health = Arc::new(CollectorHealth::default());
-    let tracker = Arc::new(FlowTracker::new(|_: &[NewConnectionLog]| Ok(())));
+    let tracker = Arc::new(FlowTracker::new(|_: &[NewConnectionLog]| {}));
     let (tx, rx) = mpsc::channel(1);
     drop(tx);
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -2993,7 +2831,7 @@ async fn an_early_tracker_exit_is_reported_without_a_panic() {
 #[tokio::test]
 async fn an_aborted_supervisor_stops_the_tracker_without_a_fault() {
     let health = Arc::new(CollectorHealth::default());
-    let tracker = Arc::new(FlowTracker::new(|_: &[NewConnectionLog]| Ok(())));
+    let tracker = Arc::new(FlowTracker::new(|_: &[NewConnectionLog]| {}));
     // Holding the sender keeps the tracker running until it is aborted.
     let (_tx, rx) = mpsc::channel(1);
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -3011,22 +2849,18 @@ async fn an_aborted_supervisor_stops_the_tracker_without_a_fault() {
     );
 }
 
-/// A tracker wedged in a store call is reported once the stall threshold passes,
+/// A tracker wedged as it hands over a row is reported once the stall threshold passes,
 /// and retracted as soon as it makes progress again.
 #[tokio::test]
 async fn a_wedged_tracker_is_reported_and_clears_when_progress_resumes() {
     let health = Arc::new(CollectorHealth::default());
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let blocked = Arc::new(std::sync::Mutex::new(Some(release_rx)));
-    let mut tracker = FlowTracker::new(move |_: &[NewConnectionLog]| -> Result<()> {
+    let mut tracker = FlowTracker::new(move |_: &[NewConnectionLog]| {
         if let Some(rx) = blocked.lock().expect("unpoisoned").take() {
             let _ = rx.recv();
         }
-        Ok(())
     });
-    // Flush as soon as the batch is handled, so the wedge is deterministic rather
-    // than waiting out the coalescing deadline.
-    tracker.batch_size = 1;
     // Sample fast enough to see the stall without sleeping out the production
     // cadence; the stall rule itself is the production one.
     tracker.watchdog = WatchdogTiming {
@@ -3049,7 +2883,7 @@ async fn a_wedged_tracker_is_reported_and_clears_when_progress_resumes() {
     let shutdown = tokio_util::sync::CancellationToken::new();
     let task = Arc::clone(&tracker).spawn_supervised(rx, Arc::clone(&health), shutdown);
 
-    // The first batch flush blocks in the store, so progress stops; the watchdog
+    // The first row handed over blocks the tracker, so progress stops; the watchdog
     // reports the stall once the threshold passes.
     wait_until(Duration::from_secs(5), || {
         !health.snapshot().byte_accounting_available
@@ -3076,72 +2910,6 @@ async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
     }
 }
 
-/// A sustained outage reaches the UI, a blip does not, and recovery retracts it.
-///
-/// Driven directly rather than through `run`, because the retry cadence is
-/// deliberately slow once the store starts failing — reaching the threshold in a
-/// live loop takes seconds of wall time that a unit test should not spend.
-#[test]
-fn a_sustained_outage_is_reported_and_retracted_when_writes_recover() {
-    let health = Arc::new(antiwire_events::CollectorHealth::default());
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()))
-        .with_collector_health(Arc::clone(&health));
-
-    for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED - 1 {
-        tracker.note_flush_outcome("test", Err(store_error("busy")));
-    }
-    assert!(
-        health.snapshot().byte_accounting_available,
-        "a couple of transient failures are not an outage"
-    );
-
-    tracker.note_flush_outcome("test", Err(store_error("busy")));
-    assert!(!health.snapshot().byte_accounting_available);
-    assert!(
-        health.snapshot().detail.contains("local database"),
-        "the reported detail must name the cause: {:?}",
-        health.snapshot().detail
-    );
-
-    // Recovery has to retract the report, or a few seconds of disk trouble leaves
-    // the UI wrong for the rest of the daemon's life.
-    tracker.note_flush_outcome("test", Ok(true));
-    assert_eq!(tracker.queue_flush_failures.load(Ordering::Relaxed), 0);
-    assert!(
-        health.snapshot().byte_accounting_available,
-        "the outage report must clear once writes succeed again"
-    );
-    assert_eq!(health.snapshot().detail, "");
-}
-
-/// A store outage must never mask, or be cleared alongside, a collector fault —
-/// "run as Administrator" is still true after the database comes back.
-#[test]
-fn a_store_recovery_does_not_clear_a_collector_fault() {
-    let health = Arc::new(antiwire_events::CollectorHealth::default());
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()))
-        .with_collector_health(Arc::clone(&health));
-
-    tracker.on_degraded(&DegradeReason::PermissionDenied {
-        source: "kernel-etw".to_owned(),
-    });
-    for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED {
-        tracker.note_flush_outcome("test", Err(store_error("busy")));
-    }
-
-    tracker.note_flush_outcome("test", Ok(true));
-
-    assert!(
-        !health.snapshot().byte_accounting_available,
-        "the collector still needs elevation"
-    );
-    assert!(
-        health.snapshot().detail.contains("Administrator"),
-        "the actionable cause must survive: {:?}",
-        health.snapshot().detail
-    );
-}
-
 /// Every flow still reaches the store when it is healthy, and health stays clean.
 #[tokio::test]
 async fn a_healthy_store_receives_every_flow_and_stays_healthy() {
@@ -3151,7 +2919,6 @@ async fn a_healthy_store_receives_every_flow_and_stays_healthy() {
     let tracker = Arc::new(
         FlowTracker::new(move |logs: &[NewConnectionLog]| {
             seen_clone.fetch_add(logs.len(), Ordering::SeqCst);
-            Ok(())
         })
         .with_collector_health(Arc::clone(&health)),
     );
@@ -3162,40 +2929,6 @@ async fn a_healthy_store_receives_every_flow_and_stays_healthy() {
     assert_eq!(seen.load(Ordering::SeqCst), usize::from(flows));
     assert!(health.snapshot().byte_accounting_available);
     assert_eq!(health.snapshot().detail, "");
-}
-
-/// The backlog is bounded, so an unwritable store cannot grow it without limit.
-#[test]
-fn the_pending_backlog_is_capped() {
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Err(store_error("unavailable")));
-
-    let overflow = tracker.pending_cap + 128;
-    for index in 0..overflow {
-        tracker.push_pending_log(NewConnectionLog {
-            updates: 1,
-            is_close: false,
-            id: 1,
-            timestamp: OffsetDateTime::now_utc(),
-            app_id: 1,
-            app_path: String::new(),
-            protocol: "TCP".to_owned(),
-            src_ip: "10.0.0.2".to_owned(),
-            src_port: 40_000,
-            dst_ip: format!("203.0.113.{}", index % 250),
-            dst_port: 443,
-            dst_domain: RemoteName::default(),
-            bytes_sent: 1,
-            bytes_received: 1,
-            action_taken: "ALLOWED".to_owned(),
-            last_seen: OffsetDateTime::now_utc(),
-            country_code: String::new(),
-            isp: String::new(),
-            blocklist_names: String::new(),
-        });
-    }
-
-    assert_eq!(tracker.pending.lock().len(), tracker.pending_cap);
-    assert_eq!(tracker.shed_records.load(Ordering::Relaxed), 128);
 }
 
 fn meta_with_inode_cookie(pid: u32, cookie: u64) -> FlowMeta {
@@ -3216,7 +2949,6 @@ fn a_sock_cookie_upgrades_a_stored_inode_cookie() {
     let writes_clone = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
     });
     let key = sample_key();
 
@@ -3240,7 +2972,7 @@ fn a_sock_cookie_upgrades_a_stored_inode_cookie() {
         },
     ));
     tracker.handle_event(&FlowEvent::Closed(key, meta_with_cookie(100, 3)));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let writes = writes.lock().expect("lock");
     assert_eq!(
@@ -3256,7 +2988,7 @@ fn a_sock_cookie_upgrades_a_stored_inode_cookie() {
 /// different PID must not overwrite it.
 #[test]
 fn a_different_nonzero_pid_does_not_overwrite_a_known_pid() {
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| {});
     let key = sample_key();
     tracker.handle_event(&FlowEvent::Opened(
         key,
@@ -3283,7 +3015,7 @@ fn a_different_nonzero_pid_does_not_overwrite_a_known_pid() {
 /// (#27). Elsewhere PID 4 is a process like any other.
 #[test]
 fn a_flow_first_owned_by_system_takes_a_later_user_owner_once() {
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| {});
     let key = sample_key();
     for (pid, opened_ms) in [(4, 1), (42, 2), (4, 3), (43, 4)] {
         tracker.handle_event(&FlowEvent::Opened(
@@ -3313,7 +3045,6 @@ fn a_flow_first_owned_by_system_takes_a_user_owner_from_its_close() {
     let writes_clone = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
     });
     let key = sample_key();
     let meta = |pid| FlowMeta {
@@ -3323,7 +3054,7 @@ fn a_flow_first_owned_by_system_takes_a_user_owner_from_its_close() {
     };
     tracker.handle_event(&FlowEvent::Opened(key, meta(4)));
     tracker.handle_event(&FlowEvent::Closed(key, meta(42)));
-    tracker.flush().expect("flush");
+    tracker.flush();
 
     let expected = if cfg!(windows) { 42 } else { 4 };
     let writes = writes.lock().expect("lock");
@@ -3389,82 +3120,6 @@ fn another_processs_open_keeps_the_flows_identity() {
     assert_eq!(identity(), owners, "after PID 4's open");
 }
 
-/// A flush that never touched the store must not be mistaken for recovery.
-#[test]
-fn an_empty_flush_does_not_clear_a_lasting_outage() {
-    let health = Arc::new(antiwire_events::CollectorHealth::default());
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()))
-        .with_collector_health(Arc::clone(&health));
-
-    for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED {
-        tracker.note_flush_outcome("test", Err(store_error("busy")));
-    }
-    assert!(!health.snapshot().byte_accounting_available);
-
-    tracker.note_active_flush_outcome(Ok(false));
-    tracker.note_flush_outcome("retry", Ok(false));
-
-    assert_eq!(
-        tracker.queue_flush_failures.load(Ordering::Relaxed),
-        FLOW_FLUSH_FAILURES_BEFORE_DEGRADED,
-        "a no-op flush must not reset the failure streak"
-    );
-    assert!(
-        !health.snapshot().byte_accounting_available,
-        "the outage report must survive an empty flush"
-    );
-}
-
-/// Closing a flow that was just flushed must not re-queue the same bytes,
-/// but it must still record the end of the connection.
-#[test]
-fn failed_chunk_retries_do_not_repeat_successful_byte_writes() {
-    let writes = Arc::new(StdMutex::new(Vec::new()));
-    let saved = Arc::clone(&writes);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let attempts = Arc::clone(&calls);
-    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
-        assert!(logs.len() <= 128);
-        if attempts.fetch_add(1, Ordering::Relaxed) == 1 {
-            return Err(store_error("second chunk rejected"));
-        }
-        saved.lock().unwrap().extend_from_slice(logs);
-        Ok(())
-    });
-    let key = sample_key();
-    tracker.on_opened(
-        key,
-        &FlowMeta {
-            owner: owner(42, None),
-            opened: Timestamp::now(),
-            cookie: None,
-        },
-    );
-    let log = FlowTracker::<StoreFlowAdapter>::build_connection_log(
-        &key,
-        tracker.active.lock().get(&key).unwrap(),
-    );
-    for id in 1..=300 {
-        let mut log = log.clone();
-        log.id = id;
-        tracker.push_pending_log(log);
-    }
-    assert!(tracker.flush().is_err());
-    assert_eq!(writes.lock().unwrap().len(), 128);
-    assert_eq!(tracker.pending.lock().len(), 172);
-    tracker.flush().unwrap();
-    let writes = writes.lock().unwrap();
-    assert_eq!(writes.len(), 300);
-    assert_eq!(
-        writes
-            .iter()
-            .map(|log| log.id)
-            .collect::<HashSet<_>>()
-            .len(),
-        300
-    );
-}
-
 /// The regression this guards: new rows were written in the order of the map
 /// that holds the flows, so a burst of them touched pages all over the indexes.
 #[test]
@@ -3473,7 +3128,6 @@ fn new_rows_are_written_in_the_order_their_flows_opened() {
     let sink = Arc::clone(&written);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         sink.lock().extend(logs.iter().map(|log| log.src_port));
-        Ok(())
     });
     let ports = 1_000..1_300;
     for local_port in ports.clone() {
@@ -3490,7 +3144,7 @@ fn new_rows_are_written_in_the_order_their_flows_opened() {
         ));
     }
 
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
 
     assert_eq!(*written.lock(), ports.map(i32::from).collect::<Vec<_>>());
 }
@@ -3507,7 +3161,6 @@ fn flow_with_bytes_just_written(
     let tracker = FlowTracker::with_processor(
         move |logs: &[NewConnectionLog]| {
             sink.lock().extend_from_slice(logs);
-            Ok(())
         },
         processor,
     );
@@ -3520,9 +3173,9 @@ fn flow_with_bytes_just_written(
         },
     ));
     tracker.expire_unknown_grace_for_test(&sample_key());
-    tracker.flush_new_about_active_flows().expect("the row");
+    tracker.flush_new_about_active_flows();
     sends(&tracker, 1);
-    tracker.flush_new_about_active_flows().expect("its bytes");
+    tracker.flush_new_about_active_flows();
     let first: Vec<_> = written.lock().drain(..).map(|log| log.bytes_sent).collect();
     assert_eq!(first, [0, 1], "neither the row nor its first bytes wait");
     (tracker, written)
@@ -3551,13 +3204,13 @@ fn the_bytes_of_a_busy_flow_wait_for_the_pass_that_writes_every_flows() {
     let (tracker, written) = flow_with_bytes_just_written(None);
     for _ in 0..3 {
         sends(&tracker, 10);
-        assert!(!tracker.flush_new_about_active_flows().expect("flush"));
+        tracker.flush_new_about_active_flows();
     }
     assert!(written.lock().is_empty());
 
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(bytes_and_updates(&written), [(30, 3)]);
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(written.lock().len(), 1, "nothing is left to write");
 }
 
@@ -3568,7 +3221,7 @@ fn bytes_after_a_quiet_interval_are_written_by_the_next_pass() {
         flow.byte_saves.saved_at = Instant::now().checked_sub(FLOW_BYTE_SAVE_INTERVAL);
     }
     sends(&tracker, 10);
-    tracker.flush_new_about_active_flows().expect("flush");
+    tracker.flush_new_about_active_flows();
     assert_eq!(bytes_and_updates(&written), [(10, 1)]);
 }
 
@@ -3576,34 +3229,12 @@ fn bytes_after_a_quiet_interval_are_written_by_the_next_pass() {
 fn a_flow_that_closes_takes_the_bytes_put_off_with_it() {
     let (tracker, written) = flow_with_bytes_just_written(None);
     sends(&tracker, 10);
-    tracker.flush_new_about_active_flows().expect("flush");
+    tracker.flush_new_about_active_flows();
     sends(&tracker, 5);
     tracker.handle_event(&FlowEvent::Closed(sample_key(), ownerless_meta()));
-    tracker.flush().expect("flush");
+    tracker.flush();
     assert_eq!(bytes_and_updates(&written), [(15, 2)]);
     assert!(written.lock()[0].is_close);
-}
-
-/// Bytes the store turned away are not put off: the next pass tries them again, so
-/// an outage is noticed, and is over, as soon as it was when every pass wrote them.
-#[test]
-fn bytes_the_store_rejected_are_tried_again_on_the_next_pass() {
-    let writes = Arc::new(AtomicUsize::new(0));
-    let attempts = Arc::clone(&writes);
-    let tracker = FlowTracker::new(move |_: &[NewConnectionLog]| {
-        if attempts.fetch_add(1, Ordering::Relaxed) < 3 {
-            return Err(store_error("busy"));
-        }
-        Ok(())
-    });
-    sends(&tracker, 10);
-    tracker.expire_unknown_grace_for_test(&sample_key());
-    for _ in 0..3 {
-        assert!(tracker.flush_new_about_active_flows().is_err());
-    }
-    assert!(tracker.flush_new_about_active_flows().expect("recovered"));
-    assert!(!tracker.flush_new_about_active_flows().expect("no change"));
-    assert_eq!(writes.load(Ordering::Relaxed), 4);
 }
 
 /// Subscribers read the rows again when bytes are published, which is before bytes
@@ -3626,11 +3257,11 @@ fn subscribers_hear_when_bytes_put_off_are_written() {
     assert_eq!(heard(), [(to(), 1)], "bytes written at once are told once");
 
     sends(&tracker, 10);
-    tracker.flush_new_about_active_flows().expect("flush");
+    tracker.flush_new_about_active_flows();
     assert_eq!(heard(), [(to(), 10)]);
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(heard(), [(to(), 0)]);
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(heard(), []);
 }
 
@@ -3649,10 +3280,10 @@ fn a_changed_name_is_written_at_once_with_the_bytes_put_off() {
     };
     let before = updates_so_far();
     sends(&tracker, 10);
-    assert!(!tracker.flush_new_about_active_flows().expect("flush"));
+    tracker.flush_new_about_active_flows();
 
     insert_dns_metadata(&processor, &key, 71_011, "named.example");
-    tracker.flush_new_about_active_flows().expect("flush");
+    tracker.flush_new_about_active_flows();
 
     assert_eq!(single_persisted_domain(&store), "named.example");
     let page = store
@@ -3688,17 +3319,17 @@ fn deleted_history_does_not_come_back_with_traffic_from_before() {
     };
     sent(sample_key(), 10);
     sent(unowned, 20);
-    tracker.flush_new_about_active_flows().expect("flush");
+    tracker.flush_new_about_active_flows();
     assert_eq!(bytes_sent(), [64], "the rest is put off");
 
     antiwire_events::ActiveConnectionCounter::save_unsaved(&counter);
     store.delete_history(None).expect("delete");
     tracker.expire_unknown_grace_for_test(&unowned);
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(bytes_sent(), [] as [i64; 0]);
 
     sent(sample_key(), 5);
-    tracker.flush_active_flows().expect("flush");
+    tracker.flush_active_flows();
     assert_eq!(bytes_sent(), [5], "only the traffic from after");
 }
 
@@ -3707,7 +3338,7 @@ fn deleted_history_does_not_come_back_with_traffic_from_before() {
 #[test]
 fn the_event_loop_waits_for_whoever_holds_the_unit() {
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
-    let tracker = Arc::new(FlowTracker::new(|_: &[NewConnectionLog]| Ok(())));
+    let tracker = Arc::new(FlowTracker::new(|_: &[NewConnectionLog]| {}));
     let (tx, rx) = mpsc::channel(4);
     let running = runtime.spawn({
         let tracker = Arc::clone(&tracker);
@@ -3728,10 +3359,7 @@ fn the_event_loop_waits_for_whoever_holds_the_unit() {
     drop(held);
     saving.join().expect("save");
     drop(tx);
-    runtime
-        .block_on(running)
-        .expect("join")
-        .expect("tracker run");
+    runtime.block_on(running).expect("join");
     assert_eq!(tracker.tracked_flow_count(), 1);
 }
 
@@ -3743,7 +3371,6 @@ async fn the_event_loop_writes_a_busy_flows_bytes_once_a_second() {
     let sink = Arc::clone(&written);
     let tracker = Arc::new(FlowTracker::new(move |logs: &[NewConnectionLog]| {
         sink.lock().extend_from_slice(logs);
-        Ok(())
     }));
     let (tx, rx) = mpsc::channel(32);
     let running = tokio::spawn({
@@ -3770,7 +3397,7 @@ async fn the_event_loop_writes_a_busy_flows_bytes_once_a_second() {
         tokio::time::sleep(FLOW_FLUSH_INTERVAL).await;
     }
     drop(tx);
-    running.await.expect("join").expect("tracker run");
+    running.await.expect("join");
 
     let written = bytes_and_updates(&written);
     assert_eq!(written.iter().map(|(sent, _)| sent).sum::<i64>(), 250);
@@ -3783,69 +3410,12 @@ async fn the_event_loop_writes_a_busy_flows_bytes_once_a_second() {
     );
 }
 
-/// A rejected chunk of active flows used to end the pass, so the flows in
-/// the chunks behind it were not written until the store took that one.
-#[test]
-fn a_rejected_active_chunk_does_not_hold_back_the_chunks_behind_it() {
-    let writes = Arc::new(StdMutex::new(Vec::new()));
-    let saved = Arc::clone(&writes);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let attempts = Arc::clone(&calls);
-    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
-        assert!(logs.len() <= 128);
-        if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
-            return Err(store_error("first chunk rejected"));
-        }
-        saved.lock().unwrap().extend_from_slice(logs);
-        Ok(())
-    });
-    let meta = FlowMeta {
-        owner: owner(100, None),
-        opened: Timestamp::now(),
-        cookie: None,
-    };
-    for local_port in 50_000..50_300 {
-        let key = FlowKey {
-            local_port,
-            ..sample_key()
-        };
-        tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
-        let bytes = ByteDelta {
-            sent: 10,
-            received: 20,
-        };
-        tracker.handle_event(&FlowEvent::Bytes(key, bytes));
-    }
-
-    assert!(
-        tracker.flush_active_flows().is_err(),
-        "the rejected chunk must still be reported"
-    );
-    assert_eq!(calls.load(Ordering::Relaxed), 3, "every chunk is offered");
-    assert_eq!(writes.lock().unwrap().len(), 172);
-
-    // Only the rejected chunk's flows are still owed, and each is written once.
-    tracker.flush_active_flows().unwrap();
-    let writes = writes.lock().unwrap();
-    assert_eq!(writes.len(), 300);
-    assert_eq!(
-        writes
-            .iter()
-            .map(|log| log.id)
-            .collect::<HashSet<_>>()
-            .len(),
-        300
-    );
-    assert!(writes.iter().all(|log| log.bytes_sent == 10));
-}
-
 #[test]
 fn closing_after_an_active_flush_does_not_double_count() {
     let writes = Arc::new(StdMutex::new(Vec::new()));
     let writes_clone = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
     });
     let key = sample_key();
     let meta = FlowMeta {
@@ -3861,9 +3431,9 @@ fn closing_after_an_active_flush_does_not_double_count() {
             received: 200,
         },
     ));
-    tracker.flush_active_flows().expect("active flush");
+    tracker.flush_active_flows();
     tracker.handle_event(&FlowEvent::Closed(key, meta));
-    tracker.flush().expect("close flush");
+    tracker.flush();
 
     let writes = writes.lock().expect("lock");
     assert_eq!(writes.len(), 2, "bytes plus the close marker");
@@ -3896,7 +3466,6 @@ fn evict_idle_finalizes_stale_flows_and_keeps_fresh_ones() {
     let writes_clone = Arc::clone(&writes);
     let mut tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
     });
     tracker.idle_timeout = TEST_IDLE_TIMEOUT;
     let meta = |pid| FlowMeta {
@@ -3935,7 +3504,7 @@ fn evict_idle_finalizes_stale_flows_and_keeps_fresh_ones() {
     }
 
     tracker.evict_idle();
-    tracker.flush().expect("flush evicted flow");
+    tracker.flush();
 
     assert!(tracker.active.lock().contains_key(&fresh_key));
     assert!(!tracker.active.lock().contains_key(&stale_key));
@@ -4001,7 +3570,7 @@ fn evict_idle_keeps_a_quiet_tcp_connection_that_is_still_established() {
     let accepted = listener.accept().expect("accept");
     let local = client.local_addr().expect("local");
     let remote = client.peer_addr().expect("peer");
-    let mut tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+    let mut tracker = FlowTracker::new(|_: &[NewConnectionLog]| {});
     tracker.idle_timeout = TEST_IDLE_TIMEOUT;
     let key = FlowKey {
         protocol: Protocol::Tcp,
@@ -4032,7 +3601,7 @@ fn evict_idle_keeps_a_quiet_tcp_connection_that_is_still_established() {
 
 #[test]
 fn evict_idle_still_finalizes_a_quiet_udp_flow() {
-    let mut tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+    let mut tracker = FlowTracker::new(|_: &[NewConnectionLog]| {});
     tracker.idle_timeout = TEST_IDLE_TIMEOUT;
     let key = FlowKey {
         protocol: Protocol::Udp,
@@ -4063,7 +3632,7 @@ fn an_evicted_flow_that_carries_bytes_again_keeps_its_owner() {
     let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let mut tracker =
-        FlowTracker::with_processor(|_: &[NewConnectionLog]| Ok(()), Some(Arc::new(processor)));
+        FlowTracker::with_processor(|_: &[NewConnectionLog]| {}, Some(Arc::new(processor)));
     tracker.idle_timeout = TEST_IDLE_TIMEOUT;
     let flow = |local_port| FlowKey {
         protocol: Protocol::Udp,
@@ -4138,7 +3707,6 @@ fn active_flow_cap_evicts_and_persists_the_oldest_flow() {
     let writes_clone = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
     });
     let cap = FLOW_ACTIVE_FLOWS_HARD_CAP;
     let flow = |index| FlowKey {
@@ -4165,7 +3733,7 @@ fn active_flow_cap_evicts_and_persists_the_oldest_flow() {
         tracker.tracked_flow_count(),
         u32::try_from(cap).expect("cap")
     );
-    tracker.flush().expect("flush evicted flow");
+    tracker.flush();
     assert_eq!(
         writes.lock().expect("lock").len(),
         1,
@@ -4311,209 +3879,6 @@ fn a_closing_flow_is_looked_up_once_more_unless_its_name_is_final() {
         NameRequest::replacing(opening),
         "evidence noticed while it was provisional is still to be looked at"
     );
-}
-
-fn queued_log(id: i64) -> NewConnectionLog {
-    NewConnectionLog {
-        updates: 1,
-        is_close: true,
-        id,
-        timestamp: OffsetDateTime::now_utc(),
-        app_id: 1,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
-        src_ip: "10.0.0.2".to_owned(),
-        src_port: 40_000,
-        dst_ip: "203.0.113.9".to_owned(),
-        dst_port: 443,
-        dst_domain: RemoteName::default(),
-        bytes_sent: 1,
-        bytes_received: 1,
-        action_taken: "ALLOWED".to_owned(),
-        last_seen: OffsetDateTime::now_utc(),
-        country_code: String::new(),
-        isp: String::new(),
-        blocklist_names: String::new(),
-    }
-}
-
-/// Active-flow writes succeeding must not reset an outage the queued writes are in.
-#[test]
-fn a_working_active_flush_does_not_hide_a_failing_queue_flush() {
-    let health = Arc::new(antiwire_events::CollectorHealth::default());
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()))
-        .with_collector_health(Arc::clone(&health));
-
-    for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED {
-        tracker.note_active_flush_outcome(Ok(true));
-        tracker.note_flush_outcome("retry", Err(store_error("rejected")));
-    }
-    assert!(!health.snapshot().byte_accounting_available);
-    assert!(!tracker.store_is_healthy());
-
-    tracker.note_active_flush_outcome(Ok(true));
-    assert!(
-        !health.snapshot().byte_accounting_available,
-        "only the failing path's own success may retract the outage"
-    );
-
-    tracker.note_flush_outcome("retry", Ok(true));
-    assert!(health.snapshot().byte_accounting_available);
-    assert!(tracker.store_is_healthy());
-}
-
-/// One row the store always rejects must not hold back the rows queued behind it.
-#[test]
-fn a_row_the_store_keeps_rejecting_is_dropped_once_failures_persist() {
-    const POISON: i64 = 666;
-    let writes = Arc::new(StdMutex::new(Vec::<i64>::new()));
-    let sink = Arc::clone(&writes);
-    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
-        if logs.iter().any(|log| log.id == POISON) {
-            return Err(store_error("constraint failed"));
-        }
-        sink.lock()
-            .expect("lock")
-            .extend(logs.iter().map(|log| log.id));
-        Ok(())
-    });
-    for id in [1, POISON, 2, 3] {
-        tracker.push_pending_log(queued_log(id));
-    }
-
-    for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED - 1 {
-        let result = tracker.flush();
-        assert!(
-            result.is_err(),
-            "the whole chunk fails until isolation starts"
-        );
-        tracker.note_flush_outcome("retry", result);
-    }
-    assert!(writes.lock().expect("lock").is_empty());
-
-    let result = tracker.flush();
-    assert!(
-        result.is_ok(),
-        "isolation drops the rejected row: {result:?}"
-    );
-    assert_eq!(*writes.lock().expect("lock"), vec![1, 2, 3]);
-    assert!(tracker.pending.lock().is_empty());
-}
-
-/// The regression this guards: two rejected rows side by side read as an
-/// outage. Both went back to the front of the queue on every flush, nothing
-/// behind them was ever written, and once the queue filled new records were
-/// shed.
-#[test]
-fn rows_the_store_keeps_rejecting_side_by_side_are_dropped_together() {
-    let writes = Arc::new(StdMutex::new(Vec::<i64>::new()));
-    let sink = Arc::clone(&writes);
-    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
-        if logs.iter().any(|log| log.id >= 666) {
-            return Err(store_error("constraint failed"));
-        }
-        sink.lock()
-            .expect("lock")
-            .extend(logs.iter().map(|log| log.id));
-        Ok(())
-    });
-    for id in [1, 666, 667, 668, 2, 3] {
-        tracker.push_pending_log(queued_log(id));
-    }
-
-    for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED - 1 {
-        let result = tracker.flush();
-        assert!(
-            result.is_err(),
-            "the whole chunk fails until isolation starts"
-        );
-        tracker.note_flush_outcome("retry", result);
-    }
-    assert!(writes.lock().expect("lock").is_empty());
-
-    let result = tracker.flush();
-    assert!(
-        result.is_ok(),
-        "isolation drops the rejected rows: {result:?}"
-    );
-    assert_eq!(*writes.lock().expect("lock"), vec![1, 2, 3]);
-    assert!(tracker.pending.lock().is_empty());
-}
-
-/// Rows rejected with none accepted after them may be an outage that began
-/// part way through, so they are kept, in order, for the next flush.
-#[test]
-fn rows_rejected_with_none_accepted_after_them_stay_queued() {
-    let writes = Arc::new(StdMutex::new(Vec::<i64>::new()));
-    let sink = Arc::clone(&writes);
-    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
-        if logs.iter().any(|log| log.id >= 666) {
-            return Err(store_error("constraint failed"));
-        }
-        sink.lock()
-            .expect("lock")
-            .extend(logs.iter().map(|log| log.id));
-        Ok(())
-    });
-    for id in [1, 666, 2, 667, 668] {
-        tracker.push_pending_log(queued_log(id));
-    }
-    for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED {
-        let result = tracker.flush();
-        assert!(result.is_err());
-        tracker.note_flush_outcome("retry", result);
-    }
-    assert_eq!(*writes.lock().expect("lock"), vec![1, 2]);
-    let pending: Vec<i64> = tracker.pending.lock().iter().map(|log| log.id).collect();
-    assert_eq!(pending, vec![667, 668]);
-}
-
-/// A store that takes its time to say no, as a busy database does, is not
-/// asked about every queued row in turn: that would hold up every other
-/// write for as long.
-#[test]
-fn slow_rejections_end_an_isolating_flush_early() {
-    let single_row_writes = Arc::new(AtomicUsize::new(0));
-    let attempts = Arc::clone(&single_row_writes);
-    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
-        if logs.len() == 1 {
-            attempts.fetch_add(1, Ordering::Relaxed);
-            std::thread::sleep(antiwire_tuning::FLOW_ISOLATION_BUDGET);
-        }
-        Err(store_error("database is locked"))
-    });
-    for id in 1..=4 {
-        tracker.push_pending_log(queued_log(id));
-    }
-    for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED - 1 {
-        let result = tracker.flush();
-        tracker.note_flush_outcome("retry", result);
-    }
-    assert_eq!(single_row_writes.load(Ordering::Relaxed), 0);
-
-    assert!(tracker.flush().is_err());
-    assert_eq!(
-        single_row_writes.load(Ordering::Relaxed),
-        1,
-        "one slow rejection uses up the time a flush has for them"
-    );
-    let pending: Vec<i64> = tracker.pending.lock().iter().map(|log| log.id).collect();
-    assert_eq!(pending, vec![1, 2, 3, 4]);
-}
-
-/// When every row is rejected, isolation keeps them all: that is an outage.
-#[test]
-fn isolation_keeps_every_row_when_the_store_rejects_them_all() {
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Err(store_error("disk full")));
-    for id in 1..=4 {
-        tracker.push_pending_log(queued_log(id));
-    }
-    for _ in 0..=FLOW_FLUSH_FAILURES_BEFORE_DEGRADED {
-        let result = tracker.flush();
-        tracker.note_flush_outcome("retry", result);
-    }
-    let pending: Vec<i64> = tracker.pending.lock().iter().map(|log| log.id).collect();
-    assert_eq!(pending, vec![1, 2, 3, 4]);
 }
 
 fn active_flow() -> ActiveFlow {

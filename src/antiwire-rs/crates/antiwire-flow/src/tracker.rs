@@ -1,18 +1,13 @@
-#[cfg(test)]
-use crate::Result;
+use crate::history::FlowStore;
 use crate::processor::{FlowProcessor, NameRequest, Naming, Opening};
-use crate::store::FlowStore;
 use antiwire_events::CollectorHealth;
 use antiwire_policy::AppIdentity;
-use antiwire_store::{NewConnectionLog, RemoteName};
 #[cfg(test)]
-use antiwire_tuning::{
-    FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, UNOWNED_FLOW_WRITE_DELAY,
-};
-use antiwire_tuning::{
-    FLOW_BYTE_SAVE_INTERVAL, FLOW_EVICTED_OWNERS_CAP, FLOW_IDLE_TIMEOUT,
-    FLOW_PENDING_WRITE_HARD_CAP, FLOW_WRITE_BATCH_SIZE, FLOW_WRITE_COALESCE_WINDOW,
-};
+use antiwire_store::NewConnectionLog;
+use antiwire_store::RemoteName;
+#[cfg(test)]
+use antiwire_tuning::{FLOW_ACTIVE_FLOWS_HARD_CAP, UNOWNED_FLOW_WRITE_DELAY};
+use antiwire_tuning::{FLOW_BYTE_SAVE_INTERVAL, FLOW_EVICTED_OWNERS_CAP, FLOW_IDLE_TIMEOUT};
 #[cfg(test)]
 use netmetrics_core::FlowEvent;
 use netmetrics_core::expiring_map::ExpiringMap;
@@ -22,7 +17,7 @@ use netmetrics_core::{FlowKey, SocketCookie};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 #[cfg(test)]
@@ -103,15 +98,15 @@ struct ActiveFlow {
     pid: u32,
     bytes_sent: u64,
     bytes_received: u64,
-    /// Byte totals already persisted for this active session (upsert deltas).
+    /// The byte totals handed over for the row so far.
     persisted_sent: u64,
     persisted_received: u64,
     byte_saves: ByteSaves,
-    /// Whether a `connection_logs` row exists for this flow key.
+    /// Whether anything has been handed over for the row.
     db_row_created: bool,
-    /// Application identity used by the row already in `connection_logs`.
+    /// The application the row was last filed under.
     persisted_app_id: i32,
-    /// Last `dst_domain` written for this active session.
+    /// The name the row was last given.
     persisted_domain: RemoteName,
     /// Cached `GeoIP` result for this flow's remote address so periodic flushes
     /// do not repeat `MaxMind` lookups.
@@ -302,7 +297,7 @@ impl ByteSaves {
     }
 }
 
-/// Aggregates [`FlowEvent`]s and writes connection logs in batches.
+/// Follows each flow from its [`FlowEvent`]s and hands over what its row is to be given.
 ///
 /// [`Self::run`] does one unit of work at a time, and [`Self::save_unsaved`] comes
 /// between two, so the tracker's state has one writer. The other mutexes are there for
@@ -321,20 +316,12 @@ pub struct FlowTracker<S: FlowStore> {
     /// Bytes of finished flows per application identity, so an application's
     /// running total survives its connections closing.
     closed_app_bytes: Mutex<HashMap<String, (u64, u64)>>,
-    pending: Mutex<Vec<NewConnectionLog>>,
     /// Degradation reasons already reported, so a backend restart loop cannot spam the log.
     reported_degradations: Mutex<HashSet<String>>,
     /// When attribution was last reported at info level, and what it showed.
     attribution_report: Mutex<AttributionReport>,
     /// Capability status shared with the IPC layer, when the daemon wired one in.
     collector_health: Option<Arc<CollectorHealth>>,
-    /// Consecutive failures of the queued-write flush, for degradation reporting.
-    queue_flush_failures: AtomicU32,
-    /// Consecutive failures of the active-flow byte flush. Kept apart from the
-    /// queued-write streak so one path succeeding cannot hide the other failing.
-    active_flush_failures: AtomicU32,
-    /// Records shed because the backlog was already at its cap.
-    shed_records: AtomicU64,
     /// Monotonic event-loop iteration counter, sampled by the stall watchdog.
     progress: AtomicU64,
     watchdog: WatchdogTiming,
@@ -343,9 +330,6 @@ pub struct FlowTracker<S: FlowStore> {
     /// Flows opened on their first bytes, because no open was heard for them, not counting
     /// those evicted before. Such a flow has no owner until netmet names one.
     inferred_opens: AtomicU64,
-    batch_size: usize,
-    pending_cap: usize,
-    coalesce: Duration,
     idle_timeout: Duration,
 }
 
@@ -398,20 +382,13 @@ impl<S: FlowStore> FlowTracker<S> {
             active: Mutex::new(HashMap::new()),
             evicted_owners: Mutex::new(ExpiringMap::new(FLOW_EVICTED_OWNERS_CAP)),
             closed_app_bytes: Mutex::new(HashMap::new()),
-            pending: Mutex::new(Vec::new()),
             reported_degradations: Mutex::new(HashSet::new()),
             attribution_report: Mutex::default(),
             collector_health: None,
-            queue_flush_failures: AtomicU32::new(0),
-            active_flush_failures: AtomicU32::new(0),
-            shed_records: AtomicU64::new(0),
             progress: AtomicU64::new(0),
             watchdog: WatchdogTiming::default(),
             closed_owners: Default::default(),
             inferred_opens: AtomicU64::new(0),
-            batch_size: FLOW_WRITE_BATCH_SIZE as usize,
-            pending_cap: FLOW_PENDING_WRITE_HARD_CAP,
-            coalesce: FLOW_WRITE_COALESCE_WINDOW,
             idle_timeout: FLOW_IDLE_TIMEOUT,
         }
     }

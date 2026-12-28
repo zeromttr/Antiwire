@@ -9,7 +9,7 @@ use antiwire_enforce::EnforcementClient;
 use antiwire_events::{AlertPublisher, CollectorHealth, NotificationHub, TrafficStreamingHub};
 use antiwire_flow::{
     AppIdResolver, AppRuleRetargeter, DnsBlockRecorder, DnsQueryCorrelator, FlowProcessor,
-    FlowTracker, StoreFlowAdapter,
+    FlowTracker, HistoryWriter,
 };
 use antiwire_geo::{GeoIpLookup, OuiResolver};
 use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
@@ -34,9 +34,11 @@ pub(crate) struct DaemonContext {
     pub(crate) store: Arc<Store>,
     pub(crate) enforce: EnforcementClient,
     pub(crate) services: DomainServices,
-    pub(crate) flow_tracker: Arc<FlowTracker<antiwire_flow::StoreFlowAdapter>>,
-    /// The tracker's processor, held to stop its DNS answer writer at shutdown.
+    pub(crate) flow_tracker: Arc<FlowTracker<HistoryWriter>>,
+    /// The tracker's processor, which the collector's bridge hands evidence to.
     pub(crate) flow_processor: Arc<FlowProcessor>,
+    /// Writes what the tracker, the processor and the blocked-query recorder hand over.
+    pub(crate) history: HistoryWriter,
     /// Collector capability status, written by the flow tracker and read by gRPC stats.
     pub(crate) collector_health: Arc<CollectorHealth>,
     pub(crate) capture: Arc<CaptureSession>,
@@ -60,6 +62,22 @@ impl DaemonContext {
     }
 }
 
+fn rule_service(
+    store: &Arc<Store>,
+    engine: &Arc<RwLock<RuleEngine>>,
+    enforce: &EnforcementClient,
+    alerts: &AlertPublisher,
+) -> RuleService {
+    RuleService::new(
+        Arc::clone(store),
+        Arc::clone(engine),
+        enforce.clone(),
+        alerts.clone(),
+    )
+    // The system's resolver may hold the answer a changed rule replaces.
+    .on_domain_rule_change(antiwire_dns::forget_cached_answers)
+}
+
 /// Builds the service graph the runtime, the IPC server and the background
 /// workers share.
 pub(crate) fn assemble_daemon_context(
@@ -69,10 +87,9 @@ pub(crate) fn assemble_daemon_context(
     enforce: EnforcementClient,
     updates: Arc<UpdateService>,
     lookups: LookupClients,
-) -> Arc<DaemonContext> {
+) -> anyhow::Result<Arc<DaemonContext>> {
     let settings = &*settings_feed.current();
     let rule_engine = Arc::new(RwLock::new(RuleEngine::new()));
-    let flow_store = StoreFlowAdapter::new(Arc::clone(&store));
     let traffic_hub = TrafficStreamingHub::new();
     let siem = SiemExporter::new(SiemConfig::from_settings(settings));
     let alerts = AlertPublisher::saved(
@@ -80,16 +97,7 @@ pub(crate) fn assemble_daemon_context(
         Arc::clone(&store),
         Some(siem.clone()),
     );
-    let rule_service = Arc::new(
-        RuleService::new(
-            Arc::clone(&store),
-            Arc::clone(&rule_engine),
-            enforce.clone(),
-            alerts.clone(),
-        )
-        // The system's resolver may hold the answer a changed rule replaces.
-        .on_domain_rule_change(antiwire_dns::forget_cached_answers),
-    );
+    let rule_service = Arc::new(rule_service(&store, &rule_engine, &enforce, &alerts));
     // Empty until the `GeoIP` service loads the database at start.
     let geo = Arc::new(ArcSwap::from_pointee(GeoIpLookup::new()));
     let shutdown = CancellationToken::new();
@@ -102,12 +110,19 @@ pub(crate) fn assemble_daemon_context(
         AppIdResolver::new(Arc::clone(&store), alerts.clone(), siem.clone())
             .with_rule_retargeter(Arc::clone(&rule_retargeter) as Arc<dyn AppRuleRetargeter>),
     );
+    let collector_health = Arc::new(CollectorHealth::default());
+    let history = HistoryWriter::start(
+        Arc::clone(&store),
+        Arc::clone(&app_resolver),
+        Arc::clone(&collector_health),
+    )?;
     let dns_correlator = Arc::new(DnsQueryCorrelator::default());
     let flow_processor = Arc::new(FlowProcessor::with_correlator(
         Arc::clone(&app_resolver),
         Some(Arc::clone(&geo)),
         Arc::clone(&rule_engine),
         Arc::clone(&store),
+        history.clone(),
         traffic_hub.clone(),
         alerts.clone(),
         siem.clone(),
@@ -116,6 +131,7 @@ pub(crate) fn assemble_daemon_context(
     let dns_block_recorder = DnsBlockRecorder::with_correlator(
         app_resolver,
         Arc::clone(&store),
+        history.clone(),
         alerts.clone(),
         siem.clone(),
         Arc::clone(&dns_correlator),
@@ -124,10 +140,8 @@ pub(crate) fn assemble_daemon_context(
         settings.log_daemon_connections,
         settings.notify_threat_detected,
     );
-    let collector_health = Arc::new(CollectorHealth::default());
-    dns_block_recorder.set_collector_health(Arc::clone(&collector_health));
     let flow_tracker = Arc::new(
-        FlowTracker::with_processor(flow_store, Some(Arc::clone(&flow_processor)))
+        FlowTracker::with_processor(history.clone(), Some(Arc::clone(&flow_processor)))
             .with_collector_health(Arc::clone(&collector_health)),
     );
     let dns_interceptor = Arc::new(antiwire_dns::DnsInterceptorSlot::new());
@@ -150,12 +164,13 @@ pub(crate) fn assemble_daemon_context(
         lookups,
     });
 
-    Arc::new(DaemonContext {
+    Ok(Arc::new(DaemonContext {
         store,
         enforce,
         services,
         flow_tracker,
         flow_processor,
+        history,
         collector_health,
         capture: Arc::new(CaptureSession::new()),
         siem,
@@ -167,7 +182,7 @@ pub(crate) fn assemble_daemon_context(
         settings: settings_feed,
         shutdown,
         rule_retargeter,
-    })
+    }))
 }
 
 /// On the first start of this build, moves the saved update channel to the

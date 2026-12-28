@@ -20,12 +20,12 @@ pub use error::{Result, StoreError};
 pub use models::normalize_update_channel;
 pub use models::{
     ACTIVITY_BUCKET_SECONDS, ActivityBucket, Alert, Application, ApplicationLogSummary,
-    ApplicationLogSummaryQuery, ApplicationSighting, ConnectionDomainUpgrade, ConnectionLog,
-    ConnectionLogPage, ConnectionLogQuery, CountryStatistics, DaemonSetting, DnsBypass,
-    DnsCacheEntry, DomainDecision, DomainDecisionPage, DomainDecisionQuery,
-    DomainDecisionVerdictFilter, DomainLookup, FirewallRule, MIN_AI_CONFIDENCE, NetworkDevice,
-    NetworkDeviceWatch, NetworkScanRange, NewAlert, NewConnectionLog, activity_bucket_start,
-    clamp_ai_confidence, decode_blocklist_names, encode_blocklist_names,
+    ApplicationLogSummaryQuery, ApplicationSighting, ConnectionLog, ConnectionLogPage,
+    ConnectionLogQuery, CountryStatistics, DaemonSetting, DnsBypass, DnsCacheEntry, DomainDecision,
+    DomainDecisionPage, DomainDecisionQuery, DomainDecisionVerdictFilter, DomainLookup,
+    FirewallRule, MIN_AI_CONFIDENCE, NetworkDevice, NetworkDeviceWatch, NetworkScanRange, NewAlert,
+    NewConnectionLog, activity_bucket_start, clamp_ai_confidence, decode_blocklist_names,
+    encode_blocklist_names,
 };
 pub use remote_name::{DomainEvidence, RemoteName};
 pub use store::{

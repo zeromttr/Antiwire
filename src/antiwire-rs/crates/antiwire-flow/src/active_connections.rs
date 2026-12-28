@@ -8,7 +8,7 @@ use antiwire_events::{ActiveApplicationSample, ActiveConnectionCounter, ActiveCo
 use netmetrics_core::Protocol;
 use parking_lot::Mutex;
 
-use crate::store::FlowStore;
+use crate::history::FlowStore;
 use crate::tracker::FlowTracker;
 
 /// Reports live socket counts by querying the host OS at read time.

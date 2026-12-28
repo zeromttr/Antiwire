@@ -1,4 +1,5 @@
 use super::*;
+use crate::history::FlowStore;
 use crate::processor::hint_scopes::executable_key;
 use crate::system_services;
 use crate::test_support;
@@ -7,12 +8,9 @@ use crate::test_support::{
     user_app,
 };
 use crate::timestamps::unix_ms;
-use antiwire_events::NotificationHub;
-use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_policy::{AppIdentity, RuleDirection, RuleSnapshot, TargetType, normalize_rule};
 use antiwire_store::test_support::remote_name;
-use antiwire_store::{ConnectionDomainUpgrade, DnsCacheEntry, RemoteName, Store};
-use antiwire_tuning::{FLOW_DNS_ANSWER_HARD_CAP, FLOW_DNS_ANSWER_WRITE_AT};
+use antiwire_store::{DnsCacheEntry, RemoteName, Store};
 use netmetrics_core::test_support::{at, moment};
 use netmetrics_core::{DnsHintAt, FlowMeta, ProcessIdentity, Protocol, Timestamp};
 use std::net::{IpAddr, Ipv4Addr};
@@ -38,6 +36,7 @@ fn unconfirmed(log: &NewConnectionLog) -> Naming {
 /// changed are written.
 fn settle_closed(processor: &FlowProcessor) {
     processor.settle_closed_names(&processor.take_newly_named());
+    processor.history.flush();
 }
 
 fn sample_key() -> FlowKey {
@@ -155,7 +154,7 @@ fn a_buffered_dns_answer_names_its_address_and_is_then_saved() {
         "buffered.example (inferred)"
     );
 
-    processor.dns_answers.flush();
+    processor.history.flush();
 
     assert_eq!(
         store
@@ -276,7 +275,7 @@ fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
             "",
             "ambiguous live candidates must not become one buffered global guess"
         );
-        processor.dns_answers.flush();
+        processor.history.flush();
         assert_eq!(
             processor.lookup_domain(1234, &key.remote_addr),
             "",
@@ -307,7 +306,7 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
         });
     }
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
-    processor.dns_answers.flush();
+    processor.history.flush();
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
     processor.handle_event(&answer(
         1234,
@@ -606,7 +605,7 @@ fn dns_resolved_names_are_sanitized_before_they_are_cached() {
         "evilexample.com (inferred)"
     );
 
-    processor.dns_answers.flush();
+    processor.history.flush();
     let row = store
         .get_dns_cache(&ip.to_string())
         .expect("cache read")
@@ -633,7 +632,7 @@ fn stub_resolution_names_are_sanitized_and_wake_waiting_connections() {
         "a stub answer must mark its address as newly named"
     );
 
-    processor.dns_answers.flush();
+    processor.history.flush();
     let row = store
         .get_dns_cache(&ip.to_string())
         .expect("cache read")
@@ -662,7 +661,7 @@ fn system_test_fixture() -> (
 ) {
     let (dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
-    let (processor, alerts) =
+    let (processor, alerts, _) =
         test_support::build_processor(store.clone(), traffic_hub.clone(), RuleEngine::new(), 8);
     (dir, store, traffic_hub, alerts, processor)
 }
@@ -753,7 +752,7 @@ async fn a_connection_an_outbound_rule_blocks_is_recorded_and_reported_as_blocke
         let mut engine = RuleEngine::new();
         let rule = normalize_rule(target_type, target, Verdict::Block, direction).expect("rule");
         let _ = engine.upsert_rule(RuleSnapshot { id: 1, ..rule });
-        let (processor, alerts) =
+        let (processor, alerts, _) =
             test_support::build_processor(store, TrafficStreamingHub::with_capacity(4), engine, 8);
         let mut events = alerts.subscribe();
         let mut log = NewConnectionLog {
@@ -1103,307 +1102,6 @@ fn system_pid_four_returns_system_without_further_rule() {
     let after = processor.system_attribution_stats();
     assert!(after.matched > before.matched);
     assert!(after.no_rule > before.no_rule);
-}
-
-/// How [`FlakyDomainStore`] answers the writes it can break.
-#[derive(Clone, Copy, PartialEq)]
-enum StoreMode {
-    Working,
-    Failing,
-    /// Answers a domain upgrade with fewer results than it was given.
-    ShortAnswer,
-    /// Panics in a DNS cache write.
-    Panicking,
-}
-
-/// A real store whose DNS cache and domain-upgrade writes can be made to fail.
-struct FlakyDomainStore {
-    inner: Arc<Store>,
-    mode: Mutex<StoreMode>,
-    dns_writes: AtomicU64,
-    /// The name of the thread that last wrote the DNS cache.
-    dns_writer: Mutex<Option<String>>,
-    /// Held by a test to keep a DNS cache write from finishing.
-    dns_write_gate: Mutex<()>,
-}
-
-impl FlakyDomainStore {
-    fn set_mode(&self, mode: StoreMode) {
-        *self.mode.lock() = mode;
-    }
-}
-
-fn injected_failure() -> antiwire_store::StoreError {
-    antiwire_store::StoreError::Database("injected failure".to_owned())
-}
-
-impl DomainStore for FlakyDomainStore {
-    fn get_dns_cache(&self, id: &str) -> antiwire_store::Result<Option<DnsCacheEntry>> {
-        self.inner.get_dns_cache(id)
-    }
-
-    fn upsert_dns_cache_batch(&self, entries: &[DnsCacheEntry]) -> antiwire_store::Result<()> {
-        self.dns_writes.fetch_add(1, Ordering::Relaxed);
-        *self.dns_writer.lock() = std::thread::current().name().map(str::to_owned);
-        let _gate = self.dns_write_gate.lock();
-        let mode = *self.mode.lock();
-        match mode {
-            StoreMode::Failing => Err(injected_failure()),
-            StoreMode::Panicking => panic!("injected panic"),
-            _ => self.inner.upsert_dns_cache_batch(entries),
-        }
-    }
-
-    fn record_domain_sighting(
-        &self,
-        domain: &str,
-        seen_at: OffsetDateTime,
-    ) -> antiwire_store::Result<bool> {
-        self.inner.record_domain_sighting(domain, seen_at)
-    }
-
-    fn upgrade_connection_domains(
-        &self,
-        upgrades: &[ConnectionDomainUpgrade],
-    ) -> antiwire_store::Result<Vec<bool>> {
-        match *self.mode.lock() {
-            StoreMode::Working | StoreMode::Panicking => {
-                self.inner.upgrade_connection_domains(upgrades)
-            }
-            StoreMode::Failing => Err(injected_failure()),
-            StoreMode::ShortAnswer => Ok(Vec::new()),
-        }
-    }
-}
-
-/// A flaky store and the real one behind it.
-fn flaky_store() -> (tempfile::TempDir, Arc<FlakyDomainStore>, Arc<Store>) {
-    let (dir, inner) = test_support::fixture();
-    let flaky = Arc::new(FlakyDomainStore {
-        inner: Arc::clone(&inner),
-        mode: Mutex::new(StoreMode::Working),
-        dns_writes: AtomicU64::new(0),
-        dns_writer: Mutex::new(None),
-        dns_write_gate: Mutex::new(()),
-    });
-    (dir, flaky, inner)
-}
-
-fn flaky_processor() -> (tempfile::TempDir, Arc<FlakyDomainStore>, FlowProcessor) {
-    let (dir, flaky, inner) = flaky_store();
-    let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
-    let processor = FlowProcessor::with_correlator(
-        Arc::new(AppIdResolver::new(
-            inner,
-            alerts.clone(),
-            SiemExporter::new(SiemConfig::default()),
-        )),
-        None,
-        Arc::new(RwLock::new(RuleEngine::new())),
-        Arc::clone(&flaky),
-        TrafficStreamingHub::with_capacity(4),
-        alerts,
-        SiemExporter::new(SiemConfig::default()),
-        Arc::new(crate::DnsQueryCorrelator::default()),
-    );
-    (dir, flaky, processor)
-}
-
-fn distinct_addresses(count: usize, offset: u32) -> Vec<IpAddr> {
-    (0..count)
-        .map(|index| {
-            let index = u32::try_from(index).expect("small index") + offset;
-            IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + index))
-        })
-        .collect()
-}
-
-/// An interval no test lasts, so a buffer's writer saves only when the
-/// buffer fills or the test asks.
-const NO_INTERVAL: Duration = Duration::from_secs(3_600);
-
-fn answer_buffer(store: &Arc<FlakyDomainStore>) -> (DnsAnswerBuffer, Arc<DomainLookupStats>) {
-    let stats = Arc::new(DomainLookupStats::default());
-    let store: Arc<dyn DomainStore> = Arc::<FlakyDomainStore>::clone(store);
-    let buffer = DnsAnswerBuffer::start(store, Arc::clone(&stats), NO_INTERVAL);
-    (buffer, stats)
-}
-
-/// Waits until the DNS cache has been offered `writes` batches.
-fn wait_for_dns_writes(store: &FlakyDomainStore, writes: u64) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while store.dns_writes.load(Ordering::Relaxed) < writes {
-        assert!(
-            Instant::now() < deadline,
-            "the writer never reached the store"
-        );
-        std::thread::yield_now();
-    }
-}
-
-/// Recording an answer used to write the whole buffer on the caller's thread
-/// once it filled, and the callers include the DNS reply path.
-#[test]
-fn a_full_dns_answer_buffer_is_saved_by_its_writer_thread() {
-    let (_dir, store, _) = flaky_store();
-    let (buffer, _) = answer_buffer(&store);
-    let now = OffsetDateTime::now_utc();
-
-    let filling = distinct_addresses(FLOW_DNS_ANSWER_WRITE_AT - 1, 0);
-    buffer.record("filling.example", filling, now);
-    buffer.settle();
-    assert_eq!(
-        store.dns_writes.load(Ordering::Relaxed),
-        0,
-        "no write is due below the threshold"
-    );
-
-    buffer.record("full.example", distinct_addresses(1, 100_000), now);
-    buffer.settle();
-    assert_eq!(store.dns_writes.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        store.dns_writer.lock().as_deref(),
-        Some("antiwire-dns-cache")
-    );
-    assert_eq!(buffer.buffered(), 0);
-}
-
-/// While the store is failing, a full buffer is not offered to it again on
-/// every answer. The writer tries on its interval, and the buffer keeps
-/// answers up to its hard cap and counts the ones past it.
-#[test]
-fn a_failing_dns_cache_write_waits_for_the_interval() {
-    let (_dir, store, _) = flaky_store();
-    let (buffer, stats) = answer_buffer(&store);
-    let now = OffsetDateTime::now_utc();
-    store.set_mode(StoreMode::Failing);
-
-    let full = distinct_addresses(FLOW_DNS_ANSWER_WRITE_AT, 0);
-    buffer.record("full.example", full, now);
-    buffer.settle();
-    assert_eq!(store.dns_writes.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        buffer.buffered(),
-        FLOW_DNS_ANSWER_WRITE_AT,
-        "the batch is put back"
-    );
-
-    let room = FLOW_DNS_ANSWER_HARD_CAP - FLOW_DNS_ANSWER_WRITE_AT;
-    let kept = buffer.record("more.example", distinct_addresses(room + 3, 100_000), now);
-    buffer.settle();
-    assert_eq!(
-        store.dns_writes.load(Ordering::Relaxed),
-        1,
-        "no write is asked for while the store is failing"
-    );
-    assert_eq!(kept.len(), room);
-    assert_eq!(buffer.buffered(), FLOW_DNS_ANSWER_HARD_CAP);
-    assert_eq!(stats.snapshot().dns_answers_shed, 3);
-
-    store.set_mode(StoreMode::Working);
-    buffer.flush();
-    assert_eq!(store.dns_writes.load(Ordering::Relaxed), 2);
-    assert_eq!(buffer.buffered(), 0);
-
-    buffer.record("again.example", distinct_addresses(1, 900_000), now);
-    assert_eq!(
-        buffer.buffered(),
-        1,
-        "a recovered store buffers answers again"
-    );
-}
-
-/// A lookup finds an answer the whole time it is on its way to the store,
-/// and a newer answer for the same address ahead of it.
-#[test]
-fn an_answer_being_written_still_names_its_address() {
-    let (_dir, store, _) = flaky_store();
-    let (buffer, _) = answer_buffer(&store);
-    let now = OffsetDateTime::now_utc();
-    let batch = distinct_addresses(FLOW_DNS_ANSWER_WRITE_AT, 0);
-    let ip = batch[0];
-
-    let gate = store.dns_write_gate.lock();
-    buffer.record("first.example", batch, now);
-    wait_for_dns_writes(&store, 1);
-    assert_eq!(buffer.buffered(), 0, "the writer has the batch");
-    assert_eq!(buffer.domain_of(&ip).as_deref(), Some("first.example"));
-
-    buffer.record("second.example", [ip], now);
-    assert_eq!(buffer.domain_of(&ip).as_deref(), Some("second.example"));
-
-    drop(gate);
-    buffer.settle();
-    assert_eq!(
-        buffer.domain_of(&ip).as_deref(),
-        Some("second.example"),
-        "the newer answer waits for the next write"
-    );
-    buffer.flush();
-    assert_eq!(buffer.domain_of(&ip), None);
-    let row = store
-        .get_dns_cache(&ip.to_string())
-        .expect("cache read")
-        .expect("row");
-    assert_eq!(row.domain, "second.example");
-}
-
-/// A panic in one write must not end the only writer.
-#[test]
-fn the_dns_cache_writer_survives_a_write_that_panics() {
-    let (_dir, store, _) = flaky_store();
-    let (buffer, _) = answer_buffer(&store);
-    store.set_mode(StoreMode::Panicking);
-
-    let full = distinct_addresses(FLOW_DNS_ANSWER_WRITE_AT, 0);
-    buffer.record("kept.example", full, OffsetDateTime::now_utc());
-    buffer.settle();
-    assert_eq!(
-        buffer.buffered(),
-        FLOW_DNS_ANSWER_WRITE_AT,
-        "the batch is put back"
-    );
-
-    store.set_mode(StoreMode::Working);
-    buffer.flush();
-    assert_eq!(store.dns_writes.load(Ordering::Relaxed), 2);
-    assert_eq!(buffer.buffered(), 0);
-}
-
-#[tokio::test]
-async fn shutting_the_dns_answer_buffer_down_saves_what_is_buffered() {
-    let (_dir, store, _) = flaky_store();
-    let (buffer, _) = answer_buffer(&store);
-    let ip = distinct_addresses(1, 0)[0];
-
-    buffer.record("last.example", [ip], OffsetDateTime::now_utc());
-    buffer.shutdown().await;
-
-    let row = store
-        .get_dns_cache(&ip.to_string())
-        .expect("cache read")
-        .expect("row");
-    assert_eq!(row.domain, "last.example");
-}
-
-fn ready_upgrade(processor: &FlowProcessor, attempts: u8) {
-    processor.ready_domain_upgrades.lock().push(ReadyUpgrade {
-        upgrade: ConnectionDomainUpgrade {
-            id: 1,
-            dst_domain: RemoteName::confirmed("late.example"),
-        },
-        attempts,
-        record: TrafficEvent::default(),
-    });
-}
-
-fn upgrade_attempts_left(processor: &FlowProcessor) -> Vec<u8> {
-    processor
-        .ready_domain_upgrades
-        .lock()
-        .iter()
-        .map(|ready| ready.attempts)
-        .collect()
 }
 
 /// Two applications, where each system keeps one: only an absolute location names an
@@ -2279,34 +1977,6 @@ async fn a_late_confirmed_row_is_published_again_with_its_name() {
     assert_eq!((published.bytes_sent, published.bytes_received), (10, 20));
     assert!(published.closed_at > 0 && !published.is_active);
     assert_eq!(processor.domain_lookup_stats().late_upgrades, 1);
-}
-
-/// A store error used to discard every ready upgrade.
-#[test]
-fn a_failed_domain_upgrade_is_retried() {
-    let (_dir, store, processor) = flaky_processor();
-    ready_upgrade(&processor, 3);
-    store.set_mode(StoreMode::Failing);
-
-    settle_closed(&processor);
-    assert_eq!(upgrade_attempts_left(&processor), [2]);
-    settle_closed(&processor);
-    settle_closed(&processor);
-    assert!(
-        upgrade_attempts_left(&processor).is_empty(),
-        "an upgrade gives up once its attempts run out"
-    );
-}
-
-/// `zip` used to drop upgrades the store returned no result for.
-#[test]
-fn a_short_domain_upgrade_answer_retries_the_rest() {
-    let (_dir, store, processor) = flaky_processor();
-    ready_upgrade(&processor, 3);
-    store.set_mode(StoreMode::ShortAnswer);
-
-    settle_closed(&processor);
-    assert_eq!(upgrade_attempts_left(&processor), [2]);
 }
 
 /// The regression this guards: a PID's image was remembered without the time

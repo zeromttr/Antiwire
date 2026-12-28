@@ -5,13 +5,13 @@ use super::attribution::{
     attributable_process_start_ts, closed_owner_kind, program_key, should_upgrade_cookie,
     takes_owner,
 };
+use super::persistence::Leaves;
 use super::{
     ActiveFlow, ByteSaves, CLOSED_APP_BYTES_CAP, FlowOwner, NameLookup, RECEIVE_BATCH_LIMIT,
 };
-use crate::Result;
 use crate::app_resolver::ResolvedApplication;
+use crate::history::FlowStore;
 use crate::processor::{FlowProcessor, ReportedOwner};
-use crate::store::FlowStore;
 use crate::timestamps::from_unix_ms;
 use antiwire_events::CollectorHealth;
 use antiwire_policy::{AppIdentity, AppKind};
@@ -46,37 +46,23 @@ impl<S: FlowStore> FlowTracker<S> {
         }
     }
 
-    /// Drives the tracker until the event channel closes, flushing on a coalescing
-    /// deadline, a periodic timer, and a maintenance tick.
+    /// Drives the tracker until the event channel closes, handing over what is new on a
+    /// periodic timer, and all there is once the channel has closed.
     ///
-    /// Store writes and the idle sweep's socket-table read are dispatched to the blocking pool,
-    /// so a slow `SQLite` transaction cannot park an async runtime worker.
-    ///
-    /// Flush failures are reported through collector health and retried rather than
-    /// ending the loop. Only the final flush after the channel closes is returned.
-    ///
-    /// # Errors
-    ///
-    /// Returns the store failure from the final drain. The event loop itself keeps
-    /// running across transient failures until the sender is dropped.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the final drain panics. Earlier work that panics is logged and
-    /// skipped, but the final drain has no later pass to recover in.
-    pub async fn run(self: &Arc<Self>, mut rx: mpsc::Receiver<FlowEvent>) -> Result<()>
+    /// Each unit of work runs on the blocking pool: an application seen for the first time
+    /// is written to the store, and the idle sweep reads the socket table.
+    pub async fn run(self: &Arc<Self>, mut rx: mpsc::Receiver<FlowEvent>)
     where
         S: 'static,
     {
-        let mut flush_deadline = TokioInstant::now() + self.coalesce;
         let mut maintenance = tokio_time::interval(FLOW_MAINTENANCE_INTERVAL);
         maintenance.set_missed_tick_behavior(tokio_time::MissedTickBehavior::Skip);
         let mut db_flush = tokio_time::interval(FLOW_FLUSH_INTERVAL);
         db_flush.set_missed_tick_behavior(tokio_time::MissedTickBehavior::Skip);
         let mut byte_save_due = TokioInstant::now();
         // Drain a bounded batch per wake-up. This amortizes Tokio channel and select!
-        // overhead during bursts while retaining a hard upper bound so flush and
-        // maintenance deadlines remain responsive under sustained ingress.
+        // overhead during bursts while retaining a hard upper bound so the timers
+        // remain responsive under sustained ingress.
         let mut events = Vec::with_capacity(RECEIVE_BATCH_LIMIT);
 
         loop {
@@ -103,21 +89,6 @@ impl<S: FlowStore> FlowTracker<S> {
                         })
                         .await;
                     events = handled.unwrap_or_else(|| Vec::with_capacity(RECEIVE_BATCH_LIMIT));
-                    if self.pending.lock().len() >= self.batch_size
-                        && self.store_is_healthy()
-                    {
-                        if let Some(flushed) = self.offload_blocking(FlowTracker::flush).await {
-                            self.note_flush_outcome("batch", flushed);
-                        }
-                        flush_deadline = TokioInstant::now() + self.coalesce;
-                    }
-                }
-                () = tokio_time::sleep_until(flush_deadline) => {
-                    if self.store_is_healthy()
-                        && let Some(flushed) = self.offload_blocking(FlowTracker::flush).await {
-                            self.note_flush_outcome("coalesce", flushed);
-                        }
-                    flush_deadline = TokioInstant::now() + self.coalesce;
                 }
                 ticked_at = db_flush.tick() => {
                     // Every flow's bytes are written on one tick, not each flow's on its
@@ -126,21 +97,13 @@ impl<S: FlowStore> FlowTracker<S> {
                     if save_bytes {
                         byte_save_due = ticked_at + FLOW_BYTE_SAVE_INTERVAL;
                     }
-                    self.offload_blocking(move |tracker| {
-                        tracker.note_active_flush_outcome(if save_bytes {
-                            tracker.flush_active_flows()
-                        } else {
-                            tracker.flush_new_about_active_flows()
-                        });
-                        // The opportunistic paths above stand down while the store is
-                        // failing — a backlog stuck above the batch threshold would
-                        // otherwise re-clone and re-submit itself on every single event.
-                        // This slower tick is the retry.
-                        if !tracker.store_is_healthy() {
-                            tracker.note_flush_outcome("retry", tracker.flush());
-                        }
-                    })
-                    .await;
+                    let leaves = if save_bytes {
+                        Leaves::Unowned
+                    } else {
+                        Leaves::RecentBytes
+                    };
+                    self.offload_blocking(move |tracker| tracker.save_active_flows(leaves))
+                        .await;
                 }
                 _ = maintenance.tick() => {
                     self.offload_blocking(FlowTracker::evict_idle).await;
@@ -149,21 +112,8 @@ impl<S: FlowStore> FlowTracker<S> {
             }
         }
 
-        // The final flush does surface its error: the loop is over, so there is no
-        // later retry and the caller is entitled to know the last window was lost.
-        // Both halves run regardless, so a failure in one cannot skip the other.
-        self.offload_blocking(|tracker| {
-            let active = tracker.flush_active_flows_final();
-            let pending = tracker.flush();
-            // A closed connection's later name waits for its row, which the
-            // flush above may just have written.
-            if let Some(processor) = &tracker.processor {
-                processor.write_name_upgrades();
-            }
-            active.and(pending).map(|_| ())
-        })
-        .await
-        .expect("final flow tracker flush panicked")
+        self.offload_blocking(|tracker| tracker.save_active_flows(Leaves::Nothing))
+            .await;
     }
 
     pub(super) fn on_opened(&self, key: FlowKey, meta: &FlowMeta) {
@@ -397,7 +347,7 @@ impl<S: FlowStore> FlowTracker<S> {
         // time both reflect the end of the connection, not its last bytes.
         flow.touch();
         self.closed_owners[closed_owner_kind(flow.app.kind)].fetch_add(1, Ordering::Relaxed);
-        self.queue_closing_log(key, &flow);
+        self.save_closed_flow(key, &flow);
     }
 
     /// The application `meta` names for the flow at `key`, and the creation time of its
@@ -511,18 +461,10 @@ impl<S: FlowStore + 'static> FlowTracker<S> {
             loop {
                 tokio::select! {
                     result = &mut run => {
-                        let unexpected = match result {
-                            Ok(Ok(())) => !shutdown.is_cancelled(),
-                            Ok(Err(error)) => {
-                                tracing::warn!(%error, "flow tracker stopped");
-                                !shutdown.is_cancelled()
-                            }
-                            Err(_) => {
-                                tracing::error!("flow tracker panicked");
-                                true
-                            }
-                        };
-                        if unexpected {
+                        if result.is_err() {
+                            tracing::error!("flow tracker panicked");
+                        }
+                        if result.is_err() || !shutdown.is_cancelled() {
                             collector_health.mark_flow_tracker_stopped(
                                 "Flow recording stopped unexpectedly. Connection history is no longer \
                                  being recorded; restart the daemon to resume it.",
@@ -562,14 +504,14 @@ impl<S: FlowStore + 'static> FlowTracker<S> {
 
     /// Runs one unit of blocking tracker work on the blocking pool.
     ///
-    /// A flush writes `SQLite`, and the idle sweep can read the host's whole TCP
-    /// socket table; running either inline parks an async runtime worker for the
-    /// duration. [`Self::run`] awaits each unit before it starts the next, and each
+    /// Naming a flow can write `SQLite` or ask the system, and the idle sweep can read the
+    /// host's whole TCP socket table; running either inline parks an async runtime worker
+    /// for the duration. [`Self::run`] awaits each unit before it starts the next, and each
     /// holds `unit` against [`Self::save_unsaved`], so the tracker's state has one
-    /// writer and a flush cannot interleave with a close.
+    /// writer.
     ///
-    /// A panic in the work is logged and yields `None`, so one bad event or
-    /// flush costs that unit of work instead of stopping connection logging.
+    /// A panic in the work is logged and yields `None`, so one bad event costs that
+    /// unit of work instead of stopping connection logging.
     async fn offload_blocking<T, F>(self: &Arc<Self>, work: F) -> Option<T>
     where
         F: FnOnce(&Self) -> T + Send + 'static,

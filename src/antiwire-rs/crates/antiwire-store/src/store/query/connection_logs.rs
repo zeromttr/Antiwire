@@ -10,9 +10,8 @@ use time::OffsetDateTime;
 
 use crate::error::Result;
 use crate::models::{
-    ApplicationLogSummary, ApplicationLogSummaryQuery, ConnectionDomainUpgrade, ConnectionLog,
-    ConnectionLogPage, ConnectionLogQuery, NewConnectionLog, activity_bucket_start,
-    format_timestamp, parse_timestamp,
+    ApplicationLogSummary, ApplicationLogSummaryQuery, ConnectionLog, ConnectionLogPage,
+    ConnectionLogQuery, NewConnectionLog, activity_bucket_start, format_timestamp, parse_timestamp,
 };
 use crate::remote_name::RemoteName;
 
@@ -50,8 +49,12 @@ impl Store {
     /// # Errors
     ///
     /// Returns an error when a write fails; nothing is applied.
-    pub fn insert_connection_logs(&self, logs: &[NewConnectionLog]) -> Result<()> {
-        if logs.is_empty() {
+    pub fn insert_connection_logs<'a>(
+        &self,
+        logs: impl IntoIterator<Item = &'a NewConnectionLog>,
+    ) -> Result<()> {
+        let mut logs = logs.into_iter().peekable();
+        if logs.peek().is_none() {
             return Ok(());
         }
         self.db.transaction(|tx| {
@@ -125,38 +128,25 @@ impl Store {
         })
     }
 
-    /// Gives closed connections' rows the names judged for them since.
-    ///
-    /// Returns, per name, whether its connection's row was there to take it. A row
-    /// is not until the log that closes it is written. That log carries the name the
-    /// connection closed with, and written after a later name it would put the old
-    /// one back. The caller tries again later.
+    /// Gives the rows of connections other names than their last logs said, all in one
+    /// transaction. A connection without a row is passed over.
     ///
     /// # Errors
     ///
     /// Returns an error when an update fails; nothing is applied.
-    pub fn upgrade_connection_domains(
+    pub fn rename_connections<'a>(
         &self,
-        upgrades: &[ConnectionDomainUpgrade],
-    ) -> Result<Vec<bool>> {
-        if upgrades.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.db.transaction_with(|tx| {
+        names: impl IntoIterator<Item = (i64, &'a RemoteName)>,
+    ) -> Result<()> {
+        self.db.transaction(|tx| {
             let mut update = tx.prepare_cached(
                 "UPDATE connection_logs SET dst_domain = ?2, dst_domain_inferred = ?3
-                  WHERE id = ?1 AND closed_at != ''",
+                  WHERE id = ?1",
             )?;
-            let mut found = Vec::with_capacity(upgrades.len());
-            for ConnectionDomainUpgrade { id, dst_domain } in upgrades {
-                let rows = update.execute(rusqlite::params![
-                    id,
-                    dst_domain.as_str(),
-                    dst_domain.is_inferred(),
-                ])?;
-                found.push(rows > 0);
+            for (id, name) in names {
+                update.execute(rusqlite::params![id, name.as_str(), name.is_inferred()])?;
             }
-            Ok(found)
+            Ok(())
         })
     }
 

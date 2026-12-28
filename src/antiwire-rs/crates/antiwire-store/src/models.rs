@@ -635,6 +635,43 @@ pub struct NewConnectionLog {
     pub updates: u32,
 }
 
+impl NewConnectionLog {
+    /// The row of a DNS query for `domain` that was blocked at `at`, by the lists of
+    /// `blocklist_names` ([`encode_blocklist_names`]). The path is captured as the query
+    /// is blocked, so the record keeps the version it ran from after an update.
+    #[must_use]
+    pub fn blocked_query(
+        id: i64,
+        app_id: i32,
+        app_path: String,
+        domain: String,
+        at: OffsetDateTime,
+        blocklist_names: String,
+    ) -> Self {
+        Self {
+            id,
+            timestamp: at,
+            app_id,
+            app_path,
+            protocol: "DNS".to_owned(),
+            src_ip: String::new(),
+            src_port: 0,
+            dst_ip: String::new(),
+            dst_port: 0,
+            dst_domain: RemoteName::confirmed(domain),
+            bytes_sent: 0,
+            bytes_received: 0,
+            action_taken: "BLOCKED".to_owned(),
+            last_seen: at,
+            country_code: String::new(),
+            isp: String::new(),
+            blocklist_names,
+            is_close: true,
+            updates: 1,
+        }
+    }
+}
+
 /// Serializes named blocklist ids for `connection_logs.blocklist_names`.
 ///
 /// Labels are joined with a newline, and [`decode_blocklist_names`] splits on
@@ -676,15 +713,6 @@ pub fn decode_blocklist_names(raw: &str) -> Vec<String> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect()
-}
-
-/// A name for a connection that has closed, whose row no later log changes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectionDomainUpgrade {
-    /// The connection's row ([`NewConnectionLog::id`]).
-    pub id: i64,
-    /// The name its row is to have.
-    pub dst_domain: RemoteName,
 }
 
 /// Filters for paginated connection-log queries.

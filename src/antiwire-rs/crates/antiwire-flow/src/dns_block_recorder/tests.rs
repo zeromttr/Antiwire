@@ -1,46 +1,13 @@
 use super::attribution::attributed_requesting_pid;
 use super::*;
-use crate::correlator::DnsAttributionStatus;
+use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult};
+use crate::history::FlowStore;
 use crate::test_support::{
-    NO_SUCH_PID, app_path, instant_of, seed_own_process, seed_system_resolver, timestamp_of,
+    NO_SUCH_PID, instant_of, seed_own_process, seed_system_resolver, timestamp_of,
 };
 use crate::timestamps::{from_unix_ms, unix_ms};
-use crate::worker_join::WORKER_JOIN_TIMEOUT;
 use antiwire_events::{AlertKind, NotificationHub};
 use antiwire_policy::AppIdentity;
-
-/// Dropping the last reference must not wait for a worker stuck in a write:
-/// that reference can be released on an async runtime thread.
-#[test]
-fn dropping_the_recorder_stops_its_worker_without_waiting() {
-    let (release, blocked) = mpsc::channel::<()>();
-    let worker = std::thread::spawn(move || {
-        let _ = blocked.recv();
-    });
-    let (tx, _rx) = mpsc::sync_channel(1);
-    let worker_stop = Arc::new(AtomicBool::new(false));
-    let recorder = DnsBlockRecorder {
-        tx: Arc::new(Mutex::new(Some(tx))),
-        settings: Arc::new(RuntimeSettings {
-            log_daemon_connections: AtomicBool::new(false),
-            notify_threat_detected: AtomicBool::new(true),
-        }),
-        worker_stop: Arc::clone(&worker_stop),
-        worker: Mutex::new(Some(worker)),
-        dropped: AtomicU64::new(0),
-        pending_reconciliations: Arc::new(AtomicU64::new(0)),
-        shed: Arc::new(ShedReporter::default()),
-    };
-
-    let started = Instant::now();
-    drop(recorder);
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(
-        worker_stop.load(Ordering::Acquire),
-        "the worker is told to stop"
-    );
-    release.send(()).unwrap();
-}
 
 use crate::test_support;
 use antiwire_platform::{SiemConfig, SiemExporter};
@@ -49,6 +16,7 @@ use netmetrics_core::test_support::moment;
 use netmetrics_core::{DnsCorrelationId, DnsQueryEvent, ProcessIdentity, ProcessInfo, Timestamp};
 use serde_json::Value;
 use tempfile::tempdir;
+use time::OffsetDateTime;
 
 #[derive(Clone, Copy)]
 enum DeliveryOrder {
@@ -156,6 +124,7 @@ fn block_recorder_fixture(
     let recorder = DnsBlockRecorder::with_correlator_and_delay(
         Arc::clone(&app_resolver),
         Arc::clone(store),
+        test_support::history_writer(store, &app_resolver),
         alerts,
         SiemExporter::new(SiemConfig::default()),
         Arc::clone(correlator),
@@ -618,89 +587,6 @@ fn recent_dns_block_eviction_preserves_current_entries() {
     assert!(recent.should_admit(block_key("one.example"), within_window, dedup_window));
 }
 
-#[test]
-fn shutdown_sheds_many_unresolved_records_without_delaying_known_record() {
-    let dir = tempdir().expect("tempdir");
-    let (store, publisher, mut worker, shed, _siem_path) = retry_worker_fixture(dir.path());
-    worker.reconciliation_delay = Duration::from_secs(60);
-    let bad_pid = 5_300_020;
-    let bad_path = &app_path("dns-shutdown-budget-bad");
-    let bad_name = "dns-shutdown-budget-bad.exe";
-    let known_pid = 5_300_021;
-    let known_path = &app_path("dns-shutdown-budget-known");
-    let known_name = "dns-shutdown-budget-known.exe";
-    let processes = worker.app_resolver.processes();
-    processes.started(bad_pid, bad_path, bad_name, 6_000);
-    processes.started(known_pid, known_path, known_name, 6_001);
-    processes.process_stopped(bad_pid, Timestamp::now());
-    processes.process_stopped(known_pid, Timestamp::now());
-    assert!(
-        worker
-            .app_resolver
-            .get_or_create_app_id(&AppIdentity::program(known_path, known_name))
-            > 0
-    );
-
-    let fault = rusqlite::Connection::open(store.path()).expect("fault-injection connection");
-    fault
-        .execute_batch(
-            r"CREATE TRIGGER fail_dns_application_insert_shutdown_budget
-             BEFORE INSERT ON applications
-             WHEN NEW.app_name = 'dns-shutdown-budget-bad.exe'
-             BEGIN SELECT RAISE(ABORT, 'injected shutdown application write failure'); END;",
-        )
-        .expect("install shutdown application fault");
-
-    let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
-    let start = OffsetDateTime::now_utc();
-    for index in 0..200_u32 {
-        let item = socket_owned_test_block(
-            &format!("shutdown-budget-bad-{index}.example"),
-            bad_pid,
-            start + time::Duration::milliseconds(i64::from(index)),
-        );
-        tx.send(item).expect("queue unresolved block");
-    }
-    let known = socket_owned_test_block(
-        "shutdown-budget-known.example",
-        known_pid,
-        start + time::Duration::milliseconds(200),
-    );
-    tx.send(known)
-        .expect("queue known block after unresolved records");
-    drop(tx);
-    // Socket owners without caller evidence enter reconciliation. Start
-    // with admission closed so shutdown must process twenty small pending
-    // batches, rather than one large directly attributed batch.
-    let (done_tx, done_rx) = mpsc::channel();
-    let thread = std::thread::spawn(move || {
-        worker.run(&rx, &AtomicBool::new(true));
-        let _ = done_tx.send(());
-    });
-    wait_for_shed(&shed);
-    done_rx
-        .recv_timeout(WORKER_JOIN_TIMEOUT)
-        .expect("worker must finish bounded unresolved shutdown");
-    thread.join().expect("worker shutdown");
-    drop(fault);
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query logs");
-    assert_eq!(page.total_count, 1, "only the known record should persist");
-    assert_eq!(
-        page.logs[0].dst_domain.as_str(),
-        "shutdown-budget-known.example"
-    );
-    assert!(
-        page.logs
-            .iter()
-            .all(|log| { !log.dst_domain.as_str().starts_with("shutdown-budget-bad-") })
-    );
-    assert!(shed.reported.load(Ordering::Relaxed));
-    drop(publisher);
-}
-
 /// A re-admission after the dedup window must count as a fresh use, so a later
 /// insertion evicts an actually-colder entry rather than the just-re-admitted one.
 #[test]
@@ -744,67 +630,8 @@ fn update_settings_stores_both_flags() {
     );
 }
 
-#[test]
-fn shed_reporter_surfaces_and_recovers() {
-    let health = Arc::new(CollectorHealth::default());
-    let shed = ShedReporter::default();
-    shed.set_health(Arc::clone(&health));
-
-    shed.report();
-    assert!(
-        !health.snapshot().byte_accounting_available,
-        "a dropped blocked-DNS record must degrade collector health"
-    );
-    assert!(health.snapshot().detail.contains("blocked DNS"));
-
-    shed.recovered();
-    assert!(health.snapshot().byte_accounting_available);
-    assert_eq!(health.snapshot().detail, "");
-}
-
-#[test]
-fn shed_reporter_serializes_recovery_with_health_updates() {
-    let health = Arc::new(CollectorHealth::default());
-    let shed = Arc::new(ShedReporter::default());
-    shed.set_health(Arc::clone(&health));
-    shed.report();
-
-    // Hold the same gate used by `recovered` while a producer attempts to
-    // clear the report. The producer cannot observe the state transition
-    // between `reported.swap(false)` and `clear_records_shed()` because
-    // both operations are serialized under this gate.
-    let gate = shed.gate.lock();
-    let (done_tx, done_rx) = mpsc::channel();
-    let recovering = Arc::clone(&shed);
-    let recovery = std::thread::spawn(move || {
-        recovering.recovered();
-        done_tx.send(()).expect("recovery completion");
-    });
-    assert!(
-        done_rx.try_recv().is_err(),
-        "recovery must wait for the state/health gate"
-    );
-    drop(gate);
-    done_rx.recv().expect("recovery completed");
-    recovery.join().expect("recovery thread");
-
-    shed.report();
-    assert!(shed.reported.load(Ordering::Relaxed));
-    assert!(
-        !health.snapshot().byte_accounting_available,
-        "a report after recovery must remain visible in collector health"
-    );
-}
-
-fn retry_worker_fixture(
-    dir: &Path,
-) -> (
-    Arc<Store>,
-    AlertPublisher,
-    DnsBlockWorker,
-    Arc<ShedReporter>,
-    PathBuf,
-) {
+/// A worker for a test to run on its own thread, and the file its SIEM events go to.
+fn worker_fixture(dir: &Path) -> (Arc<Store>, AlertPublisher, DnsBlockWorker, PathBuf) {
     let store = test_support::open_store(dir);
     let publisher = AlertPublisher::saved(NotificationHub::new(), Arc::clone(&store), None);
     let siem_path = dir.join("events.json");
@@ -823,22 +650,20 @@ fn retry_worker_fixture(
         log_daemon_connections: AtomicBool::new(true),
         notify_threat_detected: AtomicBool::new(true),
     });
-    let pending_reconciliations = Arc::new(AtomicU64::new(0));
-    let shed = Arc::new(ShedReporter::default());
     let worker = DnsBlockWorker {
+        history: test_support::history_writer(&store, &resolver),
         app_resolver: resolver,
-        store: Arc::clone(&store),
+        sightings: DomainSightings::new(Arc::clone(&store), siem.clone()),
         alerts: publisher.clone(),
         siem,
         settings,
         correlator: Arc::new(DnsQueryCorrelator::default()),
         reconciliation_delay: Duration::ZERO,
-        pending_reconciliations,
+        pending_reconciliations: Arc::default(),
         daemon_path: None,
-        shed: Arc::clone(&shed),
         early_reconciliations: AtomicU64::new(0),
     };
-    (store, publisher, worker, shed, siem_path)
+    (store, publisher, worker, siem_path)
 }
 
 /// Waits until `siem` has written every event queued so far to `path`. It writes them in
@@ -891,18 +716,6 @@ fn socket_owned_test_block(domain: &str, pid: u32, timestamp: OffsetDateTime) ->
     }
 }
 
-/// A block from `pid`, whose query the DNS Client recorded in `correlator`,
-/// so it is attributed without waiting for reconciliation.
-fn attributed_test_block(
-    correlator: &DnsQueryCorrelator,
-    domain: &str,
-    pid: u32,
-    timestamp: OffsetDateTime,
-) -> PendingBlock {
-    record_caller(correlator, domain, pid, timestamp);
-    socket_owned_test_block(domain, pid, timestamp)
-}
-
 /// Records the DNS Client's event for a query of `domain` that `pid` made.
 fn record_caller(
     correlator: &DnsQueryCorrelator,
@@ -912,452 +725,6 @@ fn record_caller(
 ) {
     let asked = instant_of(unix_ms(timestamp));
     correlator.record_query(&query_event(domain, None, pid, asked));
-}
-
-fn wait_for_shed(shed: &ShedReporter) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !shed.reported.load(Ordering::Relaxed) {
-        assert!(Instant::now() < deadline, "write fault was never observed");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn wait_for_log_count(store: &Store, expected: u64) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let page = store
-            .query_connection_logs(&ConnectionLogQuery::default())
-            .expect("query logs");
-        if page.total_count >= expected {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "expected DNS blocks were not persisted"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-#[test]
-fn failed_dns_batch_retries_in_order_and_fans_out_once_after_recovery() {
-    let dir = tempdir().expect("tempdir");
-    let (store, publisher, worker, shed, siem_path) = retry_worker_fixture(dir.path());
-    let fault = rusqlite::Connection::open(store.path()).expect("fault-injection connection");
-    fault
-        .execute_batch(
-            "CREATE TRIGGER fail_dns_connection_insert
-             BEFORE INSERT ON connection_logs
-             BEGIN SELECT RAISE(ABORT, 'injected DNS write failure'); END;",
-        )
-        .expect("install DNS write fault");
-
-    let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
-    let thread = std::thread::spawn(move || worker.run(&rx, &thread_stop));
-    let start = OffsetDateTime::now_utc();
-    tx.send(pending_test_block("retry-first.example", start))
-        .expect("queue first block");
-    tx.send(pending_test_block(
-        "retry-second.example",
-        // SQLite stores these timestamps at millisecond precision. Keep
-        // the fixture's intended order observable after persistence
-        // instead of relying on a sub-millisecond tie-break.
-        start + time::Duration::milliseconds(1),
-    ))
-    .expect("queue second block");
-
-    wait_for_shed(&shed);
-    fault
-        .execute_batch("DROP TRIGGER fail_dns_connection_insert")
-        .expect("remove DNS write fault");
-    wait_for_log_count(&store, 2);
-
-    stop.store(true, Ordering::Release);
-    drop(tx);
-    thread.join().expect("worker shutdown");
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery {
-            order_by: Some("timestamp".to_owned()),
-            sort_descending: false,
-            ..ConnectionLogQuery::default()
-        })
-        .expect("query logs");
-    assert_eq!(
-        page.logs
-            .iter()
-            .map(|log| log.dst_domain.as_str())
-            .collect::<Vec<_>>(),
-        ["retry-first.example", "retry-second.example"]
-    );
-    publisher.flush();
-    let alerts = store.list_alerts().expect("alerts");
-    for domain in ["retry-first.example", "retry-second.example"] {
-        assert_eq!(
-            alerts
-                .iter()
-                .filter(|alert| alert.message.contains(domain))
-                .count(),
-            1,
-            "notification fan-out must happen once for {domain}"
-        );
-    }
-    let siem = std::fs::read_to_string(siem_path).expect("SIEM output");
-    for domain in ["retry-first.example", "retry-second.example"] {
-        assert_eq!(
-            siem.matches(domain).count(),
-            2,
-            "one connection and one new-domain SIEM event expected for {domain}"
-        );
-    }
-    assert!(!shed.reported.load(Ordering::Relaxed));
-    drop(publisher);
-}
-
-#[test]
-fn failed_application_write_retries_before_dedup_and_fans_out_once_after_recovery() {
-    let dir = tempdir().expect("tempdir");
-    let (store, publisher, worker, shed, siem_path) = retry_worker_fixture(dir.path());
-    let fault = rusqlite::Connection::open(store.path()).expect("fault-injection connection");
-    fault
-        .execute_batch(
-            "CREATE TRIGGER fail_dns_application_insert
-             BEFORE INSERT ON applications
-             BEGIN SELECT RAISE(ABORT, 'injected application write failure'); END;",
-        )
-        .expect("install application write fault");
-
-    let pid = 5_200_001;
-    let processes = worker.app_resolver.processes();
-    processes.started(
-        pid,
-        &format!(r"C:\apps\dns-retry-{pid}.exe"),
-        &format!("dns-retry-{pid}.exe"),
-        1_000,
-    );
-    processes.process_stopped(pid, Timestamp::now());
-
-    let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
-    let correlator = Arc::clone(&worker.correlator);
-    let thread = std::thread::spawn(move || worker.run(&rx, &thread_stop));
-    let domain = "retry-after-application-failure.example";
-    tx.send(attributed_test_block(
-        &correlator,
-        domain,
-        pid,
-        OffsetDateTime::now_utc(),
-    ))
-    .expect("queue block");
-
-    wait_for_shed(&shed);
-    fault
-        .execute_batch("DROP TRIGGER fail_dns_application_insert")
-        .expect("remove application write fault");
-    wait_for_log_count(&store, 1);
-
-    stop.store(true, Ordering::Release);
-    drop(tx);
-    thread.join().expect("worker shutdown");
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query logs");
-    assert_eq!(
-        page.logs
-            .iter()
-            .filter(|log| log.dst_domain.as_str() == domain)
-            .count(),
-        1,
-        "the recovered application write must produce one DNS row"
-    );
-    publisher.flush();
-    let alerts = store.list_alerts().expect("alerts");
-    assert_eq!(
-        alerts
-            .iter()
-            .filter(|alert| alert.message.contains(domain))
-            .count(),
-        1,
-        "notification fan-out must happen once after application recovery"
-    );
-    let siem = std::fs::read_to_string(siem_path).expect("SIEM output");
-    assert_eq!(
-        siem.matches(domain).count(),
-        2,
-        "one connection and one new-domain SIEM event expected after recovery"
-    );
-    drop(publisher);
-}
-
-#[test]
-fn failed_application_write_keeps_captured_identity_after_pid_reuse() {
-    let dir = tempdir().expect("tempdir");
-    let (store, publisher, worker, shed, siem_path) = retry_worker_fixture(dir.path());
-    let fault = rusqlite::Connection::open(store.path()).expect("fault-injection connection");
-    fault
-        .execute_batch(
-            "CREATE TRIGGER fail_dns_application_insert_reuse
-             BEFORE INSERT ON applications
-             BEGIN SELECT RAISE(ABORT, 'injected application write failure'); END;",
-        )
-        .expect("install application write fault");
-
-    let pid = 5_200_002;
-    let old_path = app_path(&format!("dns-old-{pid}"));
-    let old_name = format!("dns-old-{pid}.exe");
-    let new_path = app_path(&format!("dns-new-{pid}"));
-    let new_name = format!("dns-new-{pid}.exe");
-    let app_resolver = Arc::clone(&worker.app_resolver);
-    app_resolver
-        .processes()
-        .started(pid, &old_path, &old_name, 2_000);
-    app_resolver
-        .processes()
-        .process_stopped(pid, Timestamp::now());
-
-    let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
-    let siem_barrier = worker.siem.clone();
-    let correlator = Arc::clone(&worker.correlator);
-    let thread = std::thread::spawn(move || worker.run(&rx, &thread_stop));
-    let domain = "retry-after-pid-reuse.example";
-    tx.send(attributed_test_block(
-        &correlator,
-        domain,
-        pid,
-        OffsetDateTime::now_utc(),
-    ))
-    .expect("queue block");
-
-    wait_for_shed(&shed);
-    // Keep the application trigger active while replacing the lifecycle
-    // evidence. The batch must already contain the old path/name before
-    // this PID is reused, and must never resolve the new occupant.
-    app_resolver
-        .processes()
-        .started(pid, &new_path, &new_name, 3_000);
-    fault
-        .execute_batch("DROP TRIGGER fail_dns_application_insert_reuse")
-        .expect("remove application write fault");
-    wait_for_log_count(&store, 1);
-
-    stop.store(true, Ordering::Release);
-    drop(tx);
-    thread.join().expect("worker shutdown");
-    flush_test_siem(&siem_barrier, &siem_path);
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query logs");
-    let log = page
-        .logs
-        .iter()
-        .find(|log| log.dst_domain.as_str() == domain)
-        .expect("recovered DNS row");
-    let app = store
-        .list_applications()
-        .expect("apps")
-        .into_iter()
-        .find(|app| app.id == log.app_id)
-        .expect("persisted app");
-    assert_eq!(app.app_path, old_path);
-    assert_eq!(app.app_name, old_name);
-    assert_ne!(app.app_path, new_path);
-    assert_ne!(app.app_name, new_name);
-
-    publisher.flush();
-    let alerts = store.list_alerts().expect("alerts");
-    let alert = alerts
-        .iter()
-        .find(|alert| alert.message.contains(domain))
-        .expect("DNS notification");
-    assert!(alert.message.contains(&old_name));
-    assert!(!alert.message.contains(&new_name));
-    let siem_paths = siem_app_paths(&siem_path);
-    assert!(siem_paths.iter().any(|path| path == &old_path));
-    assert!(!siem_paths.iter().any(|path| path == &new_path));
-    drop(publisher);
-}
-
-fn mixed_shutdown_identities(worker: &DnsBlockWorker) -> (Vec<(u32, String, String)>, u32) {
-    let processes = worker.app_resolver.processes();
-    let mut known = Vec::new();
-    for index in 0..10_u32 {
-        let pid = 5_300_001 + index;
-        let path = app_path(&format!("dns-mixed-known-{index}"));
-        let name = format!("dns-mixed-known-{index}.exe");
-        processes.started(pid, &path, &name, 4_000 + u64::from(index));
-        processes.process_stopped(pid, Timestamp::now());
-        let app_id = worker
-            .app_resolver
-            .get_or_create_app_id(&AppIdentity::program(path.clone(), name.clone()));
-        assert!(app_id > 0, "known application must be cached");
-        known.push((pid, path, name));
-    }
-
-    let unresolved_pid = 5_300_011;
-    let unresolved_path = app_path("dns-mixed-unresolved");
-    let unresolved_name = "dns-mixed-unresolved.exe".to_owned();
-    processes.started(unresolved_pid, &unresolved_path, &unresolved_name, 5_000);
-    processes.process_stopped(unresolved_pid, Timestamp::now());
-    (known, unresolved_pid)
-}
-
-fn assert_mixed_shutdown_results(store: &Store, siem_path: &Path, shed: &ShedReporter) {
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery {
-            order_by: Some("timestamp".to_owned()),
-            sort_descending: false,
-            ..ConnectionLogQuery::default()
-        })
-        .expect("query logs");
-    assert_eq!(
-        page.total_count, 10,
-        "only the unresolved app should be shed"
-    );
-    let expected_domains = (0..10)
-        .map(|index| format!("mixed-known-{index}.example"))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        page.logs
-            .iter()
-            .map(|log| log.dst_domain.to_string())
-            .collect::<Vec<_>>(),
-        expected_domains
-    );
-    assert!(
-        page.logs
-            .iter()
-            .all(|log| log.dst_domain.as_str() != "mixed-unresolved.example")
-    );
-
-    let alerts = store.list_alerts().expect("alerts");
-    for index in 0..10 {
-        let domain = format!("mixed-known-{index}.example");
-        assert_eq!(
-            alerts
-                .iter()
-                .filter(|alert| alert.message.contains(&domain))
-                .count(),
-            1,
-            "notification fan-out must happen once for {domain}"
-        );
-    }
-    assert!(
-        !alerts
-            .iter()
-            .any(|alert| alert.message.contains("mixed-unresolved.example"))
-    );
-    let siem = std::fs::read_to_string(siem_path).expect("SIEM output");
-    for index in 0..10 {
-        let domain = format!("mixed-known-{index}.example");
-        assert_eq!(
-            siem.matches(&domain).count(),
-            2,
-            "one connection and one new-domain SIEM event expected for {domain}"
-        );
-    }
-    assert!(!siem.contains("mixed-unresolved.example"));
-    assert!(shed.reported.load(Ordering::Relaxed));
-}
-
-#[test]
-fn shutdown_persists_resolved_subset_when_one_application_stays_unresolved() {
-    let dir = tempdir().expect("tempdir");
-    let (store, publisher, worker, shed, siem_path) = retry_worker_fixture(dir.path());
-    let (known, unresolved_pid) = mixed_shutdown_identities(&worker);
-
-    let fault = rusqlite::Connection::open(store.path()).expect("fault-injection connection");
-    fault
-        .execute_batch(
-            r"CREATE TRIGGER fail_dns_application_insert_mixed
-             BEFORE INSERT ON applications
-             WHEN NEW.app_name = 'dns-mixed-unresolved.exe'
-             BEGIN SELECT RAISE(ABORT, 'injected mixed application write failure'); END;",
-        )
-        .expect("install mixed application write fault");
-
-    let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
-    let correlator = Arc::clone(&worker.correlator);
-    let thread = std::thread::spawn(move || worker.run(&rx, &thread_stop));
-    let start = OffsetDateTime::now_utc();
-    for (index, (pid, _, _)) in known.iter().take(9).enumerate() {
-        tx.send(attributed_test_block(
-            &correlator,
-            &format!("mixed-known-{index}.example"),
-            *pid,
-            start + time::Duration::milliseconds(i64::try_from(index).unwrap_or(0)),
-        ))
-        .expect("queue known block");
-    }
-    tx.send(attributed_test_block(
-        &correlator,
-        "mixed-unresolved.example",
-        unresolved_pid,
-        start + time::Duration::milliseconds(9),
-    ))
-    .expect("queue unresolved block");
-    let (queued_pid, _, _) = &known[9];
-    tx.send(attributed_test_block(
-        &correlator,
-        "mixed-known-9.example",
-        *queued_pid,
-        start + time::Duration::milliseconds(10),
-    ))
-    .expect("queue known block after unresolved head");
-
-    wait_for_shed(&shed);
-    stop.store(true, Ordering::Release);
-    drop(tx);
-    thread.join().expect("worker shutdown");
-    drop(fault);
-    publisher.flush();
-    assert_mixed_shutdown_results(&store, &siem_path, &shed);
-    drop(publisher);
-}
-
-#[test]
-fn unrecoverable_dns_write_is_explicitly_shed_on_shutdown() {
-    let dir = tempdir().expect("tempdir");
-    let (store, _hub, worker, shed, _siem_path) = retry_worker_fixture(dir.path());
-    let fault = rusqlite::Connection::open(store.path()).expect("fault-injection connection");
-    fault
-        .execute_batch(
-            "CREATE TRIGGER fail_dns_connection_insert_shutdown
-             BEFORE INSERT ON connection_logs
-             BEGIN SELECT RAISE(ABORT, 'injected DNS shutdown write failure'); END;",
-        )
-        .expect("install DNS write fault");
-
-    let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
-    let thread = std::thread::spawn(move || worker.run(&rx, &thread_stop));
-    tx.send(pending_test_block(
-        "shed-on-shutdown.example",
-        OffsetDateTime::now_utc(),
-    ))
-    .expect("queue block");
-
-    wait_for_shed(&shed);
-    stop.store(true, Ordering::Release);
-    drop(tx);
-    thread.join().expect("worker must shed and stop");
-    assert!(shed.reported.load(Ordering::Relaxed));
-    assert_eq!(
-        store
-            .query_connection_logs(&ConnectionLogQuery::default())
-            .expect("query logs")
-            .total_count,
-        0
-    );
 }
 
 #[test]
@@ -1370,10 +737,15 @@ fn saturated_queue_drains_and_sustained_load_preserves_every_admitted_event() {
         publisher.clone(),
         SiemExporter::new(SiemConfig::default()),
     ));
+    let history = test_support::history_writer(&store, &resolver);
     let pending = Arc::new(AtomicU64::new(0));
     let worker = DnsBlockWorker {
         app_resolver: resolver,
-        store: Arc::clone(&store),
+        history: history.clone(),
+        sightings: DomainSightings::new(
+            Arc::clone(&store),
+            SiemExporter::new(SiemConfig::default()),
+        ),
         alerts: publisher,
         siem: SiemExporter::new(SiemConfig::default()),
         settings: Arc::new(RuntimeSettings {
@@ -1384,30 +756,27 @@ fn saturated_queue_drains_and_sustained_load_preserves_every_admitted_event() {
         reconciliation_delay: Duration::ZERO,
         pending_reconciliations: Arc::clone(&pending),
         daemon_path: None,
-        shed: Arc::new(ShedReporter::default()),
         early_reconciliations: AtomicU64::new(0),
     };
-    let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
+    let (tx, rx) = mpsc::sync_channel(BLOCK_QUEUE_CAPACITY);
     let now = OffsetDateTime::now_utc();
     let item = pending_test_block("flood.example", now);
-    for _ in 0..WRITE_QUEUE_CAPACITY {
+    for _ in 0..BLOCK_QUEUE_CAPACITY {
         tx.try_send(item.clone()).unwrap();
     }
-    assert!(matches!(
-        tx.try_send(item.clone()),
-        Err(TrySendError::Full(_))
-    ));
-    let thread = std::thread::spawn(move || worker.run(&rx, &AtomicBool::new(false)));
+    assert!(tx.try_send(item.clone()).is_err());
+    let thread = std::thread::spawn(move || worker.run(&rx));
     // Keep feeding while the initially saturated queue drains.
-    for _ in 0..WRITE_QUEUE_CAPACITY {
+    for _ in 0..BLOCK_QUEUE_CAPACITY {
         tx.send(item.clone()).unwrap();
     }
     drop(tx);
     thread.join().unwrap();
+    history.flush();
     let page = store
         .query_connection_logs(&ConnectionLogQuery::default())
         .unwrap();
-    assert_eq!(page.total_count, (WRITE_QUEUE_CAPACITY * 2) as u64);
+    assert_eq!(page.total_count, (BLOCK_QUEUE_CAPACITY * 2) as u64);
     assert!(
         page.logs
             .iter()
@@ -1436,36 +805,16 @@ fn saturated_queue_drains_and_sustained_load_preserves_every_admitted_event() {
 
 #[tokio::test]
 async fn records_blocked_dns_query_in_connection_logs() {
-    let (_dir, store) = test_support::fixture();
-
-    let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
-    let app_resolver = Arc::new(AppIdResolver::new(
-        Arc::clone(&store),
-        alerts.clone(),
-        SiemExporter::new(SiemConfig::default()),
-    ));
-    let app_id = app_resolver
-        .get_or_create_app_id(&AppIdentity::program(r"C:\apps\browser.exe", "browser.exe"));
-    assert!(app_id > 0);
-
-    let siem = SiemExporter::new(SiemConfig::default());
-    let recorder = DnsBlockRecorder::with_correlator(
-        app_resolver,
-        Arc::clone(&store),
-        alerts,
-        siem,
-        Arc::new(DnsQueryCorrelator::default()),
+    let dir = tempdir().expect("tempdir");
+    let (store, _alerts, recorder, _resolver, _correlator) = recorder_fixture(dir.path());
+    recorder.record_blocked_query(
+        "blocked.ads",
+        Ownership::NotFound,
+        &["hagezi_light".to_owned()],
+        Timestamp::now(),
     );
-
-    store
-        .insert_dns_block_log(
-            app_id,
-            r"C:\Apps\browser.exe",
-            "blocked.ads",
-            OffsetDateTime::now_utc(),
-            "hagezi_light",
-        )
-        .expect("upsert");
+    recorder.shutdown().await;
+    recorder.history.flush();
 
     let page = store
         .query_connection_logs(&ConnectionLogQuery::default())
@@ -1475,13 +824,6 @@ async fn records_blocked_dns_query_in_connection_logs() {
     assert_eq!(page.logs[0].dst_domain.as_str(), "blocked.ads");
     assert_eq!(page.logs[0].action_taken, "BLOCKED");
     assert_eq!(page.logs[0].blocklist_names, "hagezi_light");
-
-    let weak = Arc::downgrade(&recorder);
-    drop(recorder);
-    assert!(
-        weak.upgrade().is_none(),
-        "persistence worker must not retain the recorder"
-    );
 }
 
 #[test]
@@ -1628,7 +970,7 @@ fn a_repeat_does_not_put_off_the_next_row() {
 #[test]
 fn the_queries_of_one_lookup_are_recorded_once() {
     let dir = tempdir().expect("tempdir");
-    let (store, _publisher, worker, _shed, siem_path) = retry_worker_fixture(dir.path());
+    let (store, _publisher, worker, siem_path) = worker_fixture(dir.path());
     let (first_pid, second_pid) = (5_300_041, 5_300_042);
     let processes = worker.app_resolver.processes();
     processes.started(first_pid, r"C:\apps\first.exe", "first.exe", 0);
@@ -1662,7 +1004,8 @@ fn the_queries_of_one_lookup_are_recorded_once() {
     }
     drop(tx);
 
-    worker.run(&rx, &AtomicBool::new(false));
+    worker.run(&rx);
+    worker.history.flush();
 
     let apps = store.list_applications().expect("list applications");
     let mut rows = store
@@ -1786,6 +1129,7 @@ fn recorder_fixture(
     let recorder = DnsBlockRecorder::with_correlator(
         Arc::clone(&app_resolver),
         Arc::clone(&store),
+        test_support::history_writer(&store, &app_resolver),
         alerts.clone(),
         SiemExporter::new(SiemConfig::default()),
         Arc::clone(&correlator),
@@ -1823,6 +1167,7 @@ async fn shutdown_flushes_queued_blocks_and_is_idempotent() {
     block_now(&recorder, "shutdown-flush.example", Ownership::NotFound);
     recorder.shutdown().await;
     recorder.shutdown().await;
+    recorder.history.flush();
 
     let page = store
         .query_connection_logs(&ConnectionLogQuery::default())
@@ -1834,7 +1179,7 @@ async fn shutdown_flushes_queued_blocks_and_is_idempotent() {
         "shutdown must flush queued blocks before stopping"
     );
     assert!(
-        recorder.tx.lock().is_none(),
+        recorder.blocks.lock().is_none(),
         "shutdown must close admission before the worker exits"
     );
     let dropped = recorder.dropped.load(Ordering::Relaxed);
@@ -1978,45 +1323,49 @@ async fn blocked_dns_names_and_labels_are_sanitized() {
 /// The "(via X)" resolver label used to resolve the PID with no creation-time
 /// check, so a resolver PID recycled after the query named the new process and
 /// registered it as an application.
-#[test]
-fn a_resolver_started_after_the_query_is_not_named() {
+#[tokio::test]
+async fn a_resolver_started_after_the_query_is_not_named() {
     let dir = tempdir().expect("tempdir");
-    let (store, _publisher, worker, _shed, _siem_path) = retry_worker_fixture(dir.path());
+    let (store, publisher, worker, _siem_path) = worker_fixture(dir.path());
+    let mut notifications = publisher.subscribe();
     let timestamp = OffsetDateTime::now_utc();
     let event_ms = unix_ms(timestamp);
     let (caller, early_resolver, late_resolver) = (5_007_101, 5_007_102, 5_007_103);
     let processes = worker.app_resolver.processes();
-    processes.started(
-        caller,
-        r"C:\apps\caller.exe",
-        "caller.exe",
-        event_ms - 60_000,
-    );
-    processes.started(
-        early_resolver,
-        r"C:\apps\early-resolver.exe",
-        "early-resolver.exe",
-        event_ms - 60_000,
-    );
-    processes.started(
-        late_resolver,
-        r"C:\apps\late-resolver.exe",
-        "late-resolver.exe",
-        event_ms + 60_000,
-    );
-    let block = pending_test_block("resolver.example", timestamp);
-    let correlation = |resolver| DnsCorrelationResult {
-        requesting_pid: Some(caller),
-        resolver_pid: Some(resolver),
-        ambiguous: false,
-        status: DnsAttributionStatus::Correlated,
-    };
-
-    let named = worker.prepare_dns_block(&block, correlation(early_resolver));
-    assert_eq!(named.resolver_desc.as_deref(), Some("early-resolver.exe"));
-
-    let recycled = worker.prepare_dns_block(&block, correlation(late_resolver));
-    assert_eq!(recycled.resolver_desc, None);
+    for (pid, name, started) in [
+        (caller, "caller.exe", event_ms - 60_000),
+        (early_resolver, "early-resolver.exe", event_ms - 60_000),
+        (late_resolver, "late-resolver.exe", event_ms + 60_000),
+    ] {
+        processes.started(pid, &format!(r"C:\apps\{name}"), name, started);
+    }
+    let mut recent = RecentLru::new(2);
+    for (domain, resolver, via) in [
+        ("early.example", early_resolver, " (via early-resolver.exe)"),
+        ("late.example", late_resolver, ""),
+    ] {
+        let correlation = DnsCorrelationResult {
+            requesting_pid: Some(caller),
+            resolver_pid: Some(resolver),
+            ambiguous: false,
+            status: DnsAttributionStatus::Correlated,
+        };
+        worker.record(
+            &pending_test_block(domain, timestamp),
+            correlation,
+            &mut recent,
+        );
+        let message = loop {
+            let alert = notifications.recv().await.expect("notification");
+            if alert.kind == AlertKind::MaliciousFlow {
+                break alert.message;
+            }
+        };
+        assert_eq!(
+            message,
+            format!("Blocked DNS request to '{domain}' from 'caller.exe'{via}.")
+        );
+    }
     let apps = store.list_applications().expect("list applications");
     assert!(
         apps.iter().all(|app| !app.app_path.contains("resolver")),
@@ -2029,20 +1378,18 @@ fn a_resolver_started_after_the_query_is_not_named() {
 #[test]
 fn an_early_reconciliation_is_counted() {
     let dir = tempdir().expect("tempdir");
-    let (_store, _publisher, mut worker, _shed, _siem_path) = retry_worker_fixture(dir.path());
+    let (_store, _publisher, mut worker, _siem_path) = worker_fixture(dir.path());
     worker.reconciliation_delay = Duration::from_secs(3_600);
-    let mut pending = std::collections::VecDeque::new();
-    let mut recent = RecentLru::new(WRITE_QUEUE_CAPACITY * 2);
-    let mut batch = DnsWriteBatch::with_capacity(WRITE_BATCH_SIZE);
+    let mut waiting = std::collections::VecDeque::new();
+    let mut recent = RecentLru::new(1);
     let now = OffsetDateTime::now_utc();
-    for index in 0..=WRITE_QUEUE_CAPACITY {
-        worker.enqueue_pending(
+    for index in 0..=BLOCK_QUEUE_CAPACITY {
+        worker.put_off(
             pending_test_block(&format!("early-{index}.example"), now),
-            &mut pending,
+            &mut waiting,
             &mut recent,
-            &mut batch,
         );
     }
-    assert_eq!(pending.len(), WRITE_QUEUE_CAPACITY);
+    assert_eq!(waiting.len(), BLOCK_QUEUE_CAPACITY);
     assert_eq!(worker.early_reconciliations.load(Ordering::Relaxed), 1);
 }

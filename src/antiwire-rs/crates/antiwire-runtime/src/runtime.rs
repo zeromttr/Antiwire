@@ -134,7 +134,7 @@ impl AntiwireRuntime {
         let updates = build_update_service(&data_paths.root, helper_lock, settings.clone());
         let lookups = LookupClients::online().context("lookup clients")?;
         let context =
-            assemble_daemon_context(data_paths, store, settings, enforce, updates, lookups);
+            assemble_daemon_context(data_paths, store, settings, enforce, updates, lookups)?;
         let bridge = NetmetBridge::new();
 
         Ok(Self {
@@ -369,7 +369,7 @@ impl AntiwireRuntime {
         }
     }
 
-    /// Saves the blocked queries, DNS answers and alerts still queued, by
+    /// Saves the network history and alerts still queued, by
     /// `deadline`.
     ///
     /// After the revert and the drain, because both feed these: the resolver
@@ -380,7 +380,7 @@ impl AntiwireRuntime {
     async fn save_final_records(&self, deadline: tokio::time::Instant) {
         let saved = tokio::time::timeout_at(deadline, async {
             self.context.dns_block_recorder.shutdown().await;
-            self.context.flow_processor.shutdown().await;
+            self.context.history.shutdown().await;
             let alerts = self.context.alerts.clone();
             if let Err(error) = run_blocking("flush alerts", move || alerts.flush()).await {
                 warn!(error = %error, "alert flush task failed");
@@ -390,7 +390,7 @@ impl AntiwireRuntime {
         if saved.is_err() {
             warn!(
                 timeout = ?SHUTDOWN_DRAIN_TIMEOUT,
-                "blocked queries, dns answers or alerts were still being saved at the shutdown deadline"
+                "network history or alerts were still being saved at the shutdown deadline"
             );
         }
     }

@@ -1,5 +1,4 @@
-//! Naming a connection's remote address, recording new domains, and
-//! recording DNS answers.
+//! Naming a connection's remote address, and recording DNS answers.
 
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
@@ -190,7 +189,7 @@ impl FlowProcessor {
     fn address_name(&self, ip: &IpAddr) -> (RemoteName, LookupOutcome) {
         // Answers not yet in the store are still valid mappings. Checking
         // them here keeps lookups coherent with what was just observed.
-        if let Some(domain) = self.dns_answers.domain_of(ip) {
+        if let Some(domain) = self.history.answered_with(ip) {
             let domain = sanitize::text(&domain, sanitize::MAX_DOMAIN_CHARS);
             return (RemoteName::inferred(domain), LookupOutcome::Pending);
         }
@@ -215,53 +214,27 @@ impl FlowProcessor {
         }
     }
 
-    pub(super) fn maybe_queue_new_domain(
-        &self,
-        log: &NewConnectionLog,
-        app_name: &str,
-        app_path: &str,
-    ) {
-        let domain = sanitize::trimmed(log.dst_domain.as_str(), sanitize::MAX_DOMAIN_CHARS);
-        if domain.is_empty() {
-            return;
-        }
-        // Deduplicate in memory first. A domain sighting used to compile and run
-        // an `INSERT OR IGNORE` for every closed flow, even for a name seen
-        // hundreds of times; the seen-set makes that a one-time cost per domain.
-        if self.seen_domains.lock().put(domain.clone(), ()).is_some() {
-            return;
-        }
-        match self.store.record_domain_sighting(&domain, log.last_seen) {
-            Ok(true) => self
-                .siem
-                .queue_new_domain_event(&domain, app_name, app_path),
-            Ok(false) => {}
-            Err(error) => {
-                // Let a later sighting retry after a transient failure.
-                self.seen_domains.lock().pop(&domain);
-                warn!(error = %error, domain = %domain, "domain sighting failed");
-            }
-        }
-    }
-
     pub(super) fn record_dns_resolution(&self, query: &str, addresses: &[IpAddr]) {
         // DNS names are attacker-influenced: a crafted name must not be able to
         // inject log lines or bloat the cache row.
         let query = sanitize::trimmed(query, sanitize::MAX_DOMAIN_CHARS);
         let named = self.record_answers(&query, addresses);
-        // Buffered, the answers are now where a lookup reads them.
+        // The answers are now where a lookup reads them.
         self.note_named(named);
     }
 
-    /// Buffers `addresses` as answers for `query`, already sanitized, and
-    /// returns those it newly names. The buffer's own thread saves them: this
-    /// runs on the DNS reply path, which must not wait on a transaction.
+    /// Takes `addresses` as answers for `query`, already sanitized, and
+    /// returns those it newly names.
     pub(super) fn record_answers(&self, query: &str, addresses: &[IpAddr]) -> Vec<IpAddr> {
         if query.is_empty() {
             return Vec::new();
         }
-        self.dns_answers
-            .record(query, addresses.iter().copied(), OffsetDateTime::now_utc())
+        let kept = self
+            .history
+            .record_answers(query, addresses, OffsetDateTime::now_utc());
+        self.domain_stats
+            .record_dns_answers_shed(addresses.len() - kept.len());
+        kept
     }
 }
 

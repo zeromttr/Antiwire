@@ -120,7 +120,7 @@ mod tests {
     fn start_with_zero_capacity_is_rejected() {
         let (_dir, store) = fixture();
         let hub = TrafficStreamingHub::with_capacity(4);
-        let (processor, _alerts) = build_processor(store, hub, RuleEngine::new(), 4);
+        let (processor, ..) = build_processor(store, hub, RuleEngine::new(), 4);
         let mut bridge = NetmetBridge::new();
         assert!(matches!(
             bridge.start(0, Arc::new(processor)),

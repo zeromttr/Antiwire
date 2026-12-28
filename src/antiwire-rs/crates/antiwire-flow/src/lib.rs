@@ -6,6 +6,7 @@
 //!   aggregate byte deltas into batched `connection_logs` writes.
 //! - [`FlowProcessor`] enriches each flow with policy verdicts, geo/ISP data,
 //!   DNS names, and SIEM/notification fan-out.
+//! - [`HistoryWriter`] gives the store what the others hand over, in order.
 //! - [`DnsQueryCorrelator`] and [`DnsBlockRecorder`] match blocked DNS queries
 //!   back to the requesting process using ETW DNS-Client evidence.
 //! - [`AppIdResolver`] maps the owners netmet names to application rows.
@@ -17,10 +18,11 @@ mod correlator;
 mod dns_block_recorder;
 mod domain_stats;
 mod error;
+mod history;
 mod process_resolver;
 mod processor;
 mod sanitize;
-mod store;
+mod sightings;
 mod system_services;
 mod timestamps;
 mod tracker;
@@ -38,7 +40,7 @@ pub use bridge::NetmetBridge;
 pub use correlator::DnsQueryCorrelator;
 pub use dns_block_recorder::DnsBlockRecorder;
 pub use error::{FlowError, Result};
+pub use history::{FlowStore, HistoryWriter, RowChange, Then};
 pub use processor::FlowProcessor;
-pub use store::{DomainStore, FlowStore, StoreFlowAdapter};
 pub use system_services::SystemAttributionStats;
 pub use tracker::{ActiveApplication, FlowTracker};

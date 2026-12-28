@@ -39,7 +39,7 @@ fn byte_deltas_without_subscribers_allocate_no_identity_strings() {
     let f = saved_fixture();
     let traffic = TrafficStreamingHub::with_capacity(4);
     let p = processor(&f, traffic.clone());
-    let tracker = FlowTracker::with_processor(|_logs: &[NewConnectionLog]| Ok(()), Some(p));
+    let tracker = FlowTracker::with_processor(|_logs: &[NewConnectionLog]| {}, Some(p));
     let name = format!("{}.exe", "n".repeat(83));
     let path = format!(r"C:\AllocationValidation\{}\{name}", "p".repeat(257));
     let k = key(59101);
