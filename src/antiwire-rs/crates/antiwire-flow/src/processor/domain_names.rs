@@ -3,6 +3,7 @@
 
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use antiwire_store::{DomainEvidence, INFERRED_SUFFIX, NewConnectionLog};
 use netmetrics_core::FlowKey;
@@ -18,20 +19,16 @@ use crate::domain_stats::LookupOutcome;
 use crate::sanitize;
 
 /// How long after the tracker heard of a connection a hint recorded before it
-/// opened can still arrive, on the system clock that times both. A hint is
-/// stamped when its answer was given. A DNS-Client event
-/// then waits for its session's flush timer, which is a second, and a stub
-/// answer for the owner of its client's socket to be found.
+/// opened can still arrive. A hint is stamped when its answer was given. A
+/// DNS-Client event then waits for its session's flush timer, which is a
+/// second, and a stub answer for the owner of its client's socket to be found.
 ///
 /// In a 15-minute capture the slowest of 425 DNS-Client hints took 1,058 ms,
 /// one in five waited out the whole timer, and no stub hint took over 3 ms.
 /// That was one capture of a lightly loaded machine, so this is over three
 /// times the slowest. Too short a wait lets a late hint find the name already
-/// final; too long only keeps a name correctable a little longer. The domain
-/// telemetry reports the delays (`hint_delay_max_ms`, `hints_late`). They take
-/// an ETW hint's stamp, on its session's clock, from the system clock, so a
-/// skew between the two is counted apart (`hints_unclocked`), not as delay.
-pub(super) const HINTS_ARRIVE_WITHIN_MS: u64 = 3_500;
+/// final; too long only keeps a name correctable a little longer.
+pub(super) const HINTS_ARRIVE_WITHIN: Duration = Duration::from_millis(3_500);
 
 /// A connection's name as one lookup judged it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -92,7 +89,7 @@ impl FlowProcessor {
         if !replaces && prior == DomainEvidence::Confirmed {
             // Nothing is stronger than the name the row has.
             return Naming {
-                complete_at_ms: complete_at(opening),
+                complete_at: complete_at(opening),
                 lasting: true,
             };
         }
@@ -130,7 +127,7 @@ impl FlowProcessor {
             domain,
             from_hints: outcome.decided_by_hints(),
             naming: Naming {
-                complete_at_ms: complete_at(opening),
+                complete_at: complete_at(opening),
                 lasting: confirmed || competing,
             },
         }
@@ -268,10 +265,9 @@ impl FlowProcessor {
     }
 }
 
-/// When every hint recorded before `opening` will have arrived, in Unix
-/// epoch milliseconds on the system clock.
-fn complete_at(opening: Opening) -> u64 {
-    opening.heard_at.saturating_add(HINTS_ARRIVE_WITHIN_MS)
+/// When every hint recorded before `opening` will have arrived.
+pub(super) fn complete_at(opening: Opening) -> Instant {
+    opening.heard_at + HINTS_ARRIVE_WITHIN
 }
 
 pub(super) fn strip_inferred_suffix(domain: &str) -> &str {

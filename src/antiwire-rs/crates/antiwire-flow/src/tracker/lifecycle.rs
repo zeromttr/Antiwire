@@ -24,6 +24,7 @@ use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, SocketCook
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio::time::{self as tokio_time, Instant as TokioInstant};
@@ -164,7 +165,6 @@ impl<S: FlowStore> FlowTracker<S> {
 
     pub(super) fn on_opened(&self, key: FlowKey, meta: &FlowMeta) {
         let owner_pid = ReportedOwner::of(&meta.owner).pid;
-        let now = OffsetDateTime::now_utc();
         let (
             ResolvedApplication {
                 app_id,
@@ -192,7 +192,7 @@ impl<S: FlowStore> FlowTracker<S> {
                 if should_upgrade_cookie(flow.cookie, meta.cookie) {
                     flow.cookie = meta.cookie;
                 }
-                flow.last_seen = now;
+                flow.touch();
                 return;
             }
         }
@@ -215,7 +215,7 @@ impl<S: FlowStore> FlowTracker<S> {
     /// Tracks a flow owned by `owner`, which opened at `open_ts` (Unix milliseconds, zero
     /// when nothing says), evicting the one idle longest when no more can be tracked.
     fn track(&self, key: FlowKey, owner: FlowOwner, open_ts: u64) {
-        let now = OffsetDateTime::now_utc();
+        let (now, heard_at) = (OffsetDateTime::now_utc(), Instant::now());
         let evicted = {
             let mut active = self.active.lock();
             if active.len() < FLOW_ACTIVE_FLOWS_HARD_CAP {
@@ -223,7 +223,7 @@ impl<S: FlowStore> FlowTracker<S> {
             } else {
                 let oldest = active
                     .iter()
-                    .min_by_key(|(_, flow)| flow.last_seen)
+                    .min_by_key(|(_, flow)| flow.active_at)
                     .map(|(key, _)| *key);
                 oldest.and_then(|key| active.remove(&key).map(|flow| (key, flow)))
             }
@@ -251,8 +251,9 @@ impl<S: FlowStore> FlowTracker<S> {
             open_ts,
             finishing: false,
             opened_at: opened_at(open_ts, now),
-            heard_at: now,
+            heard_at,
             last_seen: now,
+            active_at: heard_at,
         };
         self.active.lock().insert(key, flow);
         if let Some((evicted_key, evicted)) = evicted {
@@ -274,7 +275,7 @@ impl<S: FlowStore> FlowTracker<S> {
             };
             self.evicted_owners
                 .lock()
-                .insert(key, owner, OffsetDateTime::now_utc());
+                .insert(key, owner, Instant::now());
         }
         self.finalize_and_queue_log(key, flow);
     }
@@ -300,8 +301,7 @@ impl<S: FlowStore> FlowTracker<S> {
 
     pub(super) fn on_bytes(&self, key: FlowKey, delta: ByteDelta) {
         self.ensure_active_flow(key);
-        let now = OffsetDateTime::now_utc();
-        let template = {
+        let (now, template) = {
             let mut active = self.active.lock();
             let Some(flow) = active.get_mut(&key) else {
                 return;
@@ -309,8 +309,8 @@ impl<S: FlowStore> FlowTracker<S> {
             flow.bytes_sent = flow.bytes_sent.saturating_add(delta.sent);
             flow.bytes_received = flow.bytes_received.saturating_add(delta.received);
             flow.byte_saves.fresh |= !delta.is_zero();
-            flow.last_seen = now;
-            self.byte_template(flow, &key)
+            flow.touch();
+            (flow.last_seen, self.byte_template(flow, &key))
         };
         // Publishing and protobuf construction never hold the active-flow mutex.
         if let Some(processor) = &self.processor {
@@ -404,7 +404,7 @@ impl<S: FlowStore> FlowTracker<S> {
         self.record_closed_bytes(&flow);
         // The close was observed now: stamp it so the final delta and the close
         // time both reflect the end of the connection, not its last bytes.
-        flow.last_seen = OffsetDateTime::now_utc();
+        flow.touch();
         self.closed_owners[closed_owner_kind(&flow.app_path, &flow.app_name)]
             .fetch_add(1, Ordering::Relaxed);
         self.queue_closing_log(key, &flow);
@@ -598,28 +598,25 @@ impl<S: FlowStore + 'static> FlowTracker<S> {
 /// (`open_ts`), else `received_ms`, when the tracker heard of it.
 ///
 /// A flow's opening time has two uses, and only this choice is common to them:
-/// - Its DNS hints are judged at this time as it is ([`super::persistence`]'s `opening`).
-///   The hints of the Windows DNS-Client session are stamped by the same ETW clock as the
-///   open event, so however far that clock is from the system's, the two agree. Hints
-///   from Antiwire's own DNS stub are stamped by the system clock, so under such a skew
-///   they are judged on a clock other than the flow's.
-/// - Its row is dated by [`opened_at`], which keeps this within the system clock's reach,
-///   since the row's time is shown and searched as a time of day.
+/// - Its DNS hints are judged at this time as it is ([`super::persistence`]'s `opening`):
+///   both are what the system clock gave for the moment.
+/// - Its row is dated by [`opened_at`], which keeps this within reach of now, since the
+///   row's time is shown and searched as a time of day.
 ///
 /// What sounds like a third use is not one: whether every hint from before the opening
-/// has arrived is judged from when the tracker heard of the flow (`heard_at`), not from
-/// this, because arrivals are timed by the system clock.
+/// has arrived is judged from when the tracker heard of the flow (`heard_at`), since a
+/// hint may be as late as the flow.
 ///
 /// The flow keeps `open_ts` raw too, for its identity checks, which compare it with
-/// process start times on the event clock.
+/// process start times.
 pub(super) fn event_or_receipt_ms(open_ts: u64, received_ms: u64) -> u64 {
     if open_ts == 0 { received_ms } else { open_ts }
 }
 
 /// When a flow's row says it opened ([`event_or_receipt_ms`]). Set once, when the flow is
-/// created: it is part of the key its row is found by. Never later than `now`, since an
-/// event stamped by a clock ahead of this one would otherwise date the flow after it was
-/// seen, nor more than `FLOW_OPEN_TIME_MAX_AGE` before it, since an event that old is not
+/// created: it is part of the key its row is found by. Never later than `now`, since a
+/// flow is not dated after it was seen, though the system clock was set back in between,
+/// nor more than `FLOW_OPEN_TIME_MAX_AGE` before it, since an event that old is not
 /// believed. So when the open event carries no time, `opened_at` is when the tracker heard
 /// of the flow.
 fn opened_at(open_ts: u64, now: OffsetDateTime) -> OffsetDateTime {

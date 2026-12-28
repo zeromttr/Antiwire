@@ -1,5 +1,6 @@
 //! ETW session control and listing, and processing worker lifetime.
 
+use super::session_clock::SessionClock;
 use ferrisetw::native::{EvntraceNativeError, TraceHandle};
 use ferrisetw::trace::{
     LoggingMode, RealTimeTraceTrait, TraceBuilder, TraceError, TraceProperties, TraceTrait,
@@ -7,6 +8,7 @@ use ferrisetw::trace::{
 use netmetrics_core::DegradeReason;
 use netmetrics_sys::{BackendError, BackendErrorKind, BackendEvent, EventSink, TotalDelta};
 use std::mem::offset_of;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -247,18 +249,20 @@ impl EtwError {
     }
 }
 
-/// Starts the session `builder` describes, named `name` and given `buffer_mb` of buffers,
-/// and a thread named `thread` that processes its events.
+/// Starts the session `build` describes, named `name` and given `buffer_mb` of buffers, and
+/// a thread named `thread` that processes its events. `build` is given the clock the session
+/// will stamp its events by, which its callbacks read their times from.
 ///
 /// A start that fails once ETW knew the name stops the session by that name (see
 /// [`failed_start_may_own_session`]), and a thread that does not start stops the session.
 pub(super) fn start_trace<T: RealTimeTraceTrait>(
-    builder: TraceBuilder<T>,
+    build: impl FnOnce(&Arc<SessionClock>) -> TraceBuilder<T>,
     name: &str,
     buffer_mb: u32,
     thread: &str,
 ) -> Result<RunningTrace<T>, EtwError> {
-    let (trace, handle) = builder
+    let clock = Arc::new(SessionClock::starting());
+    let (trace, handle) = build(&clock)
         .named(name.to_owned())
         .set_trace_properties(etw_trace_properties(buffer_mb))
         .start()
@@ -268,6 +272,8 @@ pub(super) fn start_trace<T: RealTimeTraceTrait>(
             }
             EtwError::Native(error)
         })?;
+    // The events are decoded on the thread below, so none has been yet.
+    clock.started();
     match ProcessingWorker::spawn::<T>(handle, thread) {
         Ok(worker) => Ok(RunningTrace::new(trace, worker, name)),
         Err(detail) => {

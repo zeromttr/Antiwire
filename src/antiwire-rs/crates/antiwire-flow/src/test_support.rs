@@ -16,6 +16,7 @@ use netmetrics_core::{
 use netmetrics_core::{Owner, ProcessIdentity, ProcessInfo, UnknownCause};
 use parking_lot::RwLock;
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
 use crate::{AppIdResolver, DnsQueryCorrelator, FlowProcessor};
@@ -33,6 +34,23 @@ pub fn owner(pid: u32, process: Option<ProcessIdentity>) -> Owner {
             name: None,
             start_ts: 0,
         },
+    }
+}
+
+/// The instant `unix_ms`, in Unix epoch milliseconds, is by the system clock. For a time
+/// before any the host can say, one of some while ago: a host up for minutes may know none
+/// from an hour before.
+pub fn instant_of(unix_ms: u64) -> Instant {
+    let (now, now_ms) = (Instant::now(), netmetrics_core::unix_now_ms());
+    if let Some(ahead) = unix_ms.checked_sub(now_ms) {
+        return now + Duration::from_millis(ahead);
+    }
+    let mut ago = Duration::from_millis(now_ms - unix_ms);
+    loop {
+        if let Some(at) = now.checked_sub(ago) {
+            return at;
+        }
+        ago /= 2;
     }
 }
 

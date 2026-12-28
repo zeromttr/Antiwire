@@ -9,7 +9,7 @@ use crate::processor::FlowProcessor;
 use crate::store::StoreFlowAdapter;
 use crate::test_support;
 use crate::test_support::{
-    dhcp_key, dhcp_server_key, owner, ownerless_meta, test_processor, user_app,
+    dhcp_key, dhcp_server_key, instant_of, owner, ownerless_meta, test_processor, user_app,
 };
 use antiwire_events::TrafficStreamingHub;
 use antiwire_tuning::FLOW_FLUSH_INTERVAL;
@@ -54,14 +54,11 @@ fn store_error(message: &str) -> crate::FlowError {
 
 #[test]
 fn the_row_of_an_unowned_flow_is_put_off_for_the_write_delay() {
-    let flow = active_flow();
+    let mut flow = active_flow();
     assert!(should_defer_unknown_persist(&flow));
 
-    let expired = ActiveFlow {
-        heard_at: flow.heard_at - (UNOWNED_FLOW_WRITE_DELAY + Duration::from_millis(1)),
-        ..flow
-    };
-    assert!(!should_defer_unknown_persist(&expired));
+    flow.heard_at -= UNOWNED_FLOW_WRITE_DELAY + Duration::from_millis(1);
+    assert!(!should_defer_unknown_persist(&flow));
 }
 
 /// The periodic flush defers a young unattributed flow so the socket table can
@@ -682,13 +679,13 @@ fn persisted_inferred_domain_upgrades_without_new_bytes() {
     assert_eq!(processor.domain_upgrade_count(), 1);
 }
 
-/// The system clock was stepped an hour ahead of the clock that stamps the flow's open
-/// event and its process's DNS answers, as Windows stamps both by the same ETW session
-/// clock. The row is dated when the tracker heard of the flow (see
+/// The system clock was set an hour ahead after the flow's open event and its process's DNS
+/// answer were given their times, and before the tracker heard of the flow. The row is dated
+/// when it did (see
 /// `a_connection_is_stored_as_opened_when_it_was_seen_when_its_open_time_is_not_believed`),
 /// but the answer the process was given just before the open still names it.
 #[test]
-fn a_flow_is_named_by_answers_on_its_own_clock_when_the_system_clock_stepped() {
+fn a_flow_is_named_by_answers_from_just_before_it_when_the_system_clock_was_set() {
     let open_ts = netmetrics_core::unix_now_ms() - 60 * 60_000;
     let pid = 71_050;
     let (_dir, store, processor, tracker, key) = enriched_flow_setup_with_policy(
@@ -701,6 +698,34 @@ fn a_flow_is_named_by_answers_on_its_own_clock_when_the_system_clock_stepped() {
     tracker.flush_active_flows().expect("flush");
 
     assert_eq!(single_persisted_domain(&store), "stepped.example");
+}
+
+/// The system clock was set back while a flow was open. Its row still ends no earlier than
+/// it opened.
+#[test]
+fn a_row_ends_no_earlier_than_it_opened_when_the_clock_was_set_back() {
+    let written = Arc::new(Mutex::new(Vec::<NewConnectionLog>::new()));
+    let sink = Arc::clone(&written);
+    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
+        sink.lock().extend_from_slice(logs);
+        Ok(())
+    });
+    let key = sample_key();
+    tracker.handle_event(&FlowEvent::Opened(key, ownerless_meta()));
+    tracker
+        .active
+        .lock()
+        .get_mut(&key)
+        .expect("the flow is open")
+        .opened_at += time::Duration::seconds(2);
+    tracker.handle_event(&FlowEvent::Closed(key, ownerless_meta()));
+    tracker.flush().expect("flush the closed flow");
+
+    let written = written.lock();
+    let [log] = written.as_slice() else {
+        panic!("one row: {written:?}");
+    };
+    assert_eq!(log.last_seen, log.timestamp);
 }
 
 /// The regression this guards: every active flow without a confirmed name
@@ -855,8 +880,8 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
     assert_eq!(lookups(), settled, "a settled name is not looked up again");
 }
 
-/// A second flow of `pid` to an address of its own, opened at `opened_at` by its open
-/// event's clock and heard of at `heard_ms` by the system's, with its first row written.
+/// A second flow of `pid` to an address of its own, opened at `opened_at` by its open event
+/// and heard of at `heard_ms`, with its first row written.
 fn flow_opened_ago(
     tracker: &FlowTracker<StoreFlowAdapter>,
     first: FlowKey,
@@ -966,11 +991,11 @@ fn a_hint_from_before_the_opening_that_arrives_late_corrects_a_confirmed_name() 
     );
 }
 
-/// The same with the open event's clock an hour behind the system's: whether a hint from
-/// before the opening may still arrive is judged from when the tracker heard of the flow,
-/// on the clock the hints' arrivals are timed by.
+/// The same where the system clock was set an hour ahead after the flow's events were given
+/// their times: whether a hint from before the opening may still arrive is judged from when
+/// the tracker heard of the flow, which no clock being set moves.
 #[test]
-fn a_late_hint_corrects_a_confirmed_name_when_the_event_clock_is_behind() {
+fn a_late_hint_corrects_a_confirmed_name_when_the_clock_was_set_ahead() {
     let pid = 71_093;
     let (_dir, store, processor, tracker, first) = enriched_flow_setup(pid);
     let heard_ms = netmetrics_core::unix_now_ms() - 300;
@@ -992,11 +1017,11 @@ fn a_late_hint_corrects_a_confirmed_name_when_the_event_clock_is_behind() {
     assert_eq!(domain_of(&store, &key), "just-asked.example (inferred)");
 }
 
-/// With the open event's clock an hour ahead of the system's, a confirmed name is final
-/// once the hints from before the opening have had their time to arrive after the
-/// tracker heard of the flow, not an hour later.
+/// Where the system clock was set back an hour after the flow's events were given their
+/// times, a confirmed name is final once the hints from before the opening have had their
+/// time to arrive after the tracker heard of the flow, not an hour later.
 #[test]
-fn a_confirmed_name_is_final_soon_after_it_was_heard_of_when_the_event_clock_is_ahead() {
+fn a_confirmed_name_is_final_soon_after_it_was_heard_of_when_the_clock_was_set_back() {
     let pid = 71_094;
     let (_dir, store, processor, tracker, first) = enriched_flow_setup(pid);
     let heard_ms = netmetrics_core::unix_now_ms() - 10_000;
@@ -1098,7 +1123,7 @@ fn evidence_that_arrived_in_time_corrects_a_name_however_late_the_flush() {
         settled_flow_and_a_hint_from_before_it_opened(71_093);
     // The hint arrived three seconds after the opening, and no flush has
     // run since.
-    processor.note_named_at([key.remote_addr], opened_at + 3_000);
+    processor.note_named_at([key.remote_addr], instant_of(opened_at + 3_000));
 
     tracker.flush_active_flows().expect("flush");
     assert_eq!(domain_of(&store, &key), "just-asked.example (inferred)");
@@ -1111,7 +1136,7 @@ fn evidence_that_arrived_in_time_corrects_a_flow_that_closes_before_the_flush() 
     let pid = 71_094;
     let (_dir, store, processor, tracker, key, opened_at) =
         settled_flow_and_a_hint_from_before_it_opened(pid);
-    processor.note_named_at([key.remote_addr], opened_at + 3_000);
+    processor.note_named_at([key.remote_addr], instant_of(opened_at + 3_000));
 
     tracker.handle_event(&FlowEvent::Closed(
         key,
@@ -3910,14 +3935,26 @@ fn prefer_dst_domain_keeps_strength_ordering() {
     );
 }
 
+/// How long the tests of the idle sweep have a flow be quiet: a host that has only just
+/// started cannot say an `Instant` from the real [`FLOW_IDLE_TIMEOUT_MS`] ago.
+const TEST_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Says `flow` was last heard from longer ago than [`TEST_IDLE_TIMEOUT`].
+fn make_idle(flow: &mut ActiveFlow) {
+    flow.active_at -= TEST_IDLE_TIMEOUT + Duration::from_millis(1);
+}
+
+/// The system clock says nothing of how long a flow has been quiet: it may have been set
+/// since. The date on the fresh flow's row is hours old, and that on the stale one's is new.
 #[test]
 fn evict_idle_finalizes_stale_flows_and_keeps_fresh_ones() {
     let writes = Arc::new(StdMutex::new(Vec::new()));
     let writes_clone = Arc::clone(&writes);
-    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
+    let mut tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
         writes_clone.lock().expect("lock").extend_from_slice(logs);
         Ok(())
     });
+    tracker.idle_timeout = TEST_IDLE_TIMEOUT;
     let meta = |pid| FlowMeta {
         owner: owner(pid, None),
         open_ts: 0,
@@ -3947,13 +3984,11 @@ fn evict_idle_finalizes_stale_flows_and_keeps_fresh_ones() {
     ));
 
     // Age only the first flow beyond the idle timeout.
-    let stale = OffsetDateTime::now_utc() - Duration::from_secs(31 * 60);
-    tracker
-        .active
-        .lock()
-        .get_mut(&stale_key)
-        .expect("stale flow")
-        .last_seen = stale;
+    {
+        let mut active = tracker.active.lock();
+        make_idle(active.get_mut(&stale_key).expect("stale flow"));
+        active.get_mut(&fresh_key).expect("fresh flow").last_seen -= time::Duration::hours(8);
+    }
 
     tracker.evict_idle();
     tracker.flush().expect("flush evicted flow");
@@ -4022,7 +4057,8 @@ fn evict_idle_keeps_a_quiet_tcp_connection_that_is_still_established() {
     let accepted = listener.accept().expect("accept");
     let local = client.local_addr().expect("local");
     let remote = client.peer_addr().expect("peer");
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+    let mut tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+    tracker.idle_timeout = TEST_IDLE_TIMEOUT;
     let key = FlowKey {
         protocol: Protocol::Tcp,
         local_addr: local.ip(),
@@ -4039,12 +4075,7 @@ fn evict_idle_keeps_a_quiet_tcp_connection_that_is_still_established() {
             cookie: None,
         },
     ));
-    tracker
-        .active
-        .lock()
-        .get_mut(&key)
-        .expect("live flow")
-        .last_seen = OffsetDateTime::now_utc() - Duration::from_secs(31 * 60);
+    make_idle(tracker.active.lock().get_mut(&key).expect("live flow"));
 
     tracker.evict_idle();
 
@@ -4057,7 +4088,8 @@ fn evict_idle_keeps_a_quiet_tcp_connection_that_is_still_established() {
 
 #[test]
 fn evict_idle_still_finalizes_a_quiet_udp_flow() {
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+    let mut tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+    tracker.idle_timeout = TEST_IDLE_TIMEOUT;
     let key = FlowKey {
         protocol: Protocol::Udp,
         ..sample_key()
@@ -4070,12 +4102,7 @@ fn evict_idle_still_finalizes_a_quiet_udp_flow() {
             cookie: None,
         },
     ));
-    tracker
-        .active
-        .lock()
-        .get_mut(&key)
-        .expect("udp flow")
-        .last_seen = OffsetDateTime::now_utc() - Duration::from_secs(31 * 60);
+    make_idle(tracker.active.lock().get_mut(&key).expect("udp flow"));
 
     tracker.evict_idle();
 
@@ -4091,8 +4118,9 @@ fn evict_idle_still_finalizes_a_quiet_udp_flow() {
 fn an_evicted_flow_that_carries_bytes_again_keeps_its_owner() {
     let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
-    let tracker =
+    let mut tracker =
         FlowTracker::with_processor(|_: &[NewConnectionLog]| Ok(()), Some(Arc::new(processor)));
+    tracker.idle_timeout = TEST_IDLE_TIMEOUT;
     let flow = |local_port| FlowKey {
         protocol: Protocol::Udp,
         local_port,
@@ -4124,7 +4152,7 @@ fn an_evicted_flow_that_carries_bytes_again_keeps_its_owner() {
     };
     let evict = || {
         for flow in tracker.active.lock().values_mut() {
-            flow.last_seen = OffsetDateTime::now_utc() - Duration::from_secs(31 * 60);
+            make_idle(flow);
         }
         tracker.evict_idle();
         assert_eq!(tracker.tracked_flow_count(), 0);
@@ -4232,51 +4260,56 @@ fn attribution_backlog_is_capped() {
     assert_eq!(tracker.shed_records.load(Ordering::Relaxed), 1);
 }
 
-/// An opening a second after the epoch, and what a lookup says of its
-/// answer: complete five seconds later, and final then or not.
-const NAMED_OPENING: Opening = Opening {
-    at_ms: 1_000,
-    heard_at: 1_000,
-    process_started_ms: 0,
-};
+/// An opening heard of just now, for the tests of [`NameLookup`].
+fn named_opening() -> Opening {
+    Opening::at(netmetrics_core::unix_now_ms())
+}
 
-fn naming(lasting: bool) -> Naming {
+/// `ms` milliseconds after `opening` was heard of.
+fn after(opening: Opening, ms: u64) -> Instant {
+    opening.heard_at + Duration::from_millis(ms)
+}
+
+/// What a lookup says of its answer: complete five seconds after `opening`, and final then
+/// or not.
+fn naming(opening: Opening, lasting: bool) -> Naming {
     Naming {
-        complete_at_ms: 6_000,
+        complete_at: after(opening, 5_000),
         lasting,
     }
 }
 
 #[test]
 fn a_name_lookup_is_due_only_for_new_evidence_or_a_new_owner() {
+    let opening = named_opening();
     let mut lookup = NameLookup::default();
     assert!(lookup.due(7, 3), "a flow that was never looked up is due");
     assert_eq!(
-        lookup.request(7, 3, NAMED_OPENING),
-        NameRequest::replacing(NAMED_OPENING)
+        lookup.request(7, 3, opening),
+        NameRequest::replacing(opening)
     );
-    lookup.made(7, 3, naming(false));
+    lookup.made(7, 3, naming(opening, false));
     assert!(!lookup.due(7, 3));
-    assert_eq!(lookup.request(7, 3, NAMED_OPENING), NameRequest::Keep);
+    assert_eq!(lookup.request(7, 3, opening), NameRequest::Keep);
     assert!(
         lookup.due(8, 3),
         "another process may have hints of its own"
     );
     assert!(lookup.due(7, 4), "so may another application");
     assert_eq!(
-        lookup.request(8, 3, NAMED_OPENING),
-        NameRequest::replacing(NAMED_OPENING),
+        lookup.request(8, 3, opening),
+        NameRequest::replacing(opening),
         "the name was judged for another owner"
     );
 
-    lookup.note_evidence(9_000);
+    lookup.note_evidence(after(opening, 8_000));
     assert!(lookup.due(7, 3));
     assert_eq!(
-        lookup.request(7, 3, NAMED_OPENING),
-        NameRequest::adding(NAMED_OPENING),
+        lookup.request(7, 3, opening),
+        NameRequest::adding(opening),
         "evidence from after the answer was complete can only strengthen it"
     );
-    lookup.made(7, 3, naming(false));
+    lookup.made(7, 3, naming(opening, false));
     assert!(!lookup.due(7, 3));
 }
 
@@ -4285,70 +4318,72 @@ fn a_name_lookup_is_due_only_for_new_evidence_or_a_new_owner() {
 /// moment later could not correct it.
 #[test]
 fn evidence_noticed_while_a_name_is_provisional_replaces_it() {
+    let opening = named_opening();
     let mut lookup = NameLookup::default();
-    lookup.made(7, 3, naming(true));
-    lookup.note_evidence(5_999);
+    lookup.made(7, 3, naming(opening, true));
+    lookup.note_evidence(after(opening, 4_999));
     assert!(lookup.due(7, 3), "a confirmed name is not final yet");
     assert_eq!(
-        lookup.request(7, 3, NAMED_OPENING),
-        NameRequest::replacing(NAMED_OPENING)
+        lookup.request(7, 3, opening),
+        NameRequest::replacing(opening)
     );
     // What was noticed first decides, however late the lookup is made.
-    lookup.note_evidence(60_000);
+    lookup.note_evidence(after(opening, 59_000));
     assert_eq!(
-        lookup.request(7, 3, NAMED_OPENING),
-        NameRequest::replacing(NAMED_OPENING)
+        lookup.request(7, 3, opening),
+        NameRequest::replacing(opening)
     );
 }
 
 #[test]
 fn a_final_name_is_not_looked_up_again_for_new_evidence() {
+    let opening = named_opening();
     let mut lookup = NameLookup::default();
-    lookup.made(7, 3, naming(true));
-    lookup.note_evidence(6_000);
+    lookup.made(7, 3, naming(opening, true));
+    lookup.note_evidence(after(opening, 5_000));
     assert!(!lookup.due(7, 3), "more evidence cannot change it");
-    assert_eq!(lookup.request(7, 3, NAMED_OPENING), NameRequest::Keep);
+    assert_eq!(lookup.request(7, 3, opening), NameRequest::Keep);
     assert!(
         lookup.due(8, 3),
         "but it was final for that process, and another has its own hints"
     );
-    lookup.made(8, 3, naming(false));
-    lookup.note_evidence(6_000);
+    lookup.made(8, 3, naming(opening, false));
+    lookup.note_evidence(after(opening, 5_000));
     assert!(lookup.due(8, 3), "a new owner's name is open again");
 }
 
 #[test]
 fn a_closing_flow_is_looked_up_once_more_unless_its_name_is_final() {
-    let request = |lookup: &NameLookup, now_ms| lookup.closing_request(7, 3, NAMED_OPENING, now_ms);
+    let opening = named_opening();
+    let request = |lookup: &NameLookup, after_ms| {
+        lookup.closing_request(7, 3, opening, after(opening, after_ms))
+    };
     let mut lookup = NameLookup::default();
     assert_eq!(
-        request(&lookup, 9_000),
-        NameRequest::replacing(NAMED_OPENING),
+        request(&lookup, 8_000),
+        NameRequest::replacing(opening),
         "never looked up"
     );
 
-    lookup.made(7, 3, naming(false));
+    lookup.made(7, 3, naming(opening, false));
     assert_eq!(
-        request(&lookup, 9_000),
-        NameRequest::adding(NAMED_OPENING),
+        request(&lookup, 8_000),
+        NameRequest::adding(opening),
         "an unconfirmed name may yet be confirmed"
     );
     assert_eq!(
-        request(&lookup, 5_000),
-        NameRequest::replacing(NAMED_OPENING),
+        request(&lookup, 4_000),
+        NameRequest::replacing(opening),
         "closed while its name was provisional"
     );
 
-    lookup.made(7, 3, naming(true));
-    assert_eq!(request(&lookup, 9_000), NameRequest::Keep);
+    lookup.made(7, 3, naming(opening, true));
+    assert_eq!(request(&lookup, 8_000), NameRequest::Keep);
+    assert_eq!(request(&lookup, 4_000), NameRequest::replacing(opening));
+    lookup.note_evidence(after(opening, 4_000));
     assert_eq!(
-        request(&lookup, 5_000),
-        NameRequest::replacing(NAMED_OPENING)
-    );
-    lookup.note_evidence(5_000);
-    assert_eq!(
-        request(&lookup, 9_000),
-        NameRequest::replacing(NAMED_OPENING),
+        request(&lookup, 8_000),
+        NameRequest::replacing(opening),
         "evidence noticed while it was provisional is still to be looked at"
     );
 }
@@ -4741,7 +4776,8 @@ fn active_flow() -> ActiveFlow {
         open_ts: 0,
         finishing: false,
         opened_at: OffsetDateTime::now_utc(),
-        heard_at: OffsetDateTime::now_utc(),
+        heard_at: Instant::now(),
         last_seen: OffsetDateTime::now_utc(),
+        active_at: Instant::now(),
     }
 }

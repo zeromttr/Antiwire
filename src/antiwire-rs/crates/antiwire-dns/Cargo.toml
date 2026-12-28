@@ -24,6 +24,7 @@ antiwire-dns-redirect = { workspace = true }
 antiwire-ai = { workspace = true }
 antiwire-lookup = { workspace = true }
 netmetrics = { workspace = true }
+netmetrics-core = { workspace = true }
 bytes = { workspace = true }
 dashmap = { workspace = true }
 futures-util = { workspace = true }

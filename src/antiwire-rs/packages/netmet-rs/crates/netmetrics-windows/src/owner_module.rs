@@ -12,7 +12,7 @@
 //! Timestamp resolution is coarse, so two sockets created on one tuple within a single tick
 //! are indistinguishable. That produces a *missed* split rather than a false one.
 
-use crate::filetime::CLOCK_SKEW;
+use crate::filetime::{CLOCK_SKEW, filetime_ticks};
 use netmetrics_core::{CookieSource, FlowKey, SocketCookie, SocketCount, wildcards_covering};
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -100,8 +100,9 @@ fn may_be_of(created: i64, until: i64, event_time: i64, skew: i64) -> bool {
 /// listed it, so a delayed ETW payload with PID 0 can still be pinned. A later live owner
 /// of a reused key is tried first.
 ///
-/// Those times are the system clock's, and an event's is its session's, which can be up to
-/// [`CLOCK_SKEW`] off: an event no owner matches takes one it misses by no more than that.
+/// Those times are the system clock's, as it read when each was taken, and an event's is on it
+/// as it reads when the event is decoded. The two differ by as much as the clock was set by in
+/// between, so an event no owner matches takes one it misses by no more than [`CLOCK_SKEW`].
 #[derive(Debug)]
 struct OwnerTable<K, V> {
     live: HashMap<K, V>,
@@ -223,8 +224,7 @@ impl<K: Copy + Eq + Hash, V: Owner> OwnerTable<K, V> {
 /// and reuse within `validity` is corrected by the next poll's changed cookie and the
 /// consumer's cookie split.
 fn valid_until(observed: i64, validity: Duration) -> i64 {
-    let ticks = i64::try_from(validity.as_nanos() / 100).unwrap_or(i64::MAX);
-    observed.saturating_add(ticks)
+    observed.saturating_add(filetime_ticks(validity))
 }
 
 impl Owner for TcpSeen {

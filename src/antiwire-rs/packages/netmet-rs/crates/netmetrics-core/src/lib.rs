@@ -33,7 +33,6 @@ mod types;
 pub use attribution_stats::AttributionStats;
 #[doc(hidden)]
 pub use attribution_stats::{ATTRIBUTION, AttributionCounters};
-pub use clock_lag::ClockLag;
 #[doc(hidden)]
 pub use clock_lag::ClockLagGauge;
 #[doc(hidden)]

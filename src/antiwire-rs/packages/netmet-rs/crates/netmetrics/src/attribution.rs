@@ -1,6 +1,7 @@
 //! Native attribution diagnostics.
 
-use netmetrics_core::{ATTRIBUTION, AttributionStats, ClockLag, DnsFlushStats};
+use netmetrics_core::{ATTRIBUTION, AttributionStats, DnsFlushStats};
+use std::time::Duration;
 
 /// How flows and DNS questions were attributed since the process started, and what the
 /// sources did along the way, counted across every collector in the process.
@@ -34,16 +35,16 @@ pub fn dns_event_flush_stats() -> DnsFlushStats {
     }
 }
 
-/// How far the event source's times run behind the system clock. Only Windows
-/// kernel ETW is measured; elsewhere every field is empty.
+/// How long after they happened the event source's events are decoded: the least of them in
+/// the last minute measured. Only Windows kernel ETW is measured; elsewhere it is `None`.
 #[must_use]
-pub fn event_clock_lag() -> ClockLag {
+pub fn event_clock_lag() -> Option<Duration> {
     #[cfg(windows)]
     {
         crate::platform::etw_clock_lag()
     }
     #[cfg(not(windows))]
     {
-        ClockLag::default()
+        None
     }
 }

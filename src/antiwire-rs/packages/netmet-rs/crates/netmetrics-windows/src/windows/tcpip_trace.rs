@@ -20,8 +20,8 @@ use super::flush::{FlushedTrace, TCPIP_EVENTS};
 use super::orphan_sweep::start_sweeping_orphans;
 use super::process_trace::start_key;
 use super::session::{SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
+use super::session_clock::{EventTime, SessionClock};
 use super::{SideSession, SideTrace, SideTraceKind};
-use crate::filetime::{filetime_instant, on_system_clock, timestamp_unix_ms};
 use crate::flow_owner::{FlowOwner, FlowOwnerCache};
 use crate::retry::RetrySchedule;
 use arc_swap::ArcSwap;
@@ -33,8 +33,8 @@ use ferrisetw::trace::UserTrace;
 use netmetrics_core::endpoint_owner::{EndpointOwnerFeed, SocketClaim, publish, withdraw};
 use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{
-    ATTRIBUTION, AttributionCounters, ClockLagGauge, ClosedUdpSocket, DegradeReason, FlowKey,
-    LocalEndpoint, Protocol, unix_now_ms,
+    ATTRIBUTION, AttributionCounters, ClosedUdpSocket, DegradeReason, FlowKey, LocalEndpoint,
+    Protocol,
 };
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 use std::io;
@@ -352,9 +352,6 @@ pub(super) struct TcpipOwners {
     /// after the flush that asked for it, or a bind on it. By port alone, since a bind on a
     /// wildcard address answers for every address.
     missed_binds: Mutex<ExpiringMap<u16, (), Instant>>,
-    /// How far the session's event times run ahead of the system clock, since the start
-    /// being read.
-    clock: ClockLagGauge,
     /// Where the flushes asked for are counted: [`ATTRIBUTION`], or a test's own.
     counters: &'static AttributionCounters,
 }
@@ -367,7 +364,6 @@ impl Default for TcpipOwners {
             udp_active: AtomicBool::default(),
             endpoints: ArcSwap::default(),
             missed_binds: Mutex::new(ExpiringMap::new(MISSED_BIND_PORTS)),
-            clock: ClockLagGauge::new(60_000),
             counters: &ATTRIBUTION,
         }
     }
@@ -397,10 +393,8 @@ impl TcpipOwners {
         self.verified.load(Ordering::Acquire)
     }
 
-    /// Publish a fresh history only once the session has passed its self-test. Its clock is
-    /// measured afresh too: a new session converts its timestamps from a new reference.
+    /// Publish a fresh history only once the session has passed its self-test.
     fn start_reading(&self) {
-        self.clock.reset(unix_now_ms());
         self.verified.store(true, Ordering::Release);
         self.reset_endpoints();
     }
@@ -447,14 +441,13 @@ impl TcpipOwners {
         self.reset_endpoints();
     }
 
-    /// The process (its PID and start key) whose UDP socket was bound to `local` at
-    /// `timestamp`, a `FILETIME` on the system clock, as far as TCPIP's events have told it, while
-    /// they are read. The PID is zero when sockets of several processes were.
-    pub(super) fn udp_owner_at(&self, local: LocalEndpoint, timestamp: i64) -> Option<(u32, u64)> {
+    /// The process (its PID and start key) whose UDP socket was bound to `local` at `at`, as
+    /// far as TCPIP's events have told it, while they are read. The PID is zero when sockets
+    /// of several processes were.
+    pub(super) fn udp_owner_at(&self, local: LocalEndpoint, at: Instant) -> Option<(u32, u64)> {
         if !self.verified() {
             return None;
         }
-        let at = filetime_instant(timestamp)?;
         let owner = self
             .endpoints
             .load()
@@ -465,39 +458,25 @@ impl TcpipOwners {
         owner
     }
 
-    // An ownership change without a usable time could supersede any
-    // previous claim. A subsequent marker must never confirm that claim.
-    // `timestamp` is the event's own, on the session's clock.
-    fn update_endpoints(&self, timestamp: i64, apply: impl FnOnce(&EndpointOwnerFeed, Instant)) {
-        let feed = self.endpoints.load();
-        if let Some(at) = filetime_instant(on_system_clock(timestamp, &self.clock)) {
-            apply(&feed, at);
-        } else {
-            feed.forget();
-        }
-    }
-
-    /// Records that `owner` bound the UDP socket at `local`, at `timestamp`, and tells the
+    /// Records that `owner` bound the UDP socket at `local`, at `time`, and tells the
     /// collector, which keys the held flows the socket's first datagrams opened before the
     /// bind was delivered.
-    fn udp_bound(&self, owner: &SocketOwner, local: SocketAddr, timestamp: i64, sink: &EventSink) {
+    fn udp_bound(&self, owner: &SocketOwner, local: SocketAddr, time: EventTime, sink: &EventSink) {
         self.missed_binds().remove(&local.port());
-        self.update_endpoints(timestamp, |feed, at| {
-            let claim = endpoint_claim(
-                Protocol::Udp,
-                local,
-                owner.pid,
-                Some(owner.endpoint),
-                owner.start_key,
-            );
-            feed.bound(at, claim, Instant::now());
-        });
+        let claim = endpoint_claim(
+            Protocol::Udp,
+            local,
+            owner.pid,
+            Some(owner.endpoint),
+            owner.start_key,
+        );
+        self.endpoints.load().bound(time.at, claim, Instant::now());
         sink.emit(BackendEvent::UdpBound {
             local_addr: local.ip(),
             local_port: local.port(),
             pid: owner.pid,
             start_key: owner.start_key,
-            timestamp: timestamp_unix_ms(timestamp),
+            timestamp: time.unix_ms(),
         });
     }
 
@@ -514,28 +493,25 @@ impl TcpipOwners {
     }
 
     /// Records, while TCPIP is read, that the UDP socket bound to `local` whose endpoint
-    /// object is at `endpoint` closed at `timestamp`, and tells the collector when that was
+    /// object is at `endpoint` closed at `time`, and tells the collector when that was
     /// the last socket its process had there, which ends the socket's flows. The socket
     /// table is read too seldom to list one that is bound and closed between two reads.
-    fn udp_closed(&self, local: SocketAddr, endpoint: u64, timestamp: i64, sink: &EventSink) {
+    fn udp_closed(&self, local: SocketAddr, endpoint: u64, time: EventTime, sink: &EventSink) {
         if !self.verified() {
             return;
         }
-        let mut last_of = None;
-        self.update_endpoints(timestamp, |feed, at| {
-            last_of = feed.unbound(
-                at,
-                endpoint_claim(Protocol::Udp, local, 0, Some(endpoint), 0),
-                Instant::now(),
-            );
-        });
+        let last_of = self.endpoints.load().unbound(
+            time.at,
+            endpoint_claim(Protocol::Udp, local, 0, Some(endpoint), 0),
+            Instant::now(),
+        );
         if let Some((pid, start_key)) = last_of {
             sink.emit(BackendEvent::UdpClosed(ClosedUdpSocket {
                 local_addr: local.ip(),
                 local_port: local.port(),
                 pid,
                 start_key,
-                closed_at: timestamp_unix_ms(timestamp),
+                closed_at: time.unix_ms(),
             }));
         }
     }
@@ -579,10 +555,9 @@ impl OwnerFeed {
         }
     }
 
-    /// Records, while verified, the owner `owner` names, which TCPIP logged at `timestamp`
-    /// (the event's `FILETIME`): of a UDP bind, or of a TCP connection, whose start key it
-    /// tells the collector.
-    fn feed(&self, owner: &SocketOwner, timestamp: i64, sink: &EventSink) {
+    /// Records, while verified, the owner `owner` names, which TCPIP logged at `time`: of a
+    /// UDP bind, or of a TCP connection, whose start key it tells the collector.
+    fn feed(&self, owner: &SocketOwner, time: EventTime, sink: &EventSink) {
         if !self.owners.verified() {
             return;
         }
@@ -591,20 +566,20 @@ impl OwnerFeed {
                 // Record the caller, never the listener on the other end of a
                 // loopback connection. Keep even a late connect that the flow
                 // cache below will discard: it can answer an earlier query.
-                self.owners.update_endpoints(timestamp, |feed, at| {
-                    let claim =
-                        endpoint_claim(Protocol::Tcp, local, owner.pid, None, owner.start_key);
-                    feed.connected(at, claim, remote, Instant::now());
-                });
+                let claim = endpoint_claim(Protocol::Tcp, local, owner.pid, None, owner.start_key);
+                self.owners
+                    .endpoints
+                    .load()
+                    .connected(time.at, claim, remote, Instant::now());
                 (local, remote)
             }
             SocketAction::Accepted { local, remote } => (local, remote),
             SocketAction::UdpBound { local } => {
-                self.owners.udp_bound(owner, local, timestamp, sink);
+                self.owners.udp_bound(owner, local, time, sink);
                 return;
             }
         };
-        let logged_at = timestamp_unix_ms(timestamp);
+        let logged_at = time.unix_ms();
         // On IP and port only: kernel ETW's tuples carry no scope ID or flow information.
         let key = FlowKey {
             protocol: Protocol::Tcp,
@@ -646,9 +621,11 @@ fn start(name: &str, sink: &EventSink, readers: &Readers) -> Result<FlushedTrace
     let (progress, markers) = marker::channel();
     let trace = start_sweeping_orphans("TCPIP ETW", || {
         start_trace(
-            UserTrace::new()
-                .enable(provider(sink, readers))
-                .enable(progress.provider()),
+            |clock| {
+                UserTrace::new()
+                    .enable(provider(sink, clock, readers))
+                    .enable(progress.provider())
+            },
             name,
             SIDE_TRACE_BUFFER_MB,
             "netmetrics-etw-tcpip",
@@ -660,11 +637,12 @@ fn start(name: &str, sink: &EventSink, readers: &Readers) -> Result<FlushedTrace
     ))
 }
 
-/// The TCPIP provider, with a callback that decodes its events and shows them to
-/// `readers`. A decode error is reported once per session start, as the other sessions
+/// The TCPIP provider, with a callback that decodes its events, timed by `clock`, and shows
+/// them to `readers`. A decode error is reported once per session start, as the other sessions
 /// report theirs.
-fn provider(sink: &EventSink, readers: &Readers) -> Provider {
+fn provider(sink: &EventSink, clock: &Arc<SessionClock>, readers: &Readers) -> Provider {
     let sink = sink.clone();
+    let clock = Arc::clone(clock);
     let Readers { watch, feed } = readers.clone();
     let mut reported = false;
     Provider::by_guid(TCPIP_GUID)
@@ -680,6 +658,7 @@ fn provider(sink: &EventSink, readers: &Readers) -> Provider {
                 TCP_CONNECT | TCP_ACCEPT => Protocol::Tcp,
                 _ => Protocol::Udp,
             });
+            let time = clock.event_time(record.raw_timestamp());
             let decoded = locator
                 .event_schema(record)
                 .map_err(|error| format!("no schema: {error:?}"))
@@ -693,11 +672,10 @@ fn provider(sink: &EventSink, readers: &Readers) -> Provider {
             match decoded {
                 Ok(Some(SocketEvent::Owned(owner))) => {
                     watch.observe(&owner);
-                    feed.feed(&owner, record.raw_timestamp(), &sink);
+                    feed.feed(&owner, time, &sink);
                 }
                 Ok(Some(SocketEvent::UdpClosed { local, endpoint })) => {
-                    feed.owners
-                        .udp_closed(local, endpoint, record.raw_timestamp(), &sink);
+                    feed.owners.udp_closed(local, endpoint, time, &sink);
                 }
                 Ok(Some(SocketEvent::UdpClosedUnbound { bound })) => {
                     feed.owners.udp_closed_unbound(bound);

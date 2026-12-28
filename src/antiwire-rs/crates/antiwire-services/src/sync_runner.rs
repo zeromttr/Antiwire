@@ -2,6 +2,7 @@
 //! reported to the user when it fails.
 
 use std::future::Future;
+use std::ops::Range;
 
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use time::OffsetDateTime;
@@ -127,6 +128,10 @@ impl SyncRunner {
 /// failure doubles the deferral, up to the cap. Manual syncs ignore
 /// the deferral; a successful sync resets it. Every method takes the current
 /// time, so the schedule is testable without a clock.
+///
+/// Goes by the system clock, because the monotonic one stops while a Linux or
+/// macOS computer sleeps. A clock set back to before the failure no longer says
+/// how long ago that was, so it ends the deferral rather than prolong it.
 struct SyncBackoff {
     delays: Backoff,
     state: parking_lot::Mutex<BackoffState>,
@@ -135,7 +140,8 @@ struct SyncBackoff {
 #[derive(Default)]
 struct BackoffState {
     consecutive_failures: u32,
-    deferred_until: Option<OffsetDateTime>,
+    /// From the last failure until automatic syncs resume.
+    deferred: Option<Range<OffsetDateTime>>,
 }
 
 impl SyncBackoff {
@@ -151,16 +157,15 @@ impl SyncBackoff {
         let mut state = self.state.lock();
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
         let resume = now + self.delays.delay(state.consecutive_failures);
-        state.deferred_until = Some(resume);
+        state.deferred = Some(now..resume);
         resume
     }
 
     /// When automatic syncs resume, if they are deferred at `now`.
     fn deferred_until(&self, now: OffsetDateTime) -> Option<OffsetDateTime> {
-        self.state
-            .lock()
-            .deferred_until
-            .filter(|resume| now < *resume)
+        let state = self.state.lock();
+        let deferred = state.deferred.as_ref()?;
+        deferred.contains(&now).then_some(deferred.end)
     }
 
     /// Clears the deferral after a successful sync.
@@ -201,6 +206,11 @@ mod tests {
             backoff.deferred_until(now + time::Duration::minutes(31)),
             None,
             "the deferral lifts on its own"
+        );
+        assert_eq!(
+            backoff.deferred_until(now - time::Duration::hours(8)),
+            None,
+            "a clock set back does not prolong it"
         );
         backoff.reset();
         assert_eq!(backoff.deferred_until(now), None);

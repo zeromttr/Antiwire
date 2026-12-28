@@ -1,14 +1,14 @@
 //! Kernel network event decoding, owner attribution, and diagnostic counters.
 
+use super::session_clock::{EventTime, SessionClock};
 use super::tcpip_trace::TcpipOwners;
-use crate::filetime::{event_unix_ms, on_system_clock};
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
 use arc_swap::ArcSwap;
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
 use ferrisetw::schema_locator::SchemaLocator;
 use netmetrics_core::{
-    ATTRIBUTION, AttributionCounters, ByteDelta, ClockLag, ClockLagGauge, FlowKey, LocalEndpoint,
+    ATTRIBUTION, AttributionCounters, ByteDelta, ClockLagGauge, FlowKey, LocalEndpoint,
     PROCESS_CLOCK_SKEW_MS, Protocol, UnknownCause, WINDOWS_SYSTEM_PID as SYSTEM_PID,
     expiring_map::ExpiringMap,
 };
@@ -353,15 +353,15 @@ pub(super) struct OwnerSources {
 
 impl OwnerSources {
     /// The process (its PID and start key) TCPIP saw bind the UDP socket of `key`'s flow, as
-    /// of an event at `timestamp` (its `FILETIME`), with a PID of zero when sockets of
-    /// several processes shared its local port; none for TCP.
-    fn bound(&self, key: &FlowKey, timestamp: i64) -> Option<(u32, u64)> {
+    /// of an event at `at`, with a PID of zero when sockets of several processes shared its
+    /// local port; none for TCP.
+    fn bound(&self, key: &FlowKey, at: Instant) -> Option<(u32, u64)> {
         let local = LocalEndpoint {
             address: key.local_addr,
             port: key.local_port,
         };
         (key.protocol == Protocol::Udp)
-            .then(|| self.tcpip.udp_owner_at(local, timestamp))
+            .then(|| self.tcpip.udp_owner_at(local, at))
             .flatten()
     }
 
@@ -417,21 +417,28 @@ impl OwnerSources {
     }
 }
 
-/// Decodes a kernel network event, or gives none for one this backend does not read. When
-/// `ignore_loopback`, an event of a flow that stays on this host gives none either, once
-/// its addresses and time are read: the kernel logs every send and receive, the collector
-/// would drop the event after it had crossed the queue
+/// What earlier events of one transport say of who owns its flows.
+#[derive(Debug, Default)]
+pub(super) struct SeenOwners {
+    connids: ConnIdCache,
+    recent: RecentOwners,
+}
+
+/// Decodes a kernel network event, timed by its session's `clock`, or gives none for one this
+/// backend does not read. When `ignore_loopback`, an event of a flow that stays on this host
+/// gives none either, once its addresses and time are read: the kernel logs every send and
+/// receive, the collector would drop the event after it had crossed the queue
 /// ([`netmetrics_sys::BackendConfig::ignore_loopback`]), and a host's own traffic can be most
 /// of what the session carries.
 ///
-/// The owner of a byte event is that of the flow's last one in `recent`, or else looked up.
+/// The owner of a byte event is that of the flow's last one in `seen`, or else looked up.
 pub(super) fn decode_network_event(
     record: &EventRecord,
     locator: &SchemaLocator,
     protocol: Protocol,
+    clock: &SessionClock,
     owners: &OwnerSources,
-    connids: &mut ConnIdCache,
-    recent: &mut RecentOwners,
+    seen: &mut SeenOwners,
     ignore_loopback: bool,
 ) -> Result<Option<BackendEvent>, ()> {
     let Some(class) = classify_network_opcode(protocol, record.opcode()) else {
@@ -441,16 +448,17 @@ pub(super) fn decode_network_event(
     let parser = Parser::create(record, &schema);
     let payload_pid = network_payload_pid(&parser);
     let key = parse_flow_key(&parser, class)?;
-    let timestamp = event_unix_ms(record);
-    let looked_up_at = on_system_clock(record.raw_timestamp(), &ETW_CLOCK_LAG);
+    let time = clock.event_time(record.raw_timestamp());
+    ETW_CLOCK_LAG.observe(time.at, time.decoded);
+    let timestamp = time.unix_ms();
     if ignore_loopback && key.canonical().stays_on_host() {
         return Ok(None);
     }
     owners.tcpip.mark_active(protocol);
     let kept = if matches!(class, NetworkClass::Bytes { .. }) {
-        recent.find(&key, payload_pid, timestamp)
+        seen.recent.find(&key, payload_pid, timestamp)
     } else {
-        recent.forget();
+        seen.recent.forget();
         None
     };
     // When network payload PID parsing fails, do NOT fall back to record.process_id() (the ETW
@@ -459,12 +467,16 @@ pub(super) fn decode_network_event(
     // connection instead: the per-event socket table, then the connection id learned from an
     // earlier event of the same connection.
     let owner = kept.unwrap_or_else(|| {
-        let bound = owners.bound(&key, looked_up_at);
-        let snapshot = owners.socket_owner(&key, looked_up_at, payload_pid, bound);
-        let now = Instant::now();
+        let EventTime {
+            at, decoded: now, ..
+        } = time;
+        let bound = owners.bound(&key, at);
+        let snapshot = owners.socket_owner(&key, time.filetime, payload_pid, bound);
         let preferred = prefer_flow_owner(payload_pid, &key, snapshot, &owners.flows, now);
         let connid = parse_connid(&parser);
-        let attribution = connids.observe(connid, &key, payload_pid, preferred.owner, now);
+        let attribution = seen
+            .connids
+            .observe(connid, &key, payload_pid, preferred.owner, now);
         let pid = attribution.pid;
         EventOwner {
             attribution,
@@ -474,7 +486,7 @@ pub(super) fn decode_network_event(
                 NetworkClass::Bytes { .. } => bound_start_key(bound, pid),
             },
             unknown: (pid == 0)
-                .then(|| owners.why_unowned(&key, looked_up_at, bound))
+                .then(|| owners.why_unowned(&key, time.filetime, bound))
                 .flatten(),
         }
     });
@@ -516,7 +528,7 @@ pub(super) fn decode_network_event(
                 }
             };
             if kept.is_none() {
-                recent.keep(key, payload_pid, owner, timestamp);
+                seen.recent.keep(key, payload_pid, owner, timestamp);
             }
             BackendEvent::Bytes {
                 key,
@@ -547,15 +559,15 @@ pub(super) const fn tuple_is_reversed(class: NetworkClass) -> bool {
     )
 }
 
-/// How far kernel ETW event times run behind the system clock (see
-/// [`netmetrics_core::ClockLagGauge`]).
-pub(super) static ETW_CLOCK_LAG: ClockLagGauge = ClockLagGauge::new(60_000);
+/// How long after they happened the kernel session's events are decoded, over one-minute
+/// windows (see [`ClockLagGauge`]).
+pub(super) static ETW_CLOCK_LAG: ClockLagGauge = ClockLagGauge::new(Duration::from_secs(60));
 
-/// How far kernel ETW network event times run behind the system clock, measured
-/// over one-minute windows since the kernel session started.
+/// How long after they happened kernel ETW network events are decoded: the least of them in
+/// the last minute measured since the kernel session started.
 #[must_use]
-pub fn etw_clock_lag() -> ClockLag {
-    ETW_CLOCK_LAG.snapshot()
+pub fn etw_clock_lag() -> Option<Duration> {
+    ETW_CLOCK_LAG.latest()
 }
 
 /// The flow a network event of `class` names, seen from this host.

@@ -50,8 +50,8 @@ impl FlowProcessor {
         naming: Option<Naming>,
         log: &NewConnectionLog,
     ) {
-        let now_ms = netmetrics_core::unix_now_ms();
-        let Some(naming) = naming.filter(|naming| naming.open_at(now_ms)) else {
+        let now = Instant::now();
+        let Some(naming) = naming.filter(|naming| naming.open_at(now)) else {
             return;
         };
         // Without a process no hint is the connection's own, and without a
@@ -59,9 +59,8 @@ impl FlowProcessor {
         if pid == 0 || log.conn_id == 0 {
             return;
         }
-        let now = Instant::now();
         let mut closed = self.closed_names.lock();
-        if !closed.has_room(now, now_ms) {
+        if !closed.has_room(now) {
             drop(closed);
             self.domain_stats.record_closed_name_shed();
             return;
@@ -92,16 +91,15 @@ impl FlowProcessor {
     /// would prompt them to read it again.
     pub(crate) fn settle_closed_names(&self, named: &NewlyNamed) {
         let now = Instant::now();
-        let now_ms = netmetrics_core::unix_now_ms();
-        let due = self.closed_names.lock().take_due(named, now, now_ms);
+        let due = self.closed_names.lock().take_due(named, now);
         // The lookups read the hints and the store, so the held connections
         // are judged with nothing locked.
         let mut ready = Vec::new();
-        for (remote, arrived_ms, rows) in due {
+        for (remote, arrived, rows) in due {
             let still_open: Vec<ClosedName> = rows
                 .into_iter()
-                .filter_map(|row| self.judge_closed(remote, row, arrived_ms, &mut ready))
-                .filter(|row| row.awaited_at(now, now_ms))
+                .filter_map(|row| self.judge_closed(remote, row, arrived, &mut ready))
+                .filter(|row| row.awaited_at(now))
                 .collect();
             self.closed_names.lock().put_back(remote, still_open);
         }
@@ -112,20 +110,20 @@ impl FlowProcessor {
     }
 
     /// Looks up the closed connection `row`, to `remote`, again for evidence
-    /// that arrived at `arrived_ms`. A name that differs from the one written
+    /// that arrived at `arrived`. A name that differs from the one written
     /// is queued in `ready`. Returns the row unless its name was already
     /// past changing when the evidence arrived.
     fn judge_closed(
         &self,
         remote: IpAddr,
         mut row: ClosedName,
-        arrived_ms: u64,
+        arrived: Instant,
         ready: &mut Vec<ReadyUpgrade>,
     ) -> Option<ClosedName> {
-        if !row.naming.open_at(arrived_ms) {
+        if !row.naming.open_at(arrived) {
             return None;
         }
-        let replaces = row.naming.provisional_at(arrived_ms);
+        let replaces = row.naming.provisional_at(arrived);
         let judged = self.name_connection(row.pid, row.executable, &remote, row.opening);
         let confirmed =
             antiwire_store::domain_evidence(&judged.domain) == DomainEvidence::Confirmed;
@@ -222,11 +220,11 @@ struct ClosedName {
 }
 
 impl ClosedName {
-    /// Whether the connection is still worth holding at `now`, which is
-    /// `now_ms` in Unix epoch milliseconds: it has not been held for as long
-    /// as any is, and evidence arriving from now on could change its name.
-    fn awaited_at(&self, now: Instant, now_ms: u64) -> bool {
-        self.deadline > now && self.naming.open_at(now_ms)
+    /// Whether the connection is still worth holding at `now`: it has not been
+    /// held for as long as any is, and evidence arriving from now on could
+    /// change its name.
+    fn awaited_at(&self, now: Instant) -> bool {
+        self.deadline > now && self.naming.open_at(now)
     }
 }
 
@@ -255,9 +253,9 @@ pub(super) struct ClosedNames {
 impl ClosedNames {
     /// Whether one more connection can be held, after dropping those whose
     /// wait is over if that is what it takes.
-    fn has_room(&mut self, now: Instant, now_ms: u64) -> bool {
+    fn has_room(&mut self, now: Instant) -> bool {
         if self.rows >= CLOSED_NAMES_CAP {
-            self.expire(now, now_ms);
+            self.expire(now);
         }
         self.rows < CLOSED_NAMES_CAP
     }
@@ -280,9 +278,8 @@ impl ClosedNames {
         &mut self,
         named: &NewlyNamed,
         now: Instant,
-        now_ms: u64,
-    ) -> Vec<(IpAddr, u64, Vec<ClosedName>)> {
-        let addresses: Vec<(IpAddr, u64)> = if named.is_empty() {
+    ) -> Vec<(IpAddr, Instant, Vec<ClosedName>)> {
+        let addresses: Vec<(IpAddr, Instant)> = if named.is_empty() {
             Vec::new()
         } else {
             self.by_address
@@ -292,12 +289,12 @@ impl ClosedNames {
         };
         let due = addresses
             .into_iter()
-            .filter_map(|(address, arrived_ms)| {
+            .filter_map(|(address, arrived)| {
                 let rows = self.by_address.remove(&address)?;
-                Some((address, arrived_ms, rows))
+                Some((address, arrived, rows))
             })
             .collect();
-        self.expire(now, now_ms);
+        self.expire(now);
         due
     }
 
@@ -315,10 +312,10 @@ impl ClosedNames {
 
     /// Drops the connections whose wait is over: held for as long as any is,
     /// or with a name nothing arriving now could change.
-    fn expire(&mut self, now: Instant, now_ms: u64) {
+    fn expire(&mut self, now: Instant) {
         let mut rows = 0;
         self.by_address.retain(|_, held| {
-            held.retain(|row| row.awaited_at(now, now_ms));
+            held.retain(|row| row.awaited_at(now));
             rows += held.len();
             !held.is_empty()
         });
@@ -337,21 +334,22 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    /// A closed connection whose name is final from `complete_at_ms`.
-    fn confirmed_until(complete_at_ms: u64, now: Instant) -> ClosedName {
+    /// A connection that closed at `closed_at`, whose name is final from
+    /// `complete_at`.
+    fn confirmed_until(complete_at: Instant, closed_at: Instant) -> ClosedName {
         ClosedName {
             pid: 1234,
             executable: 0,
-            opening: Opening::at(complete_at_ms.saturating_sub(3_500)),
+            opening: Opening::at(0),
             conn_id: 7,
             conn_pid: 1234,
             conn_start: OffsetDateTime::UNIX_EPOCH,
             written: "earlier.example".to_owned(),
             naming: Naming {
-                complete_at_ms,
+                complete_at,
                 lasting: true,
             },
-            deadline: now + LATE_NAME_WINDOW,
+            deadline: closed_at + LATE_NAME_WINDOW,
             record: TrafficEvent::default(),
         }
     }
@@ -364,19 +362,20 @@ mod tests {
     fn a_connection_named_in_time_is_taken_though_its_wait_has_since_ended() {
         let named_address = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
         let quiet_address = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
-        let now = Instant::now();
+        let closed_at = Instant::now();
+        let after = |ms| closed_at + Duration::from_millis(ms);
         let mut closed = ClosedNames::default();
-        closed.hold(named_address, confirmed_until(5_000, now));
-        closed.hold(quiet_address, confirmed_until(5_000, now));
+        closed.hold(named_address, confirmed_until(after(1_000), closed_at));
+        closed.hold(quiet_address, confirmed_until(after(1_000), closed_at));
         let mut named = NewlyNamed::default();
-        named.note(named_address, 4_900);
+        named.note(named_address, after(900));
 
-        let due = closed.take_due(&named, now, 5_100);
+        let due = closed.take_due(&named, after(1_100));
         assert_eq!(due.len(), 1);
-        let (address, arrived_ms, rows) = &due[0];
+        let (address, arrived, rows) = &due[0];
         assert_eq!(
-            (*address, *arrived_ms, rows.len()),
-            (named_address, 4_900, 1)
+            (*address, *arrived, rows.len()),
+            (named_address, after(900), 1)
         );
         assert_eq!(
             closed.len(),

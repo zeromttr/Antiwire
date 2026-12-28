@@ -2,6 +2,7 @@ use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use antiwire_events::{
     Alert, AlertKind, AlertPublisher, Severity, TrafficEvent, TrafficEventKind, TrafficStreamingHub,
@@ -54,25 +55,25 @@ pub(crate) use newly_named::NewlyNamed;
 /// Once the answer is complete it only gets stronger, and one that is
 /// confirmed, or was left open because the process's own names competed, is
 /// final. Nothing recorded after the connection opened changes either.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Naming {
     /// When every hint recorded before the connection opened will have
-    /// arrived, in Unix epoch milliseconds on the system clock.
-    pub(crate) complete_at_ms: u64,
+    /// arrived.
+    pub(crate) complete_at: Instant,
     /// Whether the answer is final once it is complete.
     pub(crate) lasting: bool,
 }
 
 impl Naming {
-    /// Whether evidence that arrives at `at_ms` may be from before the
+    /// Whether evidence that arrives at `at` may be from before the
     /// connection opened, so that what is found then replaces the answer.
-    pub(crate) fn provisional_at(self, at_ms: u64) -> bool {
-        at_ms < self.complete_at_ms
+    pub(crate) fn provisional_at(self, at: Instant) -> bool {
+        at < self.complete_at
     }
 
-    /// Whether evidence that arrives at `at_ms` could change the answer.
-    pub(crate) fn open_at(self, at_ms: u64) -> bool {
-        !self.lasting || self.provisional_at(at_ms)
+    /// Whether evidence that arrives at `at` could change the answer.
+    pub(crate) fn open_at(self, at: Instant) -> bool {
+        !self.lasting || self.provisional_at(at)
     }
 }
 

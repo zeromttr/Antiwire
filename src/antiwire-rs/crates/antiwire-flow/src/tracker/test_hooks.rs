@@ -26,7 +26,7 @@ impl<S: FlowStore> FlowTracker<S> {
     #[cfg(test)]
     pub(crate) fn heard_of_for_test(&self, key: &FlowKey, heard_ms: u64) {
         if let Some(flow) = self.active.lock().get_mut(key) {
-            flow.heard_at = crate::timestamps::from_unix_ms(heard_ms).expect("a time");
+            flow.heard_at = crate::test_support::instant_of(heard_ms);
         }
     }
 

@@ -39,10 +39,10 @@ pub use collector::system_resolver::is_system_resolver;
 pub use collector::{Collector, FlowConsumer};
 pub use config::CollectorBuilder;
 pub use netmetrics_core::{
-    AttributionStats, ByteDelta, ClockLag, CookieSource, DegradeReason, DnsCallerIdentity,
-    DnsCorrelationId, DnsFlushStats, DnsQueryEvent, FlowEvent, FlowKey, FlowMeta, LocalEndpoint,
-    MetricsError, Owner, Ownership, ProcessIdentity, ProcessInfo, Protocol, SocketCookie,
-    SocketOwnerSnapshot, UnknownCause,
+    AttributionStats, ByteDelta, CookieSource, DegradeReason, DnsCallerIdentity, DnsCorrelationId,
+    DnsFlushStats, DnsQueryEvent, FlowEvent, FlowKey, FlowMeta, LocalEndpoint, MetricsError, Owner,
+    Ownership, ProcessIdentity, ProcessInfo, Protocol, SocketCookie, SocketOwnerSnapshot,
+    UnknownCause,
 };
 #[cfg(target_os = "linux")]
 pub use netmetrics_linux::process_executable;

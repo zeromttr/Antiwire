@@ -25,7 +25,7 @@ fn opening_of(log: &NewConnectionLog) -> Opening {
 /// name it could not confirm.
 fn unconfirmed(log: &NewConnectionLog) -> Naming {
     Naming {
-        complete_at_ms: opening_of(log).at_ms + domain_names::HINTS_ARRIVE_WITHIN_MS,
+        complete_at: domain_names::complete_at(opening_of(log)),
         lasting: false,
     }
 }
@@ -1828,21 +1828,22 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
     // The name, and whether evidence arriving now could still change it.
     let name = |pid: u32, opened_at| {
         let mut log = closed_log(&key, 1234, "app.exe", "");
+        let opening = Opening::at(opened_at);
         let naming = processor
             .enrich_connection_log(
                 &key,
                 pid,
                 "app.exe",
                 "app.exe",
-                NameRequest::adding(Opening::at(opened_at)),
+                NameRequest::adding(opening),
                 &mut log,
             )
             .expect("a lookup was made");
         assert_eq!(
-            naming.complete_at_ms,
-            opened_at + domain_names::HINTS_ARRIVE_WITHIN_MS
+            naming.complete_at,
+            opening.heard_at + domain_names::HINTS_ARRIVE_WITHIN
         );
-        (log.dst_domain, naming.open_at(now_ms))
+        (log.dst_domain, naming.open_at(Instant::now()))
     };
 
     assert_eq!(
@@ -2037,7 +2038,7 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
     let opening = Opening::at(now_ms - 60_000);
     let complete = |lasting| {
         Some(Naming {
-            complete_at_ms: opening.at_ms + domain_names::HINTS_ARRIVE_WITHIN_MS,
+            complete_at: domain_names::complete_at(opening),
             lasting,
         })
     };
@@ -2381,7 +2382,7 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
             "app.exe",
             opening,
             Some(Naming {
-                complete_at_ms: opening.at_ms + domain_names::HINTS_ARRIVE_WITHIN_MS,
+                complete_at: domain_names::complete_at(opening),
                 lasting: false,
             }),
             &log,
@@ -2396,7 +2397,10 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
         hint("earlier.example", opening.at_ms - 60_000);
         hint("just-asked.example", opening.at_ms - 100);
         if let Some(after_ms) = arrived_after_opening_ms {
-            processor.note_named_at([key.remote_addr], opening.at_ms + after_ms);
+            processor.note_named_at(
+                [key.remote_addr],
+                opening.heard_at + Duration::from_millis(after_ms),
+            );
         }
         settle_closed(&processor);
         store

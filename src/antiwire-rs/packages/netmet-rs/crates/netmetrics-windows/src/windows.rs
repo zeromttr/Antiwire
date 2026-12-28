@@ -29,6 +29,7 @@ mod network;
 mod orphan_sweep;
 mod process_trace;
 mod session;
+mod session_clock;
 mod tcpip_trace;
 #[cfg(test)]
 mod tests;
@@ -459,8 +460,8 @@ impl WindowsBackend {
         let udp_owners = Arc::new(ArcSwap::from_pointee(UdpOwnerSnapshot::default()));
         let flow_owners = Arc::new(Mutex::new(crate::flow_owner::FlowOwnerCache::default()));
         let tcpip_owners = Arc::new(TcpipOwners::default());
-        // A new session converts its timestamps from a new reference.
-        ETW_CLOCK_LAG.reset(unix_now_ms());
+        // What a session before this one fell behind by says nothing of this one.
+        ETW_CLOCK_LAG.reset();
         let owners = KernelTraceOwners {
             tcp: &tcp_owners,
             udp: &udp_owners,

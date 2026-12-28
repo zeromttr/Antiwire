@@ -5,8 +5,9 @@
 use super::flush::{FlushedTrace, PROCESS_EVENTS};
 use super::orphan_sweep::start_sweeping_orphans;
 use super::session::{SIDE_TRACE_BUFFER_MB, capture_state, report_decode_error_once, start_trace};
+use super::session_clock::{EventTime, SessionClock};
 use crate::device_path::DevicePaths;
-use crate::filetime::{event_unix_ms, filetime_field, filetime_to_unix_ms};
+use crate::filetime::{filetime_field, filetime_to_unix_ms};
 use crate::process_image::file_name;
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
@@ -15,6 +16,7 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use netmetrics_core::{DegradeReason, ProcessIdentity, ProcessInfo};
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::GUID;
 
@@ -41,7 +43,7 @@ pub(super) fn start(name: &str, sink: &EventSink) -> Result<FlushedTrace, Backen
     let paths = DevicePaths::start();
     let trace = start_sweeping_orphans("process image ETW", || {
         start_trace(
-            UserTrace::new().enable(provider(sink, paths.clone())),
+            |clock| UserTrace::new().enable(provider(sink, clock, paths.clone())),
             name,
             SIDE_TRACE_BUFFER_MB,
             "netmetrics-etw-process-image",
@@ -109,10 +111,11 @@ impl Resync {
     }
 }
 
-/// The process provider, with a callback that decodes its events into `sink`, spelling
-/// images with `paths`.
-fn provider(sink: &EventSink, paths: DevicePaths) -> Provider {
+/// The process provider, with a callback that decodes its events into `sink`, timed by
+/// `clock`, spelling images with `paths`.
+fn provider(sink: &EventSink, clock: &Arc<SessionClock>, paths: DevicePaths) -> Provider {
     let sink = sink.clone();
+    let clock = Arc::clone(clock);
     let mut reported = false;
     let mut lost_since = None;
     Provider::by_guid(PROCESS_GUID)
@@ -124,7 +127,8 @@ fn provider(sink: &EventSink, paths: DevicePaths) -> Provider {
             PROCESS_RUNDOWN,
         ]))
         .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
-            let decoded = decode(record, locator, &paths).map_err(|unseen| {
+            let time = clock.event_time(record.raw_timestamp());
+            let decoded = decode(record, locator, time, &paths).map_err(|unseen| {
                 if unseen.is_decode_error() {
                     report_decode_error_once(&sink, &mut reported, "windows-process-image", || {
                         format!("event {} version {}", record.event_id(), record.version())
@@ -135,7 +139,7 @@ fn provider(sink: &EventSink, paths: DevicePaths) -> Provider {
             if record.event_id() == PROCESS_RUNDOWN {
                 send_rundown(decoded, |event| sink.emit(event));
             } else {
-                forward(decoded, event_unix_ms(record), &mut lost_since, |event| {
+                forward(decoded, time.unix_ms(), &mut lost_since, |event| {
                     sink.emit(event)
                 });
             }
@@ -144,8 +148,8 @@ fn provider(sink: &EventSink, paths: DevicePaths) -> Provider {
 }
 
 /// Sends a decoded event with `emit`, then says the session has delivered what it logged
-/// up to `at`: the event's time on the session's clock, which stamps the flows too, not
-/// the creation or exit time the event carries. A start `emit` had no room for, or an
+/// up to `at`: when the event was logged, as flows are timed, not the creation or exit time
+/// the event carries. A start `emit` had no room for, or an
 /// event it could not send that may have been a start (`decoded` is then `Err(true)`), is
 /// lost: `lost_since` keeps the time of the earliest one until a word of progress that
 /// says so is sent, so the collector's hold does not take the progress for a start it
@@ -216,11 +220,12 @@ fn may_be_a_start(event_id: u16) -> bool {
     event_id != PROCESS_STOP
 }
 
-/// Decodes a start, a rundown or a stop. A start's image comes as an NT device path, and
+/// Decodes a start, a rundown or a stop, logged at `time`. A start's image comes as an NT device path, and
 /// is given its Win32 spelling from `paths`.
 fn decode(
     record: &EventRecord,
     locator: &SchemaLocator,
+    time: EventTime,
     paths: &DevicePaths,
 ) -> Result<Option<BackendEvent>, Unseen> {
     let started = match record.event_id() {
@@ -257,7 +262,7 @@ fn decode(
     let stop_ts = filetime_field(&parser, "ExitTime")
         .and_then(filetime_to_unix_ms)
         .filter(|time| *time > 0)
-        .unwrap_or_else(|| event_unix_ms(record));
+        .unwrap_or_else(|| time.unix_ms());
     let executable = parser.try_parse::<String>("ImageName").unwrap_or_default();
     let name = file_name(&executable).to_owned();
     let identity = ProcessIdentity {
@@ -559,6 +564,89 @@ mod tests {
         assert_eq!(identity.start_ts, created);
         assert_ne!(identity.start_key, 0, "Kernel-Process numbers the process");
         assert_ne!(identity.executable, "");
+    }
+
+    /// The events of real sessions are placed where both clocks have them: a start between
+    /// the instants read around the call that made it, and at the creation time it names.
+    /// Each session takes a reading of its own as it starts, so several are tried.
+    #[test]
+    #[ignore = "requires Administrator; starts its own process-image ETW sessions"]
+    fn a_real_start_is_placed_where_both_clocks_have_it() {
+        const SESSIONS: usize = 4;
+        const STARTS: usize = 10;
+        /// A tick of the system timer, in case a reading of the system clock is that coarse.
+        const SLACK: Duration = Duration::from_millis(16);
+
+        for _ in 0..SESSIONS {
+            let names = SessionNames::for_run(SessionOwnerId::current().expect("this process"));
+            let (sender, starts) = std::sync::mpsc::channel();
+            let read_start = |clock: &Arc<SessionClock>| {
+                let clock = Arc::clone(clock);
+                move |record: &EventRecord, locator: &SchemaLocator| {
+                    let time = clock.event_time(record.raw_timestamp());
+                    if record.event_id() != PROCESS_START {
+                        return;
+                    }
+                    let schema = locator.event_schema(record).expect("a start's schema");
+                    let parser = Parser::create(record, &schema);
+                    let pid = parser.try_parse::<u32>("ProcessID").expect("its PID");
+                    let created = filetime_field(&parser, "CreateTime").expect("its creation");
+                    let _ = sender.send((pid, time, created));
+                }
+            };
+            let trace = start_trace(
+                |clock| {
+                    UserTrace::new().enable(
+                        Provider::by_guid(PROCESS_GUID)
+                            .level(PROCESS_LEVEL)
+                            .any(PROCESS_KEYWORD)
+                            .add_callback(read_start(clock))
+                            .build(),
+                    )
+                },
+                names.process(),
+                SIDE_TRACE_BUFFER_MB,
+                "netmetrics-etw-clock-test",
+            )
+            .expect("process trace");
+            let spawned: Vec<_> = (0..STARTS)
+                .map(|_| {
+                    let before = Instant::now();
+                    let mut child = Command::new("cmd.exe")
+                        .args(["/c", "exit"])
+                        .spawn()
+                        .expect("child");
+                    let after = Instant::now();
+                    child.wait().expect("child exit");
+                    (child.id(), before, after)
+                })
+                .collect();
+            let mut unseen = spawned.len();
+            while unseen > 0 {
+                let (pid, time, created) = starts
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the session delivers each start");
+                let Some((_, before, after)) = spawned.iter().find(|(child, ..)| *child == pid)
+                else {
+                    continue;
+                };
+                unseen -= 1;
+                let created = i64::try_from(created).expect("a FILETIME");
+                println!(
+                    "{:?} after the call began, {:?} before it returned, {} us after creation",
+                    time.at.saturating_duration_since(*before),
+                    after.saturating_duration_since(time.at),
+                    (time.filetime - created) / 10
+                );
+                assert!(time.at + SLACK >= *before && time.at <= *after + SLACK);
+                assert!(
+                    time.unix_ms().abs_diff(
+                        filetime_to_unix_ms(created.unsigned_abs()).expect("a time after 1970")
+                    ) <= 50
+                );
+            }
+            trace.stop().expect("stop own trace");
+        }
     }
 
     #[test]

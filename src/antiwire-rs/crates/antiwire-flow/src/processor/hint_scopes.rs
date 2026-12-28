@@ -13,9 +13,9 @@
 //! expired, and a long-lived connection is looked up again long after it
 //! opened; neither changes what the address was to the process.
 
-use std::net::IpAddr;
-
 use std::hash::Hasher;
+use std::net::IpAddr;
+use std::time::Instant;
 
 use netmetrics_core::{DnsHintAt, DnsHintMap, NearestHint, PROCESS_CLOCK_SKEW_MS};
 
@@ -23,8 +23,8 @@ use crate::process_resolver;
 
 /// How far after a connection opened a hint may be stamped and still count as
 /// covering its opening. A hint carries the time its answer was given and a
-/// connection the time its open event was logged; the two come from different
-/// clocks and code paths, and can disagree by a little.
+/// connection the time its open event was logged; both are on the system
+/// clock, but come from different code paths, and can disagree by a little.
 const OPEN_SLACK_MS: u64 = 250;
 
 /// A stable key for the executable at `path`, to tell whether two processes
@@ -70,14 +70,13 @@ const NEAREST: NearestHint = NearestHint {
 };
 
 /// When a connection opened, as far as naming it needs.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Opening {
-    /// When it opened, in Unix epoch milliseconds, on the clock its hints are stamped by.
+    /// When it opened, in Unix epoch milliseconds, as its hints are stamped.
     pub(crate) at_ms: u64,
-    /// When the tracker heard of it, in Unix epoch milliseconds on the system clock, which
-    /// also times the hints' arrivals: those from before it opened have all arrived within
-    /// `HINTS_ARRIVE_WITHIN_MS` of then.
-    pub(crate) heard_at: u64,
+    /// When the tracker heard of it. The hints from before it opened have all
+    /// arrived within `HINTS_ARRIVE_WITHIN` of then.
+    pub(crate) heard_at: Instant,
     /// When its process started, in Unix epoch milliseconds, or zero when
     /// unknown. Hints from before then belong to an earlier process that had
     /// the same PID.
@@ -85,12 +84,13 @@ pub(crate) struct Opening {
 }
 
 impl Opening {
-    /// An opening at `at_ms` by a process whose start time is unknown.
+    /// An opening at `at_ms`, heard of at once, by a process whose start time
+    /// is unknown.
     #[cfg(test)]
     pub(crate) fn at(at_ms: u64) -> Self {
         Self {
             at_ms,
-            heard_at: at_ms,
+            heard_at: crate::test_support::instant_of(at_ms),
             process_started_ms: 0,
         }
     }

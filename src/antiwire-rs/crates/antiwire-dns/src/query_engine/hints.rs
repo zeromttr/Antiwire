@@ -100,7 +100,7 @@ where
         };
         // The client has the address from this moment and can connect at
         // once.
-        let answered_at_ms = unix_now_ms();
+        let answered_at_ms = netmetrics_core::unix_now_ms();
         // Finding its owner can take longer than that, so it is finished on
         // the attribution worker rather than holding up the answer. The
         // recorded owner can lag the query, a socket-table scan the reply
@@ -123,14 +123,4 @@ where
             job.hint.record(0);
         }
     }
-}
-
-/// The wall-clock time in Unix epoch milliseconds, zero for a clock set
-/// before the epoch.
-fn unix_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
 }
