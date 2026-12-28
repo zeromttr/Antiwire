@@ -319,7 +319,6 @@ fn response_round_trip_leaves_settings_unchanged() {
         siem_url: response.siem_url,
         siem_auth_token: response.siem_auth_token,
         siem_auth_header: response.siem_auth_header,
-        wazuh_transport: response.wazuh_transport,
         wazuh_file_path: response.wazuh_file_path,
         wazuh_manager_host: response.wazuh_manager_host,
         wazuh_manager_port: response.wazuh_manager_port,

@@ -15,7 +15,7 @@ use antiwire_store::{DaemonSetting, SecretBytes};
 macro_rules! copy_shared_settings {
     ($from:ident => $to:ident, counts through $count:ident) => {
         copy_shared_settings!(@copy $from $to $count;
-            siem_enabled, siem_url, siem_auth_header, wazuh_transport, wazuh_file_path,
+            siem_enabled, siem_url, siem_auth_header, wazuh_file_path,
             wazuh_manager_host, wazuh_protocol, siem_file_enabled, siem_syslog_enabled,
             siem_webhook_enabled, siem_send_allowed, siem_send_blocked, siem_send_new_app,
             siem_send_new_domain, siem_send_threats, ai_enabled, save_domain_lookups,
@@ -197,11 +197,5 @@ pub(crate) fn settings_merge_request(
         settings.update_check_interval_hours = request.update_check_interval_hours;
     }
     copy_shared_settings!(request => settings, counts through u32_to_i32);
-    // Keep legacy diagnostic transport in sync with sink flags.
-    if settings.siem_syslog_enabled && !settings.siem_file_enabled {
-        "syslog".clone_into(&mut settings.wazuh_transport);
-    } else if settings.siem_file_enabled {
-        "file".clone_into(&mut settings.wazuh_transport);
-    }
     settings
 }

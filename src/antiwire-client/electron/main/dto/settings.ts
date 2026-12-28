@@ -51,7 +51,6 @@ export const SETTINGS_FIELDS = {
   dohCustomUrl: 'string',
   dnsResolverEnabled: 'bool',
   dnsProtocol: 'string',
-  wazuhTransport: 'string',
   wazuhFilePath: 'string',
   wazuhManagerHost: 'string',
   wazuhManagerPort: 'u32',

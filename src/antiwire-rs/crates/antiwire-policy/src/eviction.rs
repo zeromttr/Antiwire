@@ -6,10 +6,8 @@ use crate::rule::{CountrySnapshot, RuleDirection, RuleSnapshot, TargetType, Verd
 
 /// Enforcement intent emitted by policy for the platform layer to apply.
 ///
-/// DNS user rules are name-only: they are never installed natively. [`RemoveDnsRule`]
-/// exists so an upgrade can tear down leftover `dr*` keys from older builds that
-/// still mapped domains into the host firewall. Daemon load also calls
-/// `remove_all_managed`, which clears the same namespace.
+/// DNS user rules are name-only: they are never installed natively, so no
+/// operation names one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnforcementOp {
     AddAppRule {
@@ -21,11 +19,6 @@ pub enum EnforcementOp {
     RemoveAppRule {
         rule_id: i32,
         app_path: String,
-    },
-    /// Teardown only. New DNS rules are not installed as native firewall rows.
-    RemoveDnsRule {
-        rule_id: i32,
-        domain: String,
     },
     AddIpRule {
         rule_id: i32,
@@ -119,7 +112,6 @@ impl EnforcementOp {
                 code: code.clone(),
             }),
             Self::RemoveAppRule { .. }
-            | Self::RemoveDnsRule { .. }
             | Self::RemoveIpRule { .. }
             | Self::RemoveCountryBlock { .. }
             | Self::AddDohBlock { .. }
@@ -133,7 +125,6 @@ impl EnforcementOp {
         match self {
             Self::AddAppRule { rule_id, .. }
             | Self::RemoveAppRule { rule_id, .. }
-            | Self::RemoveDnsRule { rule_id, .. }
             | Self::AddIpRule { rule_id, .. }
             | Self::RemoveIpRule { rule_id, .. }
             | Self::AddCountryBlock { rule_id, .. }
@@ -142,7 +133,9 @@ impl EnforcementOp {
         }
     }
 
-    /// Native firewall teardown for an app, IP, or leftover DNS rule.
+    /// Native firewall teardown for an app or IP rule.
+    ///
+    /// DNS snapshots return [`None`], as they do for [`Self::native_add`].
     #[must_use]
     pub fn native_remove(rule: &RuleSnapshot) -> Option<Self> {
         match rule.target_type {
@@ -154,10 +147,7 @@ impl EnforcementOp {
                 rule_id: rule.id,
                 ip: rule.target.clone(),
             }),
-            TargetType::Dns => Some(Self::RemoveDnsRule {
-                rule_id: rule.id,
-                domain: rule.target.clone(),
-            }),
+            TargetType::Dns => None,
         }
     }
 }

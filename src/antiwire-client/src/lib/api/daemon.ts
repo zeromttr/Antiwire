@@ -257,7 +257,6 @@ export interface SettingsDto {
   dohCustomUrl: string;
   dnsResolverEnabled: boolean;
   dnsProtocol: string;
-  wazuhTransport: string;
   wazuhFilePath: string;
   wazuhManagerHost: string;
   wazuhManagerPort: number;

@@ -162,7 +162,6 @@ export function createFixtures(now: number) {
     dohCustomUrl: '',
     dnsResolverEnabled: true,
     dnsProtocol: 'doh',
-    wazuhTransport: 'file',
     wazuhFilePath: '',
     wazuhManagerHost: '',
     wazuhManagerPort: 514,

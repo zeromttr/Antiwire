@@ -121,7 +121,8 @@ message SettingsRequest {
   string dns_protocol = 36; // "doh" or "doq"
 
   // ── SIEM sinks (file / syslog / webhook; independent under siem_enabled) ──
-  string wazuh_transport = 14;     // legacy diagnostic: "file" | "syslog"
+  reserved 14;                    // was wazuh_transport; the sink switches replaced it
+  reserved "wazuh_transport";
   string wazuh_file_path = 15;     // JSON event file the Wazuh agent tails (file sink)
   string wazuh_manager_host = 16;  // syslog host/IP
   uint32 wazuh_manager_port = 17;  // syslog port (default 514)
@@ -243,7 +244,8 @@ message SettingsResponse {
   string dns_protocol = 36; // "doh" or "doq"
 
   // ── SIEM sinks ──
-  string wazuh_transport = 14;
+  reserved 14;                    // was wazuh_transport
+  reserved "wazuh_transport";
   string wazuh_file_path = 15;
   string wazuh_manager_host = 16;
   uint32 wazuh_manager_port = 17;
@@ -480,9 +482,8 @@ message LogResponse {
   repeated TrafficEvent logs = 1;
   uint32 total_count = 2;
   uint32 blocked_count = 3;
-  uint32 unique_domain_count = 4;
-  reserved 5, 6;
-  reserved "bytes_sent_total", "bytes_received_total";
+  reserved 4, 5, 6;
+  reserved "unique_domain_count", "bytes_sent_total", "bytes_received_total";
 }
 
 message ApplicationLogSummaryRequest {

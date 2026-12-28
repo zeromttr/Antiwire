@@ -109,29 +109,8 @@ fn a_newer_database_is_refused_until_the_daemon_is_upgraded() {
 fn incremental_migrations_apply_once_and_stamp_versions() {
     let file = NamedTempFile::with_suffix(".libsql").expect("temp file");
     let db = crate::db::Db::open_local(file.path()).expect("open db");
-    let store = Store {
-        path: file.path().to_path_buf(),
-        db,
-        db_key: None,
-        dns_front: crate::dns_front::DnsFrontCache::new(),
-        decision_cache: crate::store::query::domain_decisions::DecisionCache::new(),
-        decision_write_lock: Mutex::new(()),
-        dns_write_lock: Mutex::new(()),
-        settings_write_lock: Mutex::new(()),
-        active_conns: Mutex::new(HashSet::new()),
-        #[cfg(test)]
-        dns_after_commit: Mutex::new(None),
-        dns_purge_at: Mutex::new(None),
-    };
-    store
-        .db
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY NOT NULL,
-                applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-            );",
-        )
-        .expect("migration ledger");
+    let store = Store::from_database(file.path(), db, None);
+    store.create_migration_ledger().expect("migration ledger");
 
     let steps: &[(i64, &str)] = &[
         (1, "CREATE TABLE incremental_test (value TEXT NOT NULL);"),
@@ -965,27 +944,10 @@ fn dns_bypass_blocking_starts_off_and_saves() {
 /// A database from before the newer settings existed gains them at their defaults.
 #[test]
 fn a_database_without_the_newer_settings_gains_their_defaults() {
-    let (_file, store) = temp_store();
-    for column in [
-        "windivert_enabled",
-        "dns_bypass_blocking_enabled",
-        "update_channel_version",
-        "update_check_interval_hours",
-    ] {
-        store
-            .db
-            .execute(
-                &format!("ALTER TABLE daemon_settings DROP COLUMN {column}"),
-                [],
-            )
-            .expect("drop the column");
-    }
-    store
-        .db
-        .execute("DELETE FROM schema_migrations WHERE version > 1", [])
-        .expect("forget the migration");
+    let file = NamedTempFile::with_suffix(".libsql").expect("temp file");
+    Store::create_at_schema(file.path(), 1).expect("older database");
 
-    store.migrate().expect("migrate");
+    let store = Store::open(file.path()).expect("migrate");
 
     let settings = store.get_settings().expect("settings");
     assert!(!settings.windivert_enabled);
@@ -1352,7 +1314,6 @@ fn connection_log_batch_insert_and_paginated_query() {
 
     assert_eq!(page.total_count, 2);
     assert_eq!(page.blocked_count, 1);
-    assert_eq!(page.unique_domain_count, 1);
     assert_eq!(page.logs.len(), 1);
     assert_eq!(page.logs[0].action_taken, "BLOCKED");
 

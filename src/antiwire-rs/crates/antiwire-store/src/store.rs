@@ -46,6 +46,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         6,
         include_str!("../migrations/006_update_check_interval.sql"),
     ),
+    (
+        7,
+        include_str!("../migrations/007_drop_wazuh_transport.sql"),
+    ),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.
@@ -195,12 +199,7 @@ impl Store {
     /// was consolidated and cannot be upgraded incrementally, and a database
     /// newer than this build must not be opened by older code.
     fn migrate(&self) -> Result<()> {
-        self.db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY NOT NULL,
-                applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-            );",
-        )?;
+        self.create_migration_ledger()?;
 
         let baseline = MIGRATIONS[0].0;
         let latest = latest_migration_version();
@@ -222,6 +221,26 @@ impl Store {
         }
 
         self.apply_new_migrations(MIGRATIONS)
+    }
+
+    fn create_migration_ledger(&self) -> Result<()> {
+        self.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY NOT NULL,
+                applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );",
+        )
+    }
+
+    /// Creates at `path` the database of a build whose newest migration was
+    /// `version`, for tests of opening an older one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn create_at_schema(path: impl AsRef<Path>, version: i64) -> Result<()> {
+        let path = path.as_ref();
+        let store = Self::from_database(path, Db::open_local(path)?, None);
+        store.create_migration_ledger()?;
+        let known = MIGRATIONS.partition_point(|&(migration, _)| migration <= version);
+        store.apply_new_migrations(&MIGRATIONS[..known])
     }
 
     /// Applies every entry newer than the stamped version, oldest first.

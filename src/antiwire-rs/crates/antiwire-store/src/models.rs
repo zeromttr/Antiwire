@@ -126,7 +126,6 @@ pub struct ConnectionLog {
 pub struct DaemonSetting {
     pub id: i32,
     pub siem_enabled: bool,
-    pub wazuh_transport: String,
     pub wazuh_file_path: String,
     pub wazuh_manager_host: String,
     pub wazuh_manager_port: i32,
@@ -230,10 +229,6 @@ pub struct DaemonSetting {
     pub oui_database_last_updated: OffsetDateTime,
     pub geoip_database_last_updated: OffsetDateTime,
     pub updated_at: OffsetDateTime,
-}
-
-fn default_wazuh_transport() -> String {
-    "file".to_owned()
 }
 
 fn default_wazuh_port() -> i32 {
@@ -387,7 +382,6 @@ impl Default for DaemonSetting {
         Self {
             id: 1,
             siem_enabled: false,
-            wazuh_transport: default_wazuh_transport(),
             wazuh_file_path: String::new(),
             wazuh_manager_host: String::new(),
             wazuh_manager_port: default_wazuh_port(),
@@ -787,7 +781,6 @@ pub struct ConnectionLogPage {
     pub logs: Vec<ConnectionLog>,
     pub total_count: u64,
     pub blocked_count: u64,
-    pub unique_domain_count: u64,
 }
 
 /// Country counts across every retained connection record, independent of paging.

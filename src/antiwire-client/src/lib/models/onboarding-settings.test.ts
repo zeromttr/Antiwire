@@ -49,7 +49,6 @@ const settings: SettingsDto = {
   dohCustomUrl: '',
   dnsResolverEnabled: true,
   dnsProtocol: 'doh',
-  wazuhTransport: '',
   wazuhFilePath: '',
   wazuhManagerHost: '',
   wazuhManagerPort: 0,

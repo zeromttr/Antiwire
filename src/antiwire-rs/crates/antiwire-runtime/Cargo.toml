@@ -37,7 +37,7 @@ antiwire-geo = { workspace = true, features = ["embedded-oui"] }
 
 [dev-dependencies]
 antiwire-enforce = { workspace = true, features = ["test-support"] }
-rusqlite = { workspace = true }
+antiwire-store = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true }
 tempfile = { workspace = true }
 time = { workspace = true }

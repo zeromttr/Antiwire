@@ -85,7 +85,6 @@ macro_rules! settings_columns {
 
 settings_columns! {
     siem_enabled: plain,
-    wazuh_transport: plain,
     wazuh_file_path: plain,
     wazuh_manager_host: plain,
     wazuh_manager_port: plain,

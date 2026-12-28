@@ -18,11 +18,6 @@ impl DataPaths {
         self.root.join("antiwire.libsql")
     }
 
-    /// Legacy rusqlite database path used for one-time migration.
-    pub fn legacy_database(&self) -> PathBuf {
-        self.root.join("antiwire.db")
-    }
-
     pub fn db_key(&self) -> PathBuf {
         self.root.join("db.key")
     }
@@ -103,12 +98,7 @@ impl DataPaths {
             PathBuf::from(name)
         };
 
-        vec![
-            database.clone(),
-            sidecar("-wal"),
-            sidecar("-shm"),
-            self.legacy_database(),
-        ]
+        vec![database.clone(), sidecar("-wal"), sidecar("-shm")]
     }
 
     pub fn geoip_dir(&self) -> PathBuf {
@@ -161,7 +151,6 @@ mod tests {
                 "antiwire.libsql",
                 "antiwire.libsql-wal",
                 "antiwire.libsql-shm",
-                "antiwire.db",
             ]
         );
     }

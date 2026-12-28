@@ -241,23 +241,11 @@ mod tests {
         store.get_settings().expect("settings").update_channel
     }
 
-    /// A database written by a daemon from before the running version was
-    /// recorded: schema 2, on the stable channel.
-    fn schema_2_database(path: &std::path::Path) {
-        drop(Store::open(path).expect("create"));
-        let db = rusqlite::Connection::open(path).expect("open raw");
-        db.execute_batch(
-            "ALTER TABLE daemon_settings DROP COLUMN update_channel_version;
-             ALTER TABLE daemon_settings DROP COLUMN update_check_interval_hours;
-             DELETE FROM schema_migrations WHERE version > 2;",
-        )
-        .expect("downgrade to schema 2");
-    }
-
     #[test]
     fn a_beta_installed_over_stable_adopts_beta_and_keeps_a_later_opt_out() {
         let file = tempfile::NamedTempFile::with_suffix(".libsql").expect("temp file");
-        schema_2_database(file.path());
+        // From before the running version was recorded, on the stable channel.
+        Store::create_at_schema(file.path(), 2).expect("older database");
         let beta = version("0.1.2-beta.5");
 
         // The first start of the beta upgrades the schema and moves to beta.

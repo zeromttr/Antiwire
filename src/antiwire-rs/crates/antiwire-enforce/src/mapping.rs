@@ -16,7 +16,6 @@ pub(crate) fn removal_key(op: &EnforcementOp) -> Result<Option<String>, EnforceE
             Some(ip_rule_key(*rule_id, network(ip)?))
         }
         EnforcementOp::RemoveAppRule { rule_id, .. } => Some(app_rule_key(*rule_id)),
-        EnforcementOp::RemoveDnsRule { rule_id, .. } => Some(dns_rule_key(*rule_id)),
         _ => None,
     })
 }
@@ -58,7 +57,6 @@ pub(crate) fn apply_op(
         | EnforcementOp::RemoveCountryBlock { .. }
         | EnforcementOp::RemoveIpRule { .. }
         | EnforcementOp::RemoveAppRule { .. }
-        | EnforcementOp::RemoveDnsRule { .. }
         | EnforcementOp::RemoveDohBlocks => Ok(Vec::new()),
     }
 }
@@ -172,10 +170,6 @@ fn ip_rule_key(rule_id: i32, net: IpNet) -> String {
 
 fn app_rule_key(rule_id: i32) -> String {
     format!("ar{rule_id:05}")
-}
-
-fn dns_rule_key(rule_id: i32) -> String {
-    format!("dr{rule_id:05}")
 }
 
 /// Key prefix of every `DoH` block rule.
@@ -568,16 +562,6 @@ mod tests {
                 netmetrics::dns_divert::EXEMPT_SOCKET_MARK
             )));
         }
-    }
-
-    #[test]
-    fn leftover_dns_remove_uses_stable_dr_key() {
-        let keys = removal_key(&EnforcementOp::RemoveDnsRule {
-            rule_id: 13,
-            domain: "example.test".to_owned(),
-        })
-        .expect("dns remove key");
-        assert_eq!(keys.as_deref(), Some("dr00013"));
     }
 
     #[test]

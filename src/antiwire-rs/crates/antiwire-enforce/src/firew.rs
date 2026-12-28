@@ -810,15 +810,10 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A rule on a domain has no firewall rule, but removing it still asks for its key to go.
     #[test]
     fn a_removal_from_a_firewall_that_is_not_started_has_nothing_to_do() {
         let mut filter = unopened_filter();
         for op in [
-            EnforcementOp::RemoveDnsRule {
-                rule_id: 3,
-                domain: "blocked.test".to_owned(),
-            },
             EnforcementOp::RemoveIpRule {
                 rule_id: 4,
                 ip: "203.0.113.4".to_owned(),

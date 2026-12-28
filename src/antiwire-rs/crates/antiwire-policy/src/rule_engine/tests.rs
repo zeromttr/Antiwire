@@ -144,10 +144,10 @@ fn removing_duplicate_dns_rule_restores_previous_rule() {
         Some(Verdict::Allow)
     );
 
-    assert!(matches!(
-        engine.remove_rule(&second).as_slice(),
-        [EnforcementOp::RemoveDnsRule { rule_id: 2, .. }]
-    ));
+    assert!(
+        engine.remove_rule(&second).is_empty(),
+        "a domain rule has no firewall rule to take out"
+    );
 
     assert_eq!(
         engine.evaluate_domain("duplicate.test"),

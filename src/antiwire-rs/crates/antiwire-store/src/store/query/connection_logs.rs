@@ -286,8 +286,7 @@ impl Store {
 
         let stats_sql = format!(
             "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN LOWER(action_taken) IN ('blocked', 'block') THEN 1 ELSE 0 END), 0),
-                    COUNT(DISTINCT NULLIF(dst_domain, ''))
+                    COALESCE(SUM(CASE WHEN LOWER(action_taken) IN ('blocked', 'block') THEN 1 ELSE 0 END), 0)
              FROM connection_logs WHERE {where_clause}"
         );
 
@@ -303,24 +302,19 @@ impl Store {
              WHERE id IN (SELECT id FROM page)
              ORDER BY {order_clause}"
         );
-        let ((total_count, blocked_count, unique_domain_count), mut logs) =
-            self.db.read_snapshot(|tx| {
-                let counts =
-                    tx.prepare_cached(&stats_sql)?
-                        .query_row(params_from_iter(&params), |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, i64>(2)?,
-                            ))
-                        })?;
-                let mut statement = tx.prepare_cached(&page_sql)?;
-                params.extend([Value::from(limit), Value::from(offset)]);
-                let logs = statement
-                    .query_map(params_from_iter(&params), map_connection_log)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok((counts, logs))
-            })?;
+        let ((total_count, blocked_count), mut logs) = self.db.read_snapshot(|tx| {
+            let counts = tx
+                .prepare_cached(&stats_sql)?
+                .query_row(params_from_iter(&params), |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })?;
+            let mut statement = tx.prepare_cached(&page_sql)?;
+            params.extend([Value::from(limit), Value::from(offset)]);
+            let logs = statement
+                .query_map(params_from_iter(&params), map_connection_log)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((counts, logs))
+        })?;
 
         // Overlay session liveness: a row is active only when it is unclosed,
         // carries a real triple, and that triple saw a non-close write in this
@@ -346,7 +340,6 @@ impl Store {
             logs,
             total_count: u64::try_from(total_count).unwrap_or(u64::MAX),
             blocked_count: u64::try_from(blocked_count).unwrap_or(u64::MAX),
-            unique_domain_count: u64::try_from(unique_domain_count).unwrap_or(u64::MAX),
         })
     }
 

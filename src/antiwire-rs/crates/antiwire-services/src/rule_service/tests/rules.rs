@@ -61,17 +61,13 @@ fn a_failed_install_undoes_the_saved_row_and_the_engine() {
 }
 
 #[test]
-fn a_domain_rule_stays_in_the_engine_but_its_removal_drops_leftover_keys() {
+fn a_domain_rule_stays_in_the_engine_and_never_reaches_the_firewall() {
     let h = harness();
 
     let saved = h
         .service
         .add_rule(&rule(TargetType::Dns, "blocked.test", Verdict::Block))
         .expect("dns rule");
-    assert!(
-        h.firewall.applied().is_empty(),
-        "domain rules must not become native firewall ops"
-    );
     assert_eq!(
         h.engine.read().evaluate_domain("blocked.test"),
         Some(Verdict::Block)
@@ -83,11 +79,8 @@ fn a_domain_rule_stays_in_the_engine_but_its_removal_drops_leftover_keys() {
             .expect("remove")
     );
     assert!(
-        matches!(
-            h.firewall.applied().as_slice(),
-            [EnforcementOp::RemoveDnsRule { domain, .. }] if domain == "blocked.test"
-        ),
-        "deleting a domain rule must still drop leftover native dr* keys"
+        h.firewall.applied().is_empty(),
+        "domain rules must not become native firewall ops"
     );
     assert_eq!(h.engine.read().evaluate_domain("blocked.test"), None);
 }
