@@ -16,30 +16,15 @@ Each flow is a local-host 5-tuple (`tcp`/`udp`, local address/port, remote addre
 | Owner | The process that opened the flow, given at its open, and again whenever it is known better |
 | Byte deltas | Incremental sent/received counts for that flow |
 | Process | PID, executable path, name, and OS start time, on an owner or asked for by PID and time |
-| DNS hints | Best-effort `query → answers` with TTL, keyed by PID when possible |
+| DNS answers | Best-effort `query → answers` with TTL, and the process that asked when it is known |
 
 Addresses are reported in one form on every platform (`FlowKey::canonical`). Linux holds the addresses of an IPv6 socket that carries IPv4 as IPv4-mapped IPv6 (`::ffff:a.b.c.d`); such a flow is reported under its IPv4 addresses, so loopback filtering applies to it and one peer has one address. macOS marks such a socket as IPv4 in its socket table (`insi_vflag`), and it is listed there under its IPv4 addresses too. Loopback filtering leaves out every flow that stays on the host (`FlowKey::stays_on_host`): one with a loopback address at either end, and one from an address to itself, whose two sockets are both on this host and share one key. A socket bound to `::` that exchanges IPv4 datagrams is reported as bound to `0.0.0.0`. Socket-table and endpoint-owner lookups accept either form. A socket bound to `::` owns an IPv4 endpoint on its port when no IPv4 socket does, on every platform, because it receives IPv4 unless it set `IPV6_V6ONLY` and the socket-owner snapshot does not record which sockets did.
 
-`Bytes` events are incremental, and the collector keeps no totals: a consumer that wants a flow's total adds up its `Bytes` events. DNS-to-flow attribution is best effort and left to the consumer: with `dns_hints` on, which is the default, the collector publishes each answer as a `DnsResolvedWithMetadata` event, naming the process that asked when it is known, and keeps none itself. Feed the events to a `DnsHintMap` to name flows.
-
-A `DnsHintMap` retains up to ten distinct domains per PID/IP pair, with an
-independent TTL for each name. Repeating a name refreshes it; an eleventh name
-evicts the least recently recorded candidate. The configured capacity still
-limits PID/IP pairs. `DnsHintMap::name_at` answers for one process and a window
-of time: `Live` for the one name valid in it, `Ambiguous` for several, including
-still-valid names discarded by the ten-name cap, `Retained` for a single name
-kept past its expiry, and `None` otherwise. It reads only that process's hints.
-`DnsHintMap::nearest_at` picks, among ambiguous names, the one asked for just
-before the window, when it leads the others by enough. Its times are `Instant`s,
-which setting the system clock does not change. On Linux and macOS an `Instant`
-leaves out the time the host sleeps, and a TTL does not: pass every time through
-`counting_sleep` first, as Antiwire does, so that an answer from before a sleep
-expires when it should.
+`Bytes` events are incremental, and the collector keeps no totals: a consumer that wants a flow's total adds up its `Bytes` events. With `dns_hints` on, which is the default, the collector publishes each DNS answer as a `DnsResolvedWithMetadata` event, naming the process that asked when it is known, and keeps none itself: record them in a `DnsHints` to [name flows](#what-a-connection-was-opened-to).
 
 Point-in-time helpers that do not use the event stream:
 
 - `active_connection_count()` — established TCP connections on the host (`ESTABLISHED` or `CLOSE-WAIT`), by one rule on every platform; never listeners, handshakes or UDP sockets
-- `counting_sleep(at)` — a moment on a clock that counts the time the host sleeps, for a `DnsHintMap`: `at` moved on by the sleeps before it on Linux and macOS, and `at` itself on Windows, whose `Instant` counts them
 - `process_executable(pid)` (Linux) — the path of the program a process runs, read from `/proc/<pid>/exe` as the collector reads it: without the ` (deleted)` the kernel appends once the file was unlinked, which only the program itself, found at that path, keeps
 - `is_system_resolver(executable)` (Linux) — whether the program at that path is a system resolver, one of the programs and directories `crates/netmetrics/src/collector/system_resolver.rs` lists, which sends DNS for the processes that ask it: the test the collector uses to name such a sender's DNS `Unknown(ViaSystemResolver)`
 
@@ -241,7 +226,7 @@ let owner = owners.at(1234, std::time::Instant::now());
 # Ok::<(), netmetrics::MetricsError>(())
 ```
 
-`at(pid, at)` gives the process that had the PID at that moment, and `start_of(owner, seen)` when an owner's process started. The record outlives a stop of the collector, and its processes begin empty at each start of its source.
+`at(pid, at)` gives the process that had the PID at that moment. The record outlives a stop of the collector, and its processes begin empty at each start of its source.
 
 `asker(name, sender, at, for_itself)` says which process asked a DNS question a server was sent, for a server whose clients mostly reach it through the system's resolver. `sender` is what `ClientSocket` (below) found, and the DNS queries the collector heard of around `at` tell who asked that sender. The `Asker` holds the process, the resolver that sent the question for it if there was one, and `by_query`: whether a query named the process. While none did, one reported late still can, so ask again a moment later; on Windows, `request_dns_event_flush()` brings the reports forward.
 
@@ -269,6 +254,26 @@ let owner = lookup.finish();
 ```
 
 `owner` never blocks. `TableUse::WhereCheap` leaves the tables unread off Windows, where a read walks every process's open files. A client whose DNS the divert sent to the server is looked up by its own address, not the one the divert gave it. For a request that came over TCP, give the lookup the accepted connection's `TcpConnection` with `on_connection`: an owner found once then names the connection's later requests at once.
+
+### What a connection was opened to
+
+A flow has an address, and the DNS answers its process was given say which name the address stood for. Naming is best effort, and the consumer says what to name: it records the answers, those of `DnsResolvedWithMetadata` events and any its own DNS server gives, and asks for the flows it wants named:
+
+```rust,no_run
+use netmetrics::{DnsHints, HintedName, Owners};
+# fn example(owners: &Owners, client: &netmetrics::Owner, flow: &netmetrics::FlowMeta, remote: std::net::IpAddr) {
+let mut hints = DnsHints::new();
+let now = std::time::Instant::now();
+let program = Some("/usr/bin/curl");
+hints.record(client, program, "example.com", &[remote], now, 60_000);
+let opener = owners.opener(&flow.owner, program, flow.opened);
+if let HintedName::Process(name) = hints.name(&opener, remote) {
+    println!("the process asked for {name} and connected to it");
+}
+# }
+```
+
+A connection is judged as of its opening, however late it is asked about, so a name does not change because its answer has expired since. An answer names the connections of the process it was given to, then those of other processes of the same `program`, and one given to nobody known names any connection (`Shared`), which is a guess. An answer is kept for half an hour after its TTL, since programs reuse addresses from caches of their own (`RetainedProcess`, `RetainedProgram`). A process that was given several names for the address is told by the one it asked for just before connecting (`Likeliest`), and otherwise not at all (`Ambiguous`). Answers an earlier process with the same PID was given do not count. A TTL also runs while the host sleeps, and setting the clock does not move it.
 
 ## Accounting limits
 

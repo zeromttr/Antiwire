@@ -77,6 +77,17 @@ pub fn timestamp_of(unix_ms: u64) -> Timestamp {
     }
 }
 
+/// The opening at `at`, heard of at once, of a connection of `pid`, which runs `program`
+/// and whose start time is unknown.
+#[cfg(test)]
+pub(crate) fn opening(pid: u32, program: Option<&str>, at: Instant) -> crate::processor::Opening {
+    let opened = Timestamp { at, unix_ms: 0 };
+    crate::processor::Opening {
+        opener: netmetrics::Owners::new().opener(&owner(pid, None), program, opened),
+        heard_at: at,
+    }
+}
+
 /// A PID no process can have on any OS: a multiple of four, as Windows PIDs are, above
 /// Windows' handle-table range, Linux's 4 194 304 and macOS's 99 999. What a test seeded
 /// for it is all that names it.

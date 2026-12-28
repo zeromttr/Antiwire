@@ -26,10 +26,6 @@ impl<S: FlowStore> FlowTracker<S> {
         self.flush();
     }
 
-    pub(crate) fn flow_pid_for_test(&self, key: &FlowKey) -> Option<u32> {
-        self.active.lock().get(key).map(|flow| flow.owner.pid)
-    }
-
     /// Says the tracker heard of the flow at `key` long enough ago that its row is no
     /// longer put off for an owner.
     pub(crate) fn expire_unknown_grace_for_test(&self, key: &FlowKey) {

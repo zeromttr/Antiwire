@@ -71,15 +71,12 @@ impl<S: FlowStore> FlowTracker<S> {
         let mut published_before: Option<(usize, Arc<TrafficEvent>)> = None;
         for (key, flow) in flows {
             let mut log = Self::build_connection_log(&key, &flow);
-            let FlowOwner {
-                pid, app_id, app, ..
-            } = &flow.owner;
-            let request = flow.name_lookup.request(*pid, *app_id, opening(&flow));
+            let FlowOwner { opener, app, .. } = &flow.owner;
+            let request = flow.name_lookup.request(opening(&flow));
             // What a lookup made on this pass said of its answer, if one was made.
             let looked_up = self.processor.enrich_connection_log_with_geo(
                 crate::processor::EnrichContext {
                     key: &key,
-                    flow_pid: *pid,
                     app,
                     request,
                     geo_resolved: flow.geo.is_some(),
@@ -102,7 +99,7 @@ impl<S: FlowStore> FlowTracker<S> {
                 });
             }
             if let Some(naming) = looked_up {
-                live.name_lookup.made(*pid, *app_id, naming);
+                live.name_lookup.made(*opener, naming);
             }
             if !row_changed {
                 live.byte_saves.note_put_off();
@@ -121,7 +118,7 @@ impl<S: FlowStore> FlowTracker<S> {
             live.persisted_sent = flow.bytes_sent;
             live.persisted_received = flow.bytes_received;
             live.db_row_created = true;
-            live.persisted_app_id = *app_id;
+            live.persisted_app_id = flow.owner.app_id;
             live.persisted_domain = log.dst_domain.clone();
             drop(active);
             // Enrichment uses lifetime totals to distinguish transferred traffic
@@ -160,9 +157,7 @@ impl<S: FlowStore> FlowTracker<S> {
         let mut log = Self::build_connection_log(&key, flow);
         log.is_close = true;
 
-        let FlowOwner {
-            pid, app_id, app, ..
-        } = &flow.owner;
+        let app = &flow.owner.app;
         // The last log for the row: look once more unless the name is final. Evidence that
         // arrived since the last flush has been noticed by nothing yet, and no later flush
         // will find this flow to tell.
@@ -170,11 +165,10 @@ impl<S: FlowStore> FlowTracker<S> {
         if let Some(arrived) = self.processor.evidence_not_yet_taken(key.remote_addr) {
             name_lookup.note_evidence(arrived);
         }
-        let request = name_lookup.closing_request(*pid, *app_id, opening(flow), Instant::now());
+        let request = name_lookup.closing_request(opening(flow), Instant::now());
         let naming = self.processor.enrich_connection_log_with_geo(
             crate::processor::EnrichContext {
                 key: &key,
-                flow_pid: *pid,
                 app,
                 request,
                 geo_resolved: flow.geo.is_some(),
@@ -183,7 +177,7 @@ impl<S: FlowStore> FlowTracker<S> {
         );
         self.processor.publish_closed_flow(app, &log);
         self.processor
-            .await_final_name(*pid, key.remote_addr, app, opening(flow), naming, &log);
+            .await_final_name(key.remote_addr, app, opening(flow), naming, &log);
 
         // The close is a change of its own.
         set_to_unwritten(&mut log, flow, true);
@@ -258,7 +252,7 @@ fn flow_may_need_active_persist(flow: &ActiveFlow, bytes_due: bool) -> bool {
     bytes_due
         || !flow.db_row_created
         || owner_changed(flow)
-        || flow.name_lookup.due(flow.owner.pid, flow.owner.app_id)
+        || flow.name_lookup.due(flow.owner.opener)
 }
 
 /// Whether the row of `flow` is put off: nothing names its owner yet, and the tracker
@@ -267,12 +261,10 @@ pub(super) fn should_defer_unknown_persist(flow: &ActiveFlow) -> bool {
     flow.owner.app.is_unknown() && flow.heard_at.elapsed() < UNOWNED_FLOW_WRITE_DELAY
 }
 
-/// When `flow` opened, when the tracker heard of it, and when its process started, for
-/// judging the hints that name it.
+/// Who opened `flow`, and when the tracker heard of it, for judging the hints that name it.
 fn opening(flow: &ActiveFlow) -> crate::processor::Opening {
     crate::processor::Opening {
-        at: flow.opened.at,
+        opener: flow.owner.opener,
         heard_at: flow.heard_at,
-        process_started: flow.owner.process_started,
     }
 }

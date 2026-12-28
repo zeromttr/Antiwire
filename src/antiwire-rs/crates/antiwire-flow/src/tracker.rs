@@ -8,6 +8,7 @@ use antiwire_store::RemoteName;
 use antiwire_tuning::FLOW_BYTE_SAVE_INTERVAL;
 #[cfg(test)]
 use antiwire_tuning::UNOWNED_FLOW_WRITE_DELAY;
+use netmetrics::Opener;
 #[cfg(test)]
 use netmetrics_core::{ByteDelta, DegradeReason, FlowEvent, FlowMeta, Protocol};
 use netmetrics_core::{FlowKey, Timestamp};
@@ -108,8 +109,7 @@ struct ActiveFlow {
     geo: Option<CachedGeo>,
     name_lookup: NameLookup,
     traffic_template: Option<Arc<antiwire_events::TrafficEvent>>,
-    /// When the backend saw the flow open, with its instant as DNS hints are stamped
-    /// ([`netmetrics::counting_sleep`]).
+    /// When the backend saw the flow open.
     opened: Timestamp,
     /// Set once the backend reports the flow's connection no longer established
     /// (`FlowEvent::Finishing`). The flow is then no longer one of its
@@ -134,9 +134,8 @@ impl ActiveFlow {
 /// Who netmet says owns a flow, and the application that is filed under.
 #[derive(Debug, Clone)]
 struct FlowOwner {
-    pid: u32,
-    /// When the process started, on the clock of [`ActiveFlow::opened`], where known.
-    process_started: Option<Instant>,
+    /// The owner as the flow's opener, for naming where the flow goes.
+    opener: Opener,
     app_id: i32,
     app: AppIdentity,
 }
@@ -155,9 +154,9 @@ struct FlowOwner {
 /// that is not final, and a final name is left alone whatever arrives.
 #[derive(Debug, Clone, Default)]
 struct NameLookup {
-    /// The PID and application the last lookup was made for, and what it said
-    /// of its answer; `None` before the first.
-    last: Option<((u32, i32), Naming)>,
+    /// Whom the last lookup was made for, and what it said of its answer;
+    /// `None` before the first.
+    last: Option<(Opener, Naming)>,
     /// When the first DNS evidence that could change the answer arrived, of
     /// what has been noticed since that lookup.
     evidence_at: Option<Instant>,
@@ -174,23 +173,23 @@ impl NameLookup {
     }
 
     /// What the last lookup said of its answer, unless it was made for
-    /// another owner than `pid` and `app_id`, or there was none.
-    fn naming_for(&self, pid: u32, app_id: i32) -> Option<Naming> {
+    /// another than `opener`, or there was none.
+    fn naming_for(&self, opener: Opener) -> Option<Naming> {
         self.last
-            .filter(|(owner, _)| *owner == (pid, app_id))
+            .filter(|(last, _)| *last == opener)
             .map(|(_, naming)| naming)
     }
 
-    /// Whether a lookup for a flow of `pid` and `app_id` could find more than
-    /// the last one did.
-    fn due(&self, pid: u32, app_id: i32) -> bool {
-        self.naming_for(pid, app_id).is_none() || self.evidence_at.is_some()
+    /// Whether a lookup for a flow of `opener` could find more than the last
+    /// one did.
+    fn due(&self, opener: Opener) -> bool {
+        self.naming_for(opener).is_none() || self.evidence_at.is_some()
     }
 
-    /// What to ask of the name of a flow of `pid` and `app_id`, opened at
-    /// `opening`, as its row is written.
-    fn request(&self, pid: u32, app_id: i32, opening: Opening) -> NameRequest {
-        let Some(naming) = self.naming_for(pid, app_id) else {
+    /// What to ask of the name of a flow opened at `opening`, as its row is
+    /// written.
+    fn request(&self, opening: Opening) -> NameRequest {
+        let Some(naming) = self.naming_for(opening.opener) else {
             // The name, if there is one, was judged for another owner.
             return NameRequest::replacing(opening);
         };
@@ -206,14 +205,8 @@ impl NameLookup {
     /// [`Self::request`] for a flow that closes at `now`. Its row is not
     /// written again, so the name is looked up once more whether or not
     /// evidence has been noticed, unless it is final.
-    fn closing_request(
-        &self,
-        pid: u32,
-        app_id: i32,
-        opening: Opening,
-        now: Instant,
-    ) -> NameRequest {
-        let Some(naming) = self.naming_for(pid, app_id) else {
+    fn closing_request(&self, opening: Opening, now: Instant) -> NameRequest {
+        let Some(naming) = self.naming_for(opening.opener) else {
             return NameRequest::replacing(opening);
         };
         let noticed = self.evidence_at.unwrap_or(now);
@@ -226,10 +219,10 @@ impl NameLookup {
         }
     }
 
-    /// A lookup for a flow of `pid` and `app_id` was made, said `naming` of
-    /// its answer, and the answer was kept.
-    fn made(&mut self, pid: u32, app_id: i32, naming: Naming) {
-        self.last = Some(((pid, app_id), naming));
+    /// A lookup for a flow of `opener` was made, said `naming` of its answer,
+    /// and the answer was kept.
+    fn made(&mut self, opener: Opener, naming: Naming) {
+        self.last = Some((opener, naming));
         self.evidence_at = None;
     }
 }

@@ -11,6 +11,7 @@ mod client_socket;
 mod collector;
 mod config;
 pub mod dns_divert;
+mod dns_hints;
 mod owner_cache;
 mod owners;
 pub mod windivert;
@@ -39,6 +40,7 @@ pub use collector::journal::{
 pub use collector::system_resolver::is_system_resolver;
 pub use collector::{Collector, FlowConsumer};
 pub use config::CollectorBuilder;
+pub use dns_hints::{DnsHints, HintedName, Opener};
 /// One accepted TCP connection, whose owner is remembered once found. Make one for each
 /// connection a server accepts, from the addresses of its client and of the server.
 pub use netmetrics_core::endpoint_owner::TcpConnection;
@@ -50,5 +52,4 @@ pub use netmetrics_core::{
 pub use netmetrics_linux::process_executable;
 #[cfg(target_os = "macos")]
 pub use netmetrics_macos::PfReference;
-pub use netmetrics_sys::counting_sleep;
 pub use owners::{Asker, Owners};

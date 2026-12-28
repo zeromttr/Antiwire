@@ -11,7 +11,7 @@ use antiwire_platform::SiemExporter;
 use antiwire_policy::{AppIdentity, DomainBlockSource, FIREWALL_RULE_LABEL, RuleEngine, Verdict};
 use antiwire_store::{NewConnectionLog, Store};
 use arc_swap::ArcSwap;
-use netmetrics::Owners;
+use netmetrics::{DnsHints, Opener, Owners};
 use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, Owner, Protocol, WINDOWS_SYSTEM_PID};
 use parking_lot::{Mutex, RwLock};
 use time::OffsetDateTime;
@@ -27,13 +27,10 @@ use crate::timestamps::unix_secs;
 mod closed_names;
 mod dns_hints;
 mod domain_names;
-mod hint_scopes;
 mod newly_named;
 mod system_attribution;
 
 use closed_names::ClosedNames;
-use hint_scopes::HintScopes;
-pub(crate) use hint_scopes::Opening;
 pub(crate) use newly_named::NewlyNamed;
 
 /// How far the answer of one name lookup can be relied on.
@@ -68,6 +65,16 @@ impl Naming {
     pub(crate) fn open_at(self, at: Instant) -> bool {
         !self.lasting || self.provisional_at(at)
     }
+}
+
+/// A connection's opening, as far as naming it needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Opening {
+    /// Who opened it, and when.
+    pub(crate) opener: Opener,
+    /// When the tracker heard of it. The hints from before it opened have all
+    /// arrived within `HINTS_ARRIVE_WITHIN` of then.
+    pub(crate) heard_at: Instant,
 }
 
 /// What is asked of a connection's name as its row is written.
@@ -115,7 +122,7 @@ pub struct FlowProcessor {
     traffic_hub: TrafficStreamingHub,
     alerts: AlertPublisher,
     siem: SiemExporter,
-    dns_hints: RwLock<HintScopes>,
+    dns_hints: RwLock<DnsHints>,
     sightings: DomainSightings,
     /// Inferred-to-confirmed domain upgrades performed by enrichment.
     domain_upgrades: AtomicU64,
@@ -132,7 +139,6 @@ pub struct FlowProcessor {
 #[derive(Clone, Copy)]
 pub(crate) struct EnrichContext<'a> {
     pub(crate) key: &'a FlowKey,
-    pub(crate) flow_pid: u32,
     pub(crate) app: &'a AppIdentity,
     pub(crate) request: NameRequest,
     pub(crate) geo_resolved: bool,
@@ -163,7 +169,7 @@ impl FlowProcessor {
             traffic_hub,
             alerts,
             siem,
-            dns_hints: RwLock::new(HintScopes::new()),
+            dns_hints: RwLock::new(DnsHints::new()),
             domain_upgrades: AtomicU64::new(0),
             domain_stats: DomainLookupStats::default(),
             closed_names: Mutex::new(ClosedNames::default()),
@@ -267,7 +273,6 @@ impl FlowProcessor {
     pub(crate) fn enrich_connection_log(
         &self,
         key: &FlowKey,
-        flow_pid: u32,
         app_path: &str,
         app_name: &str,
         request: NameRequest,
@@ -276,7 +281,6 @@ impl FlowProcessor {
         self.enrich_connection_log_with_geo(
             EnrichContext {
                 key,
-                flow_pid,
                 app: &AppIdentity::program(app_path, app_name),
                 request,
                 geo_resolved: false,
@@ -292,7 +296,6 @@ impl FlowProcessor {
     ) -> Option<Naming> {
         let EnrichContext {
             key,
-            flow_pid,
             app,
             request,
             geo_resolved,
@@ -300,7 +303,7 @@ impl FlowProcessor {
         let naming = match request {
             NameRequest::Keep => None,
             NameRequest::Judge { opening, replaces } => {
-                Some(self.name_log(key, flow_pid, app, opening, replaces, log))
+                Some(self.name_log(key, opening, replaces, log))
             }
         };
 

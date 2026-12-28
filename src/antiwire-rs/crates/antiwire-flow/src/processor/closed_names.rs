@@ -18,13 +18,11 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use antiwire_events::TrafficEvent;
-use antiwire_policy::AppIdentity;
+use antiwire_policy::{AppIdentity, AppKind};
 use antiwire_store::{DomainEvidence, NewConnectionLog, RemoteName};
 use netmetrics_core::canonicalize_ip;
 
-use super::hint_scopes::Opening;
-use super::hint_scopes::executable_key;
-use super::{FlowProcessor, Naming, NewlyNamed};
+use super::{FlowProcessor, Naming, NewlyNamed, Opening};
 
 /// How long a closed connection whose name is not final is held.
 const LATE_NAME_WINDOW: Duration = Duration::from_secs(10);
@@ -40,7 +38,6 @@ impl FlowProcessor {
     /// application, for the record republished when the name changes.
     pub(crate) fn await_final_name(
         &self,
-        pid: u32,
         remote: IpAddr,
         app: &AppIdentity,
         opening: Opening,
@@ -52,7 +49,7 @@ impl FlowProcessor {
             return;
         };
         // Without a process no hint is the connection's own.
-        if pid == 0 {
+        if app.kind == AppKind::NoOwner {
             return;
         }
         let mut closed = self.closed_names.lock();
@@ -64,8 +61,6 @@ impl FlowProcessor {
         closed.hold(
             canonicalize_ip(remote),
             ClosedName {
-                pid,
-                executable: app.executable().map_or(0, executable_key),
                 opening,
                 id: log.id,
                 written: log.dst_domain.clone(),
@@ -112,7 +107,7 @@ impl FlowProcessor {
             return None;
         }
         let replaces = row.naming.provisional_at(arrived);
-        let judged = self.name_connection(row.pid, row.executable, &remote, row.opening);
+        let judged = self.name_connection(&remote, row.opening);
         let confirmed = judged.domain.evidence() == DomainEvidence::Confirmed;
         // Evidence from after a connection closed says little about it, so
         // once the name is complete only a confirmation changes it.
@@ -142,11 +137,7 @@ impl FlowProcessor {
 /// A closed connection whose name could still change.
 #[derive(Debug)]
 struct ClosedName {
-    /// The connection's process.
-    pid: u32,
-    /// [`executable_key`] of the connection's application.
-    executable: u64,
-    /// When the connection opened, which is when its name is judged.
+    /// Who opened the connection, and when, which is when its name is judged.
     opening: Opening,
     /// The connection's row ([`NewConnectionLog::id`]).
     id: i64,
@@ -268,9 +259,7 @@ mod tests {
     /// `complete_at`.
     fn confirmed_until(complete_at: Instant, closed_at: Instant) -> ClosedName {
         ClosedName {
-            pid: 1234,
-            executable: 0,
-            opening: Opening::at(Instant::now()),
+            opening: crate::test_support::opening(1234, None, Instant::now()),
             id: 7,
             written: RemoteName::confirmed("earlier.example"),
             naming: Naming {

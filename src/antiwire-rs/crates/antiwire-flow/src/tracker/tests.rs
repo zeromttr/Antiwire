@@ -121,7 +121,6 @@ fn an_ownerless_open_does_not_block_a_later_owner() {
     assert!(app_id > 0);
     assert_eq!(app_path, vpn_path);
     assert_eq!(app_name, vpn_name);
-    assert_eq!(tracker.flow_pid_for_test(&key), Some(pid));
 }
 
 fn system_tracker(store: &Arc<Store>) -> FlowTracker<HistoryWriter> {
@@ -1727,29 +1726,29 @@ fn a_flow_takes_the_owner_netmet_changes_it_to() {
     let owner_of = |key| {
         let active = tracker.active.lock();
         let flow = active.get(key).expect("flow");
-        let started = flow.owner.process_started.expect("start");
-        (
-            flow.owner.app.path.clone(),
-            flow.opened.at.duration_since(started).as_secs(),
-        )
+        (flow.owner.app.path.clone(), flow.owner.opener)
     };
     let opened = Timestamp::now();
+    let owned_by = |owner: &Owner, path: &str| {
+        let owners = tracker.processor.owners();
+        (path.to_owned(), owners.opener(owner, Some(path), opened))
+    };
     let started = |seconds: u64| opened.unix_ms - seconds * 1_000;
-    let earlier = FlowMeta {
-        owner: program(pid, CLOSE_HEAL_PATH, "earlier.exe", started(2)),
+    let earlier = program(pid, CLOSE_HEAL_PATH, "earlier.exe", started(2));
+    let meta = FlowMeta {
+        owner: earlier.clone(),
         opened,
     };
-    tracker.handle_event(&FlowEvent::Opened(key, earlier));
-    assert_eq!(owner_of(&key), (CLOSE_HEAL_PATH.to_owned(), 2));
+    tracker.handle_event(&FlowEvent::Opened(key, meta));
+    assert_eq!(owner_of(&key), owned_by(&earlier, CLOSE_HEAL_PATH));
 
     let later = program(pid, UPGRADE_PATH, "later.exe", started(1));
-    tracker.handle_event(&FlowEvent::OwnerChanged(key, later));
-    assert_eq!(owner_of(&key), (UPGRADE_PATH.to_owned(), 1));
+    tracker.handle_event(&FlowEvent::OwnerChanged(key, later.clone()));
+    assert_eq!(owner_of(&key), owned_by(&later, UPGRADE_PATH));
 
     // Of a key that is not open, nothing can change.
     let closed = key.reverse();
-    let owner = program(pid, UPGRADE_PATH, "later.exe", started(1));
-    tracker.handle_event(&FlowEvent::OwnerChanged(closed, owner));
+    tracker.handle_event(&FlowEvent::OwnerChanged(closed, later));
     assert_eq!(tracker.tracked_flow_count(), 1);
 }
 
@@ -2690,7 +2689,7 @@ fn closing_after_an_active_flush_does_not_double_count() {
 
 /// An opening heard of just now, for the tests of [`NameLookup`].
 fn named_opening() -> Opening {
-    Opening::at(Instant::now())
+    test_support::opening(7, Some(BROWSER_PATH), Instant::now())
 }
 
 /// `ms` milliseconds after `opening` was heard of.
@@ -2709,36 +2708,42 @@ fn naming(opening: Opening, lasting: bool) -> Naming {
 
 #[test]
 fn a_name_lookup_is_due_only_for_new_evidence_or_a_new_owner() {
-    let opening = named_opening();
+    let at = Instant::now();
+    let opening = test_support::opening(7, Some(BROWSER_PATH), at);
+    let other_process = test_support::opening(8, Some(BROWSER_PATH), at);
+    let other_program = test_support::opening(7, Some(UPGRADE_PATH), at);
     let mut lookup = NameLookup::default();
-    assert!(lookup.due(7, 3), "a flow that was never looked up is due");
-    assert_eq!(
-        lookup.request(7, 3, opening),
-        NameRequest::replacing(opening)
-    );
-    lookup.made(7, 3, naming(opening, false));
-    assert!(!lookup.due(7, 3));
-    assert_eq!(lookup.request(7, 3, opening), NameRequest::Keep);
     assert!(
-        lookup.due(8, 3),
+        lookup.due(opening.opener),
+        "a flow that was never looked up is due"
+    );
+    assert_eq!(lookup.request(opening), NameRequest::replacing(opening));
+    lookup.made(opening.opener, naming(opening, false));
+    assert!(!lookup.due(opening.opener));
+    assert_eq!(lookup.request(opening), NameRequest::Keep);
+    assert!(
+        lookup.due(other_process.opener),
         "another process may have hints of its own"
     );
-    assert!(lookup.due(7, 4), "so may another application");
+    assert!(
+        lookup.due(other_program.opener),
+        "so may another application"
+    );
     assert_eq!(
-        lookup.request(8, 3, opening),
-        NameRequest::replacing(opening),
+        lookup.request(other_process),
+        NameRequest::replacing(other_process),
         "the name was judged for another owner"
     );
 
     lookup.note_evidence(after(opening, 8_000));
-    assert!(lookup.due(7, 3));
+    assert!(lookup.due(opening.opener));
     assert_eq!(
-        lookup.request(7, 3, opening),
+        lookup.request(opening),
         NameRequest::adding(opening),
         "evidence from after the answer was complete can only strengthen it"
     );
-    lookup.made(7, 3, naming(opening, false));
-    assert!(!lookup.due(7, 3));
+    lookup.made(opening.opener, naming(opening, false));
+    assert!(!lookup.due(opening.opener));
 }
 
 /// The regression this guards: a confirmed name was final from the lookup
@@ -2748,44 +2753,47 @@ fn a_name_lookup_is_due_only_for_new_evidence_or_a_new_owner() {
 fn evidence_noticed_while_a_name_is_provisional_replaces_it() {
     let opening = named_opening();
     let mut lookup = NameLookup::default();
-    lookup.made(7, 3, naming(opening, true));
+    lookup.made(opening.opener, naming(opening, true));
     lookup.note_evidence(after(opening, 4_999));
-    assert!(lookup.due(7, 3), "a confirmed name is not final yet");
-    assert_eq!(
-        lookup.request(7, 3, opening),
-        NameRequest::replacing(opening)
+    assert!(
+        lookup.due(opening.opener),
+        "a confirmed name is not final yet"
     );
+    assert_eq!(lookup.request(opening), NameRequest::replacing(opening));
     // What was noticed first decides, however late the lookup is made.
     lookup.note_evidence(after(opening, 59_000));
-    assert_eq!(
-        lookup.request(7, 3, opening),
-        NameRequest::replacing(opening)
-    );
+    assert_eq!(lookup.request(opening), NameRequest::replacing(opening));
 }
 
 #[test]
 fn a_final_name_is_not_looked_up_again_for_new_evidence() {
     let opening = named_opening();
+    let other_process = test_support::opening(8, Some(BROWSER_PATH), opening.heard_at);
     let mut lookup = NameLookup::default();
-    lookup.made(7, 3, naming(opening, true));
+    lookup.made(opening.opener, naming(opening, true));
     lookup.note_evidence(after(opening, 5_000));
-    assert!(!lookup.due(7, 3), "more evidence cannot change it");
-    assert_eq!(lookup.request(7, 3, opening), NameRequest::Keep);
     assert!(
-        lookup.due(8, 3),
+        !lookup.due(opening.opener),
+        "more evidence cannot change it"
+    );
+    assert_eq!(lookup.request(opening), NameRequest::Keep);
+    assert!(
+        lookup.due(other_process.opener),
         "but it was final for that process, and another has its own hints"
     );
-    lookup.made(8, 3, naming(opening, false));
+    lookup.made(other_process.opener, naming(opening, false));
     lookup.note_evidence(after(opening, 5_000));
-    assert!(lookup.due(8, 3), "a new owner's name is open again");
+    assert!(
+        lookup.due(other_process.opener),
+        "a new owner's name is open again"
+    );
 }
 
 #[test]
 fn a_closing_flow_is_looked_up_once_more_unless_its_name_is_final() {
     let opening = named_opening();
-    let request = |lookup: &NameLookup, after_ms| {
-        lookup.closing_request(7, 3, opening, after(opening, after_ms))
-    };
+    let request =
+        |lookup: &NameLookup, after_ms| lookup.closing_request(opening, after(opening, after_ms));
     let mut lookup = NameLookup::default();
     assert_eq!(
         request(&lookup, 8_000),
@@ -2793,7 +2801,7 @@ fn a_closing_flow_is_looked_up_once_more_unless_its_name_is_final() {
         "never looked up"
     );
 
-    lookup.made(7, 3, naming(opening, false));
+    lookup.made(opening.opener, naming(opening, false));
     assert_eq!(
         request(&lookup, 8_000),
         NameRequest::adding(opening),
@@ -2805,7 +2813,7 @@ fn a_closing_flow_is_looked_up_once_more_unless_its_name_is_final() {
         "closed while its name was provisional"
     );
 
-    lookup.made(7, 3, naming(opening, true));
+    lookup.made(opening.opener, naming(opening, true));
     assert_eq!(request(&lookup, 8_000), NameRequest::Keep);
     assert_eq!(request(&lookup, 4_000), NameRequest::replacing(opening));
     lookup.note_evidence(after(opening, 4_000));
@@ -2820,8 +2828,7 @@ fn active_flow() -> ActiveFlow {
     ActiveFlow {
         row: 1,
         owner: FlowOwner {
-            pid: 0,
-            process_started: None,
+            opener: test_support::opening(0, None, Instant::now()).opener,
             app_id: 0,
             app: AppIdentity::unidentified(),
         },

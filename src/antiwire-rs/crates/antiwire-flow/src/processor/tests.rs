@@ -1,31 +1,41 @@
 use super::*;
 use crate::history::FlowStore;
-use crate::processor::hint_scopes::executable_key;
 use crate::system_services;
 use crate::test_support;
 use crate::test_support::{
-    dhcp_key, dhcp_server_key, instant_of, owner, program, test_processor, timestamp_of, user_app,
+    dhcp_key, dhcp_server_key, instant_of, opening, owner, program, test_processor, timestamp_of,
+    user_app,
 };
 use crate::timestamps::unix_ms;
 use antiwire_policy::{AppIdentity, RuleDirection, RuleSnapshot, TargetType, normalize_rule};
 use antiwire_store::test_support::remote_name;
 use antiwire_store::{DnsCacheEntry, RemoteName, Store};
+use netmetrics::HintedName;
 use netmetrics_core::test_support::{at, moment};
-use netmetrics_core::{DnsHintAt, Protocol, Timestamp};
+use netmetrics_core::{Protocol, Timestamp};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
-/// The opening of the connection `log` describes, by a process whose start
-/// time is unknown.
-fn opening_of(log: &NewConnectionLog) -> Opening {
-    Opening::at(instant_of(unix_ms(log.timestamp)))
+impl FlowProcessor {
+    /// The name of `ip` for a connection `pid` opens now.
+    fn lookup_domain(&self, pid: u32, ip: &IpAddr) -> String {
+        self.name_connection(ip, opening(pid, None, Instant::now()))
+            .domain
+            .to_string()
+    }
+}
+
+/// The opening of the connection `log` describes, by `pid`, which runs
+/// `program` and whose start time is unknown.
+fn opening_of(log: &NewConnectionLog, pid: u32, program: Option<&str>) -> Opening {
+    opening(pid, program, instant_of(unix_ms(log.timestamp)))
 }
 
 /// What a lookup made as the connection `log` describes closed says of a
 /// name it could not confirm.
 fn unconfirmed(log: &NewConnectionLog) -> Naming {
     Naming {
-        complete_at: domain_names::complete_at(opening_of(log)),
+        complete_at: domain_names::complete_at(opening_of(log, 1234, None)),
         lasting: false,
     }
 }
@@ -83,10 +93,16 @@ fn ran(
     }
 }
 
-/// The key of the executable a hint given to `pid` at `at` is shared with.
-fn hint_executable(processor: &FlowProcessor, pid: u32, at: Instant) -> u64 {
-    let client = processor.owners().at(pid, at);
-    processor.hint_process(&client).executable
+/// Gives `pid` an answer at `at`, and says for which program's other processes it names the
+/// connections, of those the tests run.
+fn hint_shared_with(processor: &FlowProcessor, pid: u32, at: Instant) -> Option<&'static str> {
+    let address = IpAddr::from([198, 51, 100, 200]);
+    processor.record_stub_hint(pid, "asked.example", &[address], 60_000, at);
+    let hints = processor.dns_hints.read();
+    [BROWSER, EDITOR, user_app().0].into_iter().find(|program| {
+        let sibling = opening(4321, Some(program), at).opener;
+        hints.name(&sibling, address) == HintedName::Program("asked.example")
+    })
 }
 
 #[tokio::test]
@@ -184,10 +200,9 @@ async fn publishes_traffic_event_on_closed_flow() {
 
     processor.enrich_connection_log(
         &key,
-        0,
         r"C:\apps\test.exe",
         "test.exe",
-        NameRequest::adding(opening_of(&log)),
+        NameRequest::adding(opening_of(&log, 0, Some(r"C:\apps\test.exe"))),
         &mut log,
     );
     let app = AppIdentity::program(r"C:\apps\test.exe", "test.exe");
@@ -225,10 +240,9 @@ fn dns_resolution_updates_cache_for_enrichment() {
     // Query with matching PID 1234 gets process-scoped resolution without "(inferred)"
     processor.enrich_connection_log(
         &key,
-        1234,
         "app.exe",
         "app.exe",
-        NameRequest::adding(opening_of(&log)),
+        NameRequest::adding(opening_of(&log, 1234, None)),
         &mut log,
     );
     assert_eq!(log.dst_domain.to_string(), "example.com");
@@ -473,14 +487,11 @@ fn dns_hint_uses_native_ttl_and_observation_time() {
     });
 
     let hints = processor.dns_hints.read();
-    let hints = hints.processes();
+    let name_at = |ms| hints.name(&opening(1234, None, at(ms)).opener, key.remote_addr);
+    assert_eq!(name_at(1_050), HintedName::Process("short.example"));
     assert_eq!(
-        hints.name_at(1234, key.remote_addr, at(1_050), at(1_050), None),
-        DnsHintAt::Live("short.example")
-    );
-    assert_eq!(
-        hints.name_at(1234, key.remote_addr, at(1_051), at(1_051), None),
-        DnsHintAt::Retained("short.example"),
+        name_at(1_051),
+        HintedName::RetainedProcess("short.example"),
         "the answer's own lifetime ended, so the name is only a kept one"
     );
 }
@@ -532,10 +543,9 @@ fn global_dns_cache_fallback_labels_as_inferred() {
     // Enrich with no in-memory hint hit; falls back to SQLite cache labeled as inferred
     processor.enrich_connection_log(
         &key,
-        9999,
         "app.exe",
         "app.exe",
-        NameRequest::adding(opening_of(&log)),
+        NameRequest::adding(opening_of(&log, 9999, None)),
         &mut log,
     );
     assert_eq!(log.dst_domain.to_string(), "inferred.example (inferred)");
@@ -564,10 +574,9 @@ fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
 
     processor.enrich_connection_log(
         &key,
-        1234,
         "app.exe",
         "app.exe",
-        NameRequest::adding(opening_of(&log)),
+        NameRequest::adding(opening_of(&log, 1234, None)),
         &mut log,
     );
 
@@ -584,10 +593,9 @@ fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
     };
     processor.enrich_connection_log(
         &key,
-        1234,
         "app.exe",
         "app.exe",
-        NameRequest::adding(opening_of(&zero_bytes_log)),
+        NameRequest::adding(opening_of(&zero_bytes_log, 1234, None)),
         &mut zero_bytes_log,
     );
     assert_eq!(zero_bytes_log.action_taken, "BLOCKED");
@@ -731,14 +739,7 @@ async fn a_connection_an_outbound_rule_blocks_is_recorded_and_reported_as_blocke
             ..test_support::test_log(&key)
         };
 
-        processor.enrich_connection_log(
-            &key,
-            1234,
-            &path,
-            "blocked.exe",
-            NameRequest::Keep,
-            &mut log,
-        );
+        processor.enrich_connection_log(&key, &path, "blocked.exe", NameRequest::Keep, &mut log);
         processor.publish_closed_flow(&AppIdentity::program(path.as_str(), "blocked.exe"), &log);
 
         let (action, label) = if blocked {
@@ -1079,9 +1080,9 @@ const EDITOR: &str = "/apps/editor/editor.exe";
 /// the executable themselves.
 fn hint_from(processor: &FlowProcessor, pid: u32, executable: &str, query: &str, ip: IpAddr) {
     processor.record_dns_resolution(query, &[ip]);
-    processor.dns_hints.write().insert(
-        pid,
-        executable_key(executable),
+    processor.dns_hints.write().record(
+        &owner(pid, None),
+        Some(executable),
         query,
         &[ip],
         Instant::now(),
@@ -1117,10 +1118,9 @@ fn a_name_another_process_of_the_same_executable_asked_for_is_confirmed() {
     let mut sibling = closed_log(&key, BROWSER, "");
     processor.enrich_connection_log(
         &key,
-        1234,
         BROWSER,
         "browser.exe",
-        NameRequest::adding(opening_of(&sibling)),
+        NameRequest::adding(opening_of(&sibling, 1234, Some(BROWSER))),
         &mut sibling,
     );
     assert_eq!(sibling.dst_domain.to_string(), "site.example");
@@ -1128,10 +1128,9 @@ fn a_name_another_process_of_the_same_executable_asked_for_is_confirmed() {
     let mut stranger = closed_log(&key, r"C:\apps\other.exe", "");
     processor.enrich_connection_log(
         &key,
-        1235,
         r"C:\apps\other.exe",
         "other.exe",
-        NameRequest::adding(opening_of(&stranger)),
+        NameRequest::adding(opening_of(&stranger, 1235, Some(r"C:\apps\other.exe"))),
         &mut stranger,
     );
     assert_eq!(
@@ -1156,10 +1155,9 @@ fn a_late_hint_from_a_sibling_process_confirms_a_closed_row() {
         .insert_connection_logs(std::slice::from_ref(&log))
         .expect("write the closed row");
     processor.await_final_name(
-        1234,
         key.remote_addr,
         &AppIdentity::program(BROWSER, "browser.exe"),
-        opening_of(&log),
+        opening_of(&log, 1234, Some(BROWSER)),
         Some(unconfirmed(&log)),
         &log,
     );
@@ -1197,10 +1195,9 @@ fn closed_connections_held_for_a_name_are_bounded_however_few_addresses_they_sha
         let mut log = closed_log(&key, BROWSER, "site.example (inferred)");
         log.id = i64::try_from(index + 1).expect("a small count");
         processor.await_final_name(
-            1234,
             key.remote_addr,
             &AppIdentity::program(BROWSER, "browser.exe"),
-            opening_of(&log),
+            opening_of(&log, 1234, Some(BROWSER)),
             Some(unconfirmed(&log)),
             &log,
         );
@@ -1212,10 +1209,10 @@ fn closed_connections_held_for_a_name_are_bounded_however_few_addresses_they_sha
     );
 }
 
-/// A hint is shared with the executable its process runs, which has to be the
-/// same key a connection from that executable is looked up under.
+/// A hint is shared with the other processes of the program its process runs, as their
+/// connections name it.
 #[test]
-fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
+fn a_hint_is_shared_with_the_program_its_process_runs() {
     let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_101;
@@ -1223,20 +1220,16 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
     let (executable, name) = user_app();
     ran(&processor, pid, (executable, name), now_ms - 10_000, None);
 
-    let connection = processor.resolve_app(&test_support::program(
-        pid,
-        executable,
-        name,
-        now_ms - 10_000,
-    ));
-    let shared_with = hint_executable(&processor, pid, instant_of(now_ms));
-
-    assert_ne!(shared_with, 0, "a running process has an image");
-    assert_eq!(shared_with, executable_key(&connection.app.path));
+    let connection = processor.resolve_app(&program(pid, executable, name, now_ms - 10_000));
+    assert_eq!(connection.app.path, executable);
     assert_eq!(
-        hint_executable(&processor, u32::MAX - 7, instant_of(now_ms)),
-        0,
+        hint_shared_with(&processor, u32::MAX - 7, instant_of(now_ms)),
+        None,
         "a process that cannot be found shares its hints with no application"
+    );
+    assert_eq!(
+        hint_shared_with(&processor, pid, instant_of(now_ms)),
+        Some(executable)
     );
 }
 
@@ -1257,10 +1250,7 @@ fn dns_answers_are_the_evidence() {
 
     assert_eq!(processor.lookup_domain(pid, &address), "asked.test");
 
-    assert_eq!(
-        hint_executable(&processor, pid, now.at),
-        executable_key(BROWSER)
-    );
+    assert_eq!(hint_shared_with(&processor, pid, now.at), Some(BROWSER));
 }
 
 /// Only Windows can say what a service host runs, and the collector must not
@@ -1312,12 +1302,12 @@ fn a_late_answer_to_an_earlier_holder_of_the_pid_does_not_name_its_successor() {
     ran(&processor, pid, browser, now_ms - 10_000, None);
 
     assert_eq!(
-        hint_executable(&processor, pid, instant_of(now_ms - 18_000)),
-        executable_key(EDITOR)
+        hint_shared_with(&processor, pid, instant_of(now_ms - 18_000)),
+        Some(EDITOR)
     );
     assert_eq!(
-        hint_executable(&processor, pid, instant_of(now_ms - 1_000)),
-        executable_key(BROWSER),
+        hint_shared_with(&processor, pid, instant_of(now_ms - 1_000)),
+        Some(BROWSER),
         "the browser has the PID now"
     );
 }
@@ -1343,10 +1333,9 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
     let mut log = closed_log(&key, "app.exe", "");
     processor.enrich_connection_log(
         &key,
-        1234,
         "app.exe",
         "app.exe",
-        NameRequest::adding(opening_of(&log)),
+        NameRequest::adding(opening_of(&log, 1234, None)),
         &mut log,
     );
     assert_eq!(log.dst_domain.to_string(), "cached.example");
@@ -1355,13 +1344,13 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
     // The same address for a process that started after the hint was
     // recorded: an earlier process had its PID, and the hint is not its own.
     let mut reused = closed_log(&key, "app.exe", "");
+    let started = program(1234, "app.exe", "app.exe", now_ms - 60_000);
     let opening = Opening {
-        process_started: Some(instant_of(now_ms - 60_000)),
-        ..opening_of(&reused)
+        opener: processor.owners().opener(&started, None, Timestamp::now()),
+        heard_at: Instant::now(),
     };
     processor.enrich_connection_log(
         &key,
-        1234,
         "app.exe",
         "app.exe",
         NameRequest::adding(opening),
@@ -1394,10 +1383,9 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
     let mut log = closed_log(&key, "app.exe", "");
     processor.enrich_connection_log(
         &key,
-        1234,
         "app.exe",
         "app.exe",
-        NameRequest::adding(Opening::at(instant_of(now_ms))),
+        NameRequest::adding(opening(1234, None, instant_of(now_ms))),
         &mut log,
     );
     assert_eq!(
@@ -1413,10 +1401,9 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
     let mut reused = closed_log(&key, "app.exe", "");
     processor.enrich_connection_log(
         &key,
-        1235,
         "app.exe",
         "app.exe",
-        NameRequest::adding(Opening::at(instant_of(now_ms))),
+        NameRequest::adding(opening(1235, None, instant_of(now_ms))),
         &mut reused,
     );
     assert_eq!(reused.dst_domain.to_string(), "");
@@ -1453,11 +1440,10 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
     // The name, and whether evidence arriving now could still change it.
     let name = |pid: u32, opened_at| {
         let mut log = closed_log(&key, "app.exe", "");
-        let opening = Opening::at(instant_of(opened_at));
+        let opening = opening(pid, None, instant_of(opened_at));
         let naming = processor
             .enrich_connection_log(
                 &key,
-                pid,
                 "app.exe",
                 "app.exe",
                 NameRequest::adding(opening),
@@ -1535,10 +1521,9 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
         let mut log = closed_log(&key, "app.exe", written);
         processor.enrich_connection_log(
             &key,
-            pid,
             "app.exe",
             "app.exe",
-            request(Opening::at(instant_of(now_ms))),
+            request(opening(pid, None, instant_of(now_ms))),
             &mut log,
         );
         log.dst_domain.to_string()
@@ -1612,7 +1597,7 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let mut log = closed_log(&key, "app.exe", "");
-    let (opening, opened_ms) = (opening_of(&log), unix_ms(log.timestamp));
+    let (opening, opened_ms) = (opening_of(&log, 1234, None), unix_ms(log.timestamp));
     let hint = |query: &str, answered_at_ms| {
         processor.record_stub_hint(
             1234,
@@ -1626,7 +1611,6 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
 
     let naming = processor.enrich_connection_log(
         &key,
-        1234,
         "app.exe",
         "app.exe",
         NameRequest::replacing(opening),
@@ -1637,7 +1621,6 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
         .insert_connection_logs(std::slice::from_ref(&log))
         .expect("write the closed row");
     processor.await_final_name(
-        1234,
         key.remote_addr,
         &AppIdentity::program("app.exe", "app.exe"),
         opening,
@@ -1679,7 +1662,7 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
     let key = sample_key();
     let now_ms = netmetrics_core::unix_now_ms();
     // Opened a minute ago: nothing from before then is still on its way.
-    let opening = Opening::at(instant_of(now_ms - 60_000));
+    let opening = opening(1234, None, instant_of(now_ms - 60_000));
     let complete = |lasting| {
         Some(Naming {
             complete_at: domain_names::complete_at(opening),
@@ -1689,7 +1672,6 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
 
     let confirmed = closed_log(&key, "app.exe", "final.example");
     processor.await_final_name(
-        1234,
         key.remote_addr,
         &AppIdentity::program("app.exe", "app.exe"),
         opening,
@@ -1697,7 +1679,6 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
         &confirmed,
     );
     processor.await_final_name(
-        1234,
         key.remote_addr,
         &AppIdentity::program("app.exe", "app.exe"),
         opening,
@@ -1712,7 +1693,6 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
         .insert_connection_logs(std::slice::from_ref(&inferred))
         .expect("write the closed row");
     processor.await_final_name(
-        1234,
         key.remote_addr,
         &AppIdentity::program("app.exe", "app.exe"),
         opening,
@@ -1787,10 +1767,9 @@ fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
     let mut log = closed_log(&key, "app.exe", "");
     processor.enrich_connection_log(
         &key,
-        1234,
         "app.exe",
         "app.exe",
-        NameRequest::adding(Opening::at(instant_of(opened_at))),
+        NameRequest::adding(opening(1234, None, instant_of(opened_at))),
         &mut log,
     );
     assert_eq!(log.dst_domain.to_string(), "opened-with.example");
@@ -1815,8 +1794,8 @@ fn a_hint_from_a_process_that_has_exited_is_still_keyed_by_its_executable() {
         Some(started_at + 1_000),
     );
     assert_eq!(
-        hint_executable(&processor, pid, instant_of(started_at + 500)),
-        executable_key(BROWSER)
+        hint_shared_with(&processor, pid, instant_of(started_at + 500)),
+        Some(BROWSER)
     );
 }
 
@@ -1843,10 +1822,9 @@ fn a_connection_is_named_by_the_hints_that_stood_when_it_opened() {
 
     // Opened ten minutes ago, one second after the first answer.
     let mut log = closed_log(&key, "app.exe", "");
-    let opening = Opening::at(instant_of(now_ms - 599_000));
+    let opening = opening(1234, None, instant_of(now_ms - 599_000));
     processor.enrich_connection_log(
         &key,
-        1234,
         "app.exe",
         "app.exe",
         NameRequest::adding(opening),
@@ -1880,10 +1858,9 @@ async fn a_late_confirmed_row_is_published_again_with_its_name() {
         .expect("write the closed row");
 
     processor.await_final_name(
-        1234,
         key.remote_addr,
         &AppIdentity::program("app.exe", "app.exe"),
-        opening_of(&log),
+        opening_of(&log, 1234, None),
         Some(unconfirmed(&log)),
         &log,
     );
@@ -1946,8 +1923,8 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         instant_of(now_ms - 9_000),
     );
     assert_eq!(
-        hint_executable(&processor, pid, instant_of(now_ms - 9_000)),
-        executable_key(BROWSER)
+        hint_shared_with(&processor, pid, instant_of(now_ms - 9_000)),
+        Some(BROWSER)
     );
 
     // An answer the editor was given arrives late.
@@ -1959,13 +1936,13 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         instant_of(now_ms - 18_000),
     );
     assert_eq!(
-        hint_executable(&processor, pid, instant_of(now_ms - 18_000)),
-        executable_key(EDITOR),
+        hint_shared_with(&processor, pid, instant_of(now_ms - 18_000)),
+        Some(EDITOR),
         "the editor had the PID when that answer was given"
     );
     assert_eq!(
-        hint_executable(&processor, pid, instant_of(now_ms - 9_000)),
-        executable_key(BROWSER),
+        hint_shared_with(&processor, pid, instant_of(now_ms - 9_000)),
+        Some(BROWSER),
         "and the browser's answers are still its own"
     );
 
@@ -1973,10 +1950,9 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
     let mut log = closed_log(&key, BROWSER, "");
     processor.enrich_connection_log(
         &key,
-        4321,
         BROWSER,
         "browser.exe",
-        NameRequest::adding(Opening::at(instant_of(now_ms - 8_000))),
+        NameRequest::adding(opening(4321, Some(BROWSER), instant_of(now_ms - 8_000))),
         &mut log,
     );
     assert_eq!(
@@ -2000,13 +1976,12 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
         let key = sample_key();
         // Opened a minute ago: nothing from before then is still on its way.
         let opened_ms = netmetrics_core::unix_now_ms() - 60_000;
-        let opening = Opening::at(instant_of(opened_ms));
+        let opening = opening(1234, None, instant_of(opened_ms));
         let log = closed_log(&key, "app.exe", "guess.example (inferred)");
         store
             .insert_connection_logs(std::slice::from_ref(&log))
             .expect("write the closed row");
         processor.await_final_name(
-            1234,
             key.remote_addr,
             &AppIdentity::program("app.exe", "app.exe"),
             opening,
@@ -2060,7 +2035,8 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
 fn a_hint_from_pid_four_is_system_only_on_windows() {
     let (_dir, _, _, _, processor) = system_test_fixture();
     let four = processor.owners().at(4, Instant::now());
-    let owner = processor.hint_process(&four).owner;
+    let identity = processor.app_resolver.processes().identity_of(&four);
+    let owner = dns_hints::hint_owner(&four, &identity);
     assert_eq!(
         owner == crate::domain_stats::HintOwner::System,
         cfg!(windows)

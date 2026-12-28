@@ -1,13 +1,13 @@
 use crate::dns_parse::canonicalize_ip;
 use std::collections::{BTreeSet, HashMap};
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-type DnsKey = (u32, IpAddr);
-type Expiration = (Instant, u64, DnsKey);
+type Expiration<K> = (Instant, u64, (K, IpAddr));
 const MAX_DOMAINS_PER_KEY: usize = 10;
 
-/// What a hint map says an address was for one process around a point in time.
+/// What a hint map says an address was for one holder around a point in time.
 ///
 /// Returned by [`DnsHintMap::name_at`], which also uses hints kept past their
 /// expiry.
@@ -38,7 +38,8 @@ pub struct NearestHint {
 
 /// Capacity-bounded, TTL-aware DNS attribution cache.
 ///
-/// Retains up to ten distinct domains per `(pid, address)`, each with its own
+/// Hints are kept by who holds them: `K` is a process, or whatever else answers are given
+/// to. Retains up to ten distinct domains per holder and address, each with its own
 /// expiry. A repeated name refreshes that candidate; an eleventh distinct name
 /// evicts the least recently recorded candidate.
 ///
@@ -47,19 +48,19 @@ pub struct NearestHint {
 ///
 /// Every moment is an [`Instant`], so setting the system clock changes no answer. On Linux
 /// and macOS that clock stands still while the host sleeps, and the TTL of an answer does
-/// not: `netmetrics::counting_sleep` gives a moment that counts the sleep, and every moment
-/// given to one map is to be of the same kind.
+/// not: `netmetrics_sys::counting_sleep` gives a moment that counts the sleep, and every
+/// moment given to one map is to be of the same kind.
 #[derive(Debug)]
-pub struct DnsHintMap {
-    entries: HashMap<DnsKey, Vec<DnsEntry>>,
-    expirations: BTreeSet<Expiration>,
+pub struct DnsHintMap<K> {
+    entries: HashMap<(K, IpAddr), Vec<DnsEntry>>,
+    expirations: BTreeSet<Expiration<K>>,
     generation: u64,
     max_entries: usize,
     /// How long a candidate is kept after it expires.
     retention: Duration,
 }
 
-/// A name resolved for a PID and remote address, or the marker for the names the
+/// A name resolved for a holder and remote address, or the marker for the names the
 /// per-key cap discarded.
 #[derive(Debug)]
 struct DnsEntry {
@@ -92,8 +93,8 @@ impl DnsEntry {
     }
 }
 
-impl DnsHintMap {
-    /// Creates a DNS hint cache limited to `max_entries` PID/address pairs
+impl<K: Copy + Eq + Hash + Ord> DnsHintMap<K> {
+    /// Creates a DNS hint cache limited to `max_entries` holder/address pairs
     /// that keeps each hint for `retention` after it expires.
     ///
     /// A process goes on using an address after the answer that gave it has
@@ -114,9 +115,9 @@ impl DnsHintMap {
         }
     }
 
-    /// Associates every answer, given at `now`, with a normalized query until the TTL
-    /// expires.
-    pub fn insert<I>(&mut self, pid: u32, query: &str, answers: I, now: Instant, ttl_ms: u64)
+    /// Associates every answer, given to `holder` at `now`, with a normalized query until the
+    /// TTL expires.
+    pub fn insert<I>(&mut self, holder: K, query: &str, answers: I, now: Instant, ttl_ms: u64)
     where
         I: IntoIterator<Item = IpAddr>,
     {
@@ -127,7 +128,7 @@ impl DnsHintMap {
         self.sweep(now);
         let expires_at = now + Duration::from_millis(ttl_ms);
         for answer in answers.into_iter().map(canonicalize_ip) {
-            let key = (pid, answer);
+            let key = (holder, answer);
             if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
                 self.evict_one();
             }
@@ -182,28 +183,27 @@ impl DnsHintMap {
         }
     }
 
-    /// The name `pid` had for `remote` in the window `from..=until`, which is
+    /// The name `holder` had for `remote` in the window `from..=until`, which is
     /// normally the moment a connection opened and a little after.
     ///
     /// Names valid at some point in the window decide: one is
     /// [`DnsHintAt::Live`] and several are [`DnsHintAt::Ambiguous`]. When none
     /// was, a single kept name, expired before the window or recorded after
-    /// it, is [`DnsHintAt::Retained`]. Only `pid`'s own hints are read: there
-    /// is no fallback to PID zero.
+    /// it, is [`DnsHintAt::Retained`]. Only `holder`'s own hints are read.
     ///
     /// Hints recorded before `since` are ignored, as are names the per-address
-    /// cap discarded before then. Pass when the process started so a hint an
-    /// earlier process with the same PID left behind cannot answer, or `None`
-    /// when that is unknown.
+    /// cap discarded before then. For a process known by its PID, pass when it
+    /// started so a hint an earlier process with the same PID left behind cannot
+    /// answer, or `None` when that is unknown.
     pub fn name_at(
         &self,
-        pid: u32,
+        holder: K,
         remote: IpAddr,
         from: Instant,
         until: Instant,
         since: Option<Instant>,
     ) -> DnsHintAt<'_> {
-        let Some(candidates) = self.entries.get(&(pid, canonicalize_ip(remote))) else {
+        let Some(candidates) = self.entries.get(&(holder, canonicalize_ip(remote))) else {
             return DnsHintAt::None;
         };
         let mut known = candidates.iter().filter(|entry| {
@@ -229,7 +229,7 @@ impl DnsHintMap {
         }
     }
 
-    /// Of the names `pid` had for `remote` that were valid in the window
+    /// Of the names `holder` had for `remote` that were valid in the window
     /// `from..=until`, the one recorded last, when `rule` accepts it.
     ///
     /// A process asks for a name and then connects, so of several names that
@@ -242,14 +242,14 @@ impl DnsHintMap {
     /// `since` is as for [`Self::name_at`].
     pub fn nearest_at(
         &self,
-        pid: u32,
+        holder: K,
         remote: IpAddr,
         from: Instant,
         until: Instant,
         since: Option<Instant>,
         rule: NearestHint,
     ) -> Option<&str> {
-        let candidates = self.entries.get(&(pid, canonicalize_ip(remote)))?;
+        let candidates = self.entries.get(&(holder, canonicalize_ip(remote)))?;
         let live = || {
             candidates
                 .iter()
@@ -267,7 +267,7 @@ impl DnsHintMap {
     }
 
     /// Deletes candidates that expired longer ago than the map retains them,
-    /// and returns the number of PID/address pairs emptied.
+    /// and returns the number of holder/address pairs emptied.
     fn sweep(&mut self, now: Instant) -> usize {
         let before = self.entries.len();
         let retention = self.retention;
@@ -319,7 +319,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     /// A map that drops a hint the moment it expires.
-    fn without_retention(max_entries: usize) -> DnsHintMap {
+    fn without_retention(max_entries: usize) -> DnsHintMap<u32> {
         DnsHintMap::with_retention(max_entries, Duration::ZERO)
     }
 
@@ -330,7 +330,7 @@ mod tests {
     };
 
     /// What `pid` had for `ip` at the instant `now`, whenever its process started.
-    fn name_now(hints: &DnsHintMap, pid: u32, ip: IpAddr, now: u64) -> DnsHintAt<'_> {
+    fn name_now(hints: &DnsHintMap<u32>, pid: u32, ip: IpAddr, now: u64) -> DnsHintAt<'_> {
         hints.name_at(pid, ip, at(now), at(now), None)
     }
 
@@ -564,7 +564,7 @@ mod tests {
             hints.insert(9, &format!("{index}.test"), [ip], at(index), 100);
         }
         // Most recently recorded first.
-        let names = |hints: &DnsHintMap| {
+        let names = |hints: &DnsHintMap<u32>| {
             hints.entries[&(9, ip)]
                 .iter()
                 .rev()

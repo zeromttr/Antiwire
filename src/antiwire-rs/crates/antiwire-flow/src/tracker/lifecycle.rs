@@ -8,14 +8,13 @@ use super::{
 };
 use crate::app_resolver::ResolvedApplication;
 use crate::history::FlowStore;
-use crate::processor::{FlowProcessor, owner_pid};
+use crate::processor::FlowProcessor;
 use crate::timestamps::from_unix_ms;
 use antiwire_events::CollectorHealth;
 use antiwire_tuning::{
     FLOW_BYTE_SAVE_INTERVAL, FLOW_FLUSH_INTERVAL, FLOW_OPEN_TIME_MAX_AGE, FLOW_TELEMETRY_INTERVAL,
 };
 use futures_util::FutureExt;
-use netmetrics::counting_sleep;
 use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, Timestamp};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -107,10 +106,7 @@ impl<S: FlowStore> FlowTracker<S> {
     }
 
     pub(super) fn on_opened(&self, key: FlowKey, meta: &FlowMeta) {
-        let opened = Timestamp {
-            at: counting_sleep(meta.opened.at),
-            ..meta.opened
-        };
+        let opened = meta.opened;
         let owner = self.flow_owner(&key, &meta.owner, opened);
         let now = OffsetDateTime::now_utc();
         let flow = ActiveFlow {
@@ -151,9 +147,9 @@ impl<S: FlowStore> FlowTracker<S> {
     /// Who `owner` is, for the flow at `key`, which opened at `opened`.
     fn flow_owner(&self, key: &FlowKey, owner: &Owner, opened: Timestamp) -> FlowOwner {
         let ResolvedApplication { app_id, app } = self.processor.resolve_flow_app(key, owner);
+        let owners = self.processor.owners();
         FlowOwner {
-            pid: owner_pid(owner),
-            process_started: self.processor.owners().start_of(owner, opened),
+            opener: owners.opener(owner, app.executable(), opened),
             app_id,
             app,
         }

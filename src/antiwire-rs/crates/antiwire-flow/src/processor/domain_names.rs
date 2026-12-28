@@ -4,17 +4,15 @@ use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use antiwire_policy::AppIdentity;
 use antiwire_store::{DomainEvidence, NewConnectionLog, RemoteName};
+use netmetrics::HintedName;
 use netmetrics_core::FlowKey;
 
 use time::OffsetDateTime;
 use tracing::warn;
 
 use super::FlowProcessor;
-use super::Naming;
-use super::hint_scopes::executable_key;
-use super::hint_scopes::{HintedName, Opening};
+use super::{Naming, Opening};
 use crate::domain_stats::LookupOutcome;
 use crate::sanitize;
 
@@ -64,23 +62,12 @@ impl Judged {
 }
 
 impl FlowProcessor {
-    /// [`Self::name_connection`] for a connection that opens now, by a
-    /// process whose executable and start time are unknown.
-    #[cfg(test)]
-    pub(super) fn lookup_domain(&self, flow_pid: u32, ip: &IpAddr) -> String {
-        self.name_connection(flow_pid, 0, ip, Opening::at(Instant::now()))
-            .domain
-            .to_string()
-    }
-
     /// Gives `log` the name a lookup as of `opening` leaves it with, and
     /// returns what the lookup said of its answer. See
     /// [`FlowProcessor::enrich_connection_log`].
     pub(super) fn name_log(
         &self,
         key: &FlowKey,
-        flow_pid: u32,
-        app: &AppIdentity,
         opening: Opening,
         replaces: bool,
         log: &mut NewConnectionLog,
@@ -93,8 +80,7 @@ impl FlowProcessor {
                 lasting: true,
             };
         }
-        let executable = app.executable().map_or(0, executable_key);
-        let judged = self.name_connection(flow_pid, executable, &key.remote_addr, opening);
+        let judged = self.name_connection(&key.remote_addr, opening);
         let chosen = judged.over(&log.dst_domain, replaces);
         log.dst_domain = chosen;
         let now = log.dst_domain.evidence();
@@ -104,18 +90,10 @@ impl FlowProcessor {
         judged.naming
     }
 
-    /// The name of `ip` for a connection of `flow_pid`, which runs the
-    /// executable with key `executable` and opened at `opening`, and how far
+    /// The name of `ip` for the connection opened at `opening`, and how far
     /// that answer can be relied on.
-    pub(super) fn name_connection(
-        &self,
-        flow_pid: u32,
-        executable: u64,
-        ip: &IpAddr,
-        opening: Opening,
-    ) -> Judged {
-        let (domain, outcome, competing) =
-            self.name_connection_at(flow_pid, executable, ip, opening);
+    pub(super) fn name_connection(&self, ip: &IpAddr, opening: Opening) -> Judged {
+        let (domain, outcome, competing) = self.name_connection_at(ip, opening);
         self.domain_stats.record_lookup(outcome);
         // A confirmed name is final once every hint from the opening is in.
         // So are the names that competed then: they are a fact about the
@@ -134,12 +112,10 @@ impl FlowProcessor {
 
     fn name_connection_at(
         &self,
-        flow_pid: u32,
-        executable: u64,
         ip: &IpAddr,
         opening: Opening,
     ) -> (RemoteName, LookupOutcome, bool) {
-        if let Some(named) = self.hinted_name(flow_pid, executable, ip, opening) {
+        if let Some(named) = self.hinted_name(ip, opening) {
             return named;
         }
         let (domain, outcome) = self.address_name(ip);
@@ -152,8 +128,6 @@ impl FlowProcessor {
     /// names competing. `None` when no hint names the address.
     fn hinted_name(
         &self,
-        flow_pid: u32,
-        executable: u64,
         ip: &IpAddr,
         opening: Opening,
     ) -> Option<(RemoteName, LookupOutcome, bool)> {
@@ -161,15 +135,15 @@ impl FlowProcessor {
         let clean = |domain: &str| sanitize::text(domain, sanitize::MAX_DOMAIN_CHARS);
         let confirmed = |domain: &str| RemoteName::confirmed(clean(domain));
         let inferred = |domain: &str| RemoteName::inferred(clean(domain));
-        Some(match hints.name(flow_pid, executable, *ip, opening) {
+        Some(match hints.name(&opening.opener, *ip) {
             HintedName::Process(domain) => (confirmed(domain), LookupOutcome::ProcessHint, false),
-            HintedName::Application(domain) => {
+            HintedName::Program(domain) => {
                 (confirmed(domain), LookupOutcome::ApplicationHint, false)
             }
             HintedName::RetainedProcess(domain) => {
                 (confirmed(domain), LookupOutcome::RetainedProcessHint, false)
             }
-            HintedName::RetainedApplication(domain) => (
+            HintedName::RetainedProgram(domain) => (
                 confirmed(domain),
                 LookupOutcome::RetainedApplicationHint,
                 false,

@@ -2,6 +2,7 @@
 //! for its consumer to ask.
 
 use crate::collector::system_resolver::asks_for_others;
+use crate::dns_hints::Opener;
 use netmetrics_core::{
     DnsQueries, DnsQueryObservation, Owner, Ownership, ProcessIdentity, ProcessInfo, ProcessTable,
     Timestamp,
@@ -101,12 +102,23 @@ impl Owners {
         }
     }
 
+    /// The process `owner` names, as the opener of a connection that opened at `opened`, for
+    /// [`DnsHints::name`](crate::DnsHints::name) to name the connection. `program` is as for
+    /// [`DnsHints::record`](crate::DnsHints::record).
+    #[must_use]
+    pub fn opener(&self, owner: &Owner, program: Option<&str>, opened: Timestamp) -> Opener {
+        let opened = Timestamp {
+            at: counting_sleep(opened.at),
+            ..opened
+        };
+        Opener::new(owner, program, opened.at, self.start_of(owner, opened))
+    }
+
     /// When the process `owner` names started, or `None` when that is not known. `seen` is a
     /// moment it ran at: a process this holds no record of any more is placed by the date
     /// `owner` gives it, on the clock that dated `seen`. Both times count the time the host
     /// slept ([`counting_sleep`]).
-    #[must_use]
-    pub fn start_of(&self, owner: &Owner, seen: Timestamp) -> Option<Instant> {
+    fn start_of(&self, owner: &Owner, seen: Timestamp) -> Option<Instant> {
         let (pid, start_ts) = (owner.pid()?, owner.start_ts()?);
         let reported = self.processes().start_of(pid, start_ts);
         reported
