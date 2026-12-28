@@ -24,8 +24,7 @@ impl DnsBlockSink for RecordingBlockSink {
         domain: &str,
         _ownership: netmetrics::Ownership,
         _blocklist_names: &[String],
-        _timestamp: time::OffsetDateTime,
-        _at: std::time::Instant,
+        _blocked_at: netmetrics_core::Timestamp,
     ) {
         self.domains.lock().expect("lock").push(domain.to_owned());
     }
@@ -304,8 +303,7 @@ impl DnsBlockSink for AttributionSink {
         domain: &str,
         _ownership: netmetrics::Ownership,
         blocklist_names: &[String],
-        _timestamp: time::OffsetDateTime,
-        _at: std::time::Instant,
+        _blocked_at: netmetrics_core::Timestamp,
     ) {
         self.blocks
             .lock()

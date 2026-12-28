@@ -4,8 +4,6 @@
 use std::net::IpAddr;
 use std::time::Instant;
 
-use netmetrics_core::Timestamp;
-
 use super::FlowProcessor;
 use super::hint_scopes::executable_key;
 use crate::domain_stats::{HintOwner, HintSource};
@@ -35,7 +33,7 @@ impl FlowProcessor {
         query: &str,
         answers: &[IpAddr],
         ttl_ms: u64,
-        answered_at: Timestamp,
+        answered_at: Instant,
     ) {
         self.record_hint(HintSource::Stub, pid, query, answers, ttl_ms, answered_at);
     }
@@ -48,7 +46,7 @@ impl FlowProcessor {
         query: &str,
         addresses: &[IpAddr],
         ttl_ms: u64,
-        observed_at: Timestamp,
+        observed_at: Instant,
     ) {
         // The hint map feeds connection-log domains directly, so the
         // name must be cleaned before it enters either store.
@@ -56,7 +54,7 @@ impl FlowProcessor {
         // What this newly names is noted below with every other address, once
         // the hint is in place too.
         self.record_answers(&query, addresses);
-        let process = self.hint_process(pid, observed_at.at);
+        let process = self.hint_process(pid, observed_at);
         // The stub saw the DNS Client service ask on an application's behalf.
         // Only that service's own events name the application, and they wait
         // on a one-second timer unless asked for.
@@ -76,7 +74,7 @@ impl FlowProcessor {
             shared_with,
             &query,
             addresses,
-            netmetrics::counting_sleep(observed_at.at),
+            netmetrics::counting_sleep(observed_at),
             ttl_ms,
         );
         // The hint is now where a lookup reads it. The connections it may

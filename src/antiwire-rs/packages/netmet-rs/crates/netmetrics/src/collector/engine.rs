@@ -496,9 +496,9 @@ impl Engine {
             name,
             mut caller,
             correlation,
-            timestamp,
+            at,
         } = observed;
-        let requester = self.dns_requester(caller.requesting_pid.unwrap_or(0), timestamp.at);
+        let requester = self.dns_requester(caller.requesting_pid.unwrap_or(0), at);
         if requester == Owner::Unknown(UnknownCause::ViaSystemResolver) {
             let resolver = caller.requesting_pid.take();
             caller.resolver_pid = caller.resolver_pid.or(resolver);
@@ -507,7 +507,7 @@ impl Engine {
             name,
             caller,
             correlation,
-            timestamp,
+            at,
             requester,
         }
     }
@@ -982,10 +982,8 @@ impl Engine {
     fn hold_or_publish_dns(&mut self, event: BackendEvent, now: Instant, out: &mut Vec<FlowEvent>) {
         let (pid, at) = match &event {
             BackendEvent::DnsResolved { .. } if !self.dns_hints => return,
-            BackendEvent::DnsResolved { pid, timestamp, .. } => (*pid, timestamp.at),
-            BackendEvent::DnsQuery(query) => {
-                (query.caller.requesting_pid.unwrap_or(0), query.timestamp.at)
-            }
+            BackendEvent::DnsResolved { pid, at, .. } => (*pid, *at),
+            BackendEvent::DnsQuery(query) => (query.caller.requesting_pid.unwrap_or(0), query.at),
             _ => return,
         };
         if let Some(hold) = self.hold.as_mut()
@@ -1010,13 +1008,13 @@ impl Engine {
                 query,
                 answers,
                 ttl_ms,
-                timestamp,
+                at,
             } => out.push(FlowEvent::DnsResolvedWithMetadata {
-                attribution: self.dns_requester(pid, timestamp.at),
+                attribution: self.dns_requester(pid, at),
                 query: netmetrics_core::normalize_dns_name(&query),
                 answers: answers.iter().map(ToString::to_string).collect(),
                 ttl_ms: effective_dns_ttl(ttl_ms),
-                observed_at: timestamp,
+                observed_at: at,
             }),
             BackendEvent::DnsQuery(query) => out.push(FlowEvent::DnsQuery(self.dns_query(query))),
             _ => {}

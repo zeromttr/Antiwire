@@ -52,7 +52,7 @@ fn expired_shared_answer(query: &str, answers: Vec<String>) -> FlowEvent {
         query: query.to_owned(),
         answers,
         ttl_ms: 1_000,
-        observed_at: timestamp_of(netmetrics_core::unix_now_ms().saturating_sub(120_000)),
+        observed_at: instant_of(netmetrics_core::unix_now_ms().saturating_sub(120_000)),
     }
 }
 
@@ -63,7 +63,7 @@ fn answer(pid: u32, query: &str, address: IpAddr, observed_at: u64) -> FlowEvent
         query: query.to_owned(),
         answers: vec![address.to_string()],
         ttl_ms: 60_000,
-        observed_at: timestamp_of(observed_at),
+        observed_at: instant_of(observed_at),
     }
 }
 
@@ -266,7 +266,7 @@ fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
                 query: query.to_owned(),
                 answers: vec![key.remote_addr.to_string()],
                 ttl_ms: 60_000,
-                observed_at: timestamp_of(observed_at),
+                observed_at: instant_of(observed_at),
             });
         }
         assert_eq!(
@@ -301,7 +301,7 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
             query: format!("short-{index}.example"),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 1,
-            observed_at: timestamp_of(observed_at),
+            observed_at: instant_of(observed_at),
         });
     }
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
@@ -463,7 +463,7 @@ fn dns_hint_uses_native_ttl_and_observation_time() {
         query: "short.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 50,
-        observed_at: moment(1_000),
+        observed_at: moment(1_000).at,
     });
 
     let hints = processor.dns_hints.read();
@@ -490,7 +490,7 @@ fn stub_hint_names_the_querying_process_without_an_inferred_suffix() {
         "app.example",
         &[key.remote_addr],
         60_000,
-        Timestamp::now(),
+        Instant::now(),
     );
 
     assert_eq!(
@@ -1621,7 +1621,7 @@ fn process_starts_dns_queries_and_answers_are_the_evidence() {
         Some(pid),
         Some(test_support::NO_SUCH_PID),
         netmetrics_core::DnsCorrelationId::default(),
-        now,
+        now.at,
     ));
     let address = IpAddr::from([203, 0, 113, 77]);
     let answered = answer(pid, "asked.test", address, now.unix_ms);
@@ -1718,7 +1718,7 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
         query: "cached.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 1_000,
-        observed_at: timestamp_of(now_ms - 120_000),
+        observed_at: instant_of(now_ms - 120_000),
     });
 
     let mut log = closed_log(&key, 1234, "app.exe", "");
@@ -1766,7 +1766,7 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 300_000,
-            observed_at: timestamp_of(observed_at),
+            observed_at: instant_of(observed_at),
         });
     };
     hint(1234, "earlier.example", now_ms - 60_000);
@@ -1824,7 +1824,7 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 300_000,
-            observed_at: timestamp_of(observed_at),
+            observed_at: instant_of(observed_at),
         });
     };
     let own = crate::test_support::owner(1234, None);
@@ -1952,7 +1952,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
         "own.example",
         &[key.remote_addr],
         60_000,
-        timestamp_of(now_ms - 50),
+        instant_of(now_ms - 50),
     );
     assert_eq!(
         judge(1234, "earlier.example", NameRequest::replacing),
@@ -1970,7 +1970,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
         "own-too.example",
         &[key.remote_addr],
         60_000,
-        timestamp_of(now_ms - 40),
+        instant_of(now_ms - 40),
     );
     assert_eq!(
         judge(1234, "own.example", NameRequest::replacing),
@@ -2002,7 +2002,7 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
             query,
             &[key.remote_addr],
             300_000,
-            timestamp_of(answered_at_ms),
+            instant_of(answered_at_ms),
         );
     };
     hint("earlier.example", opened_ms - 60_000);
@@ -2101,7 +2101,7 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
         "other.example",
         &[key.remote_addr],
         60_000,
-        timestamp_of(now_ms),
+        instant_of(now_ms),
     );
     settle_closed(&processor);
     assert_eq!(domain(), "guess.example (inferred)");
@@ -2113,7 +2113,7 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
         "own.example",
         &[key.remote_addr],
         60_000,
-        timestamp_of(now_ms),
+        instant_of(now_ms),
     );
     settle_closed(&processor);
     assert_eq!(domain(), "own.example");
@@ -2138,7 +2138,7 @@ fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
         "opened-with.example",
         &[key.remote_addr],
         60_000,
-        timestamp_of(opened_at - 300),
+        instant_of(opened_at - 300),
     );
     // The process has since asked for another name at the same address.
     processor.record_stub_hint(
@@ -2146,7 +2146,7 @@ fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
         "asked-since.example",
         &[key.remote_addr],
         60_000,
-        timestamp_of(now_ms - 100),
+        instant_of(now_ms - 100),
     );
 
     let mut log = closed_log(&key, 1234, "app.exe", "");
@@ -2199,7 +2199,7 @@ fn a_connection_is_named_by_the_hints_that_stood_when_it_opened() {
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 5_000,
-            observed_at: timestamp_of(observed_at),
+            observed_at: instant_of(observed_at),
         });
     };
     hint("opened-with.example", now_ms - 600_000);
@@ -2259,7 +2259,7 @@ async fn a_late_confirmed_row_is_published_again_with_its_name() {
         "late.example",
         &[key.remote_addr],
         60_000,
-        Timestamp::now(),
+        Instant::now(),
     );
     settle_closed(&processor);
 
@@ -2330,7 +2330,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         "browser.example",
         &[elsewhere],
         300_000,
-        timestamp_of(now_ms - 9_000),
+        instant_of(now_ms - 9_000),
     );
     assert_eq!(
         processor
@@ -2345,7 +2345,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         "editor.example",
         &[key.remote_addr],
         300_000,
-        timestamp_of(now_ms - 18_000),
+        instant_of(now_ms - 18_000),
     );
     assert_eq!(
         processor
@@ -2418,7 +2418,7 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
                 query,
                 &[key.remote_addr],
                 300_000,
-                timestamp_of(answered_at_ms),
+                instant_of(answered_at_ms),
             );
         };
         hint("earlier.example", opened_ms - 60_000);

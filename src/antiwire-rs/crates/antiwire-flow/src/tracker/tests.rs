@@ -20,7 +20,7 @@ use antiwire_policy::RuleEngine;
 use antiwire_store::ConnectionLogQuery;
 use antiwire_store::Store;
 use netmetrics_core::test_support::moment;
-use netmetrics_core::{CookieSource, FlowMeta, ProcessIdentity};
+use netmetrics_core::{CookieSource, FlowMeta, ProcessIdentity, Timestamp};
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -625,7 +625,7 @@ fn enriched_flow_setup_with_policy(
 }
 
 fn insert_dns_metadata(processor: &FlowProcessor, key: &FlowKey, pid: u32, domain: &str) {
-    insert_dns_metadata_at(processor, key, pid, domain, Timestamp::now());
+    insert_dns_metadata_at(processor, key, pid, domain, Instant::now());
 }
 
 /// [`insert_dns_metadata`], for an answer given at `observed_at`.
@@ -634,7 +634,7 @@ fn insert_dns_metadata_at(
     key: &FlowKey,
     pid: u32,
     domain: &str,
-    observed_at: Timestamp,
+    observed_at: Instant,
 ) {
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
         attribution: if pid == 0 {
@@ -691,23 +691,22 @@ fn dated_after_a_step(unix_ms: u64, set_by_ms: i64) -> Timestamp {
 /// How far the tests set the system clock, in milliseconds.
 const STEP_MS: i64 = 60 * 60_000;
 
-/// The system clock was set between the answer a process was given and the flow it opened a
-/// second later, or before both and after the tracker dates its rows by it. The answer
-/// still names the flow, and one that had expired by then still does not compete with it.
+/// The system clock was set about when a process opened a flow, a second after it was given
+/// an answer. The answer still names the flow, and one that had expired by then still does
+/// not compete with it.
 #[test]
 fn a_flow_is_named_by_the_answer_just_before_it_however_the_system_clock_was_set() {
-    let steps = [(0, 0), (0, STEP_MS), (0, -STEP_MS), (-STEP_MS, -STEP_MS)];
-    for (pid, (answer_set_by, open_set_by)) in (71_050..).zip(steps) {
+    for (pid, set_by_ms) in (71_050..).zip([0, STEP_MS, -STEP_MS]) {
         // Ahead, so that a host just started can say what was before it.
         let opened = netmetrics_core::unix_now_ms() + 120_000;
         let (_dir, store, processor, tracker, key) = enriched_flow_setup_with_policy(
             pid,
-            dated_after_a_step(opened, open_set_by),
+            dated_after_a_step(opened, set_by_ms),
             RuleEngine::new(),
             TrafficStreamingHub::with_capacity(4),
         );
         for (name, ago_ms) in [("expired.example", 90_000), ("valid.example", 1_000)] {
-            let answered = dated_after_a_step(opened - ago_ms, answer_set_by);
+            let answered = instant_of(opened - ago_ms);
             insert_dns_metadata_at(&processor, &key, pid, name, answered);
         }
         tracker.flush_active_flows().expect("flush");
@@ -715,7 +714,7 @@ fn a_flow_is_named_by_the_answer_just_before_it_however_the_system_clock_was_set
         assert_eq!(
             single_persisted_domain(&store),
             "valid.example",
-            "answers set by {answer_set_by} ms, flow by {open_set_by} ms"
+            "set by {set_by_ms} ms"
         );
     }
 }
@@ -738,7 +737,7 @@ fn a_reused_pid_takes_no_name_from_the_process_before_however_the_clock_was_set(
         );
         let key = sample_key();
         let opened = netmetrics_core::unix_now_ms();
-        let answered = timestamp_of(opened - 10_000);
+        let answered = instant_of(opened - 10_000);
         let answer =
             || insert_dns_metadata_at(&processor, &key, pid, "predecessor.example", answered);
         if !delivered_late {
@@ -900,7 +899,7 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 300_000,
-            observed_at: timestamp_of(observed_at),
+            observed_at: instant_of(observed_at),
         });
     };
     hint(pid, "earlier.example", opened_at - 60_000);
@@ -1007,7 +1006,7 @@ fn hint_at(processor: &FlowProcessor, key: &FlowKey, pid: u32, query: &str, obse
         query: query.to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 300_000,
-        observed_at: timestamp_of(observed_at),
+        observed_at: instant_of(observed_at),
     });
 }
 
@@ -2530,7 +2529,7 @@ async fn the_event_loop_names_closed_and_open_flows_from_hints_that_arrive_late(
         query: query.to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 300_000,
-        observed_at: timestamp_of(observed_at),
+        observed_at: instant_of(observed_at),
     };
     let send = |event| {
         let tx = tx.clone();
@@ -4016,7 +4015,7 @@ fn prefer_dst_domain_keeps_strength_ordering() {
 }
 
 /// How long the tests of the idle sweep have a flow be quiet: a host that has only just
-/// started cannot say an `Instant` from the real [`FLOW_IDLE_TIMEOUT_MS`] ago.
+/// started cannot say an `Instant` from the real [`FLOW_IDLE_TIMEOUT`] ago.
 const TEST_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Says `flow` was last heard from longer ago than [`TEST_IDLE_TIMEOUT`].

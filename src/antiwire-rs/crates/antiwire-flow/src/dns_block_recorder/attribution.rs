@@ -51,9 +51,9 @@ pub(super) fn correlate_block(
     direct: bool,
 ) -> DnsCorrelationResult {
     match block.ownership {
-        Ownership::NotFound => correlator.correlate(&block.domain, 0, block.at),
+        Ownership::NotFound => correlator.correlate(&block.domain, 0, block.blocked_at.at),
         Ownership::Resolved(pid) => {
-            let scoped = correlator.correlate(&block.domain, pid, block.at);
+            let scoped = correlator.correlate(&block.domain, pid, block.blocked_at.at);
             if direct || attributed_requesting_pid(scoped).is_some() {
                 scoped
             } else {
@@ -62,7 +62,7 @@ pub(super) fn correlate_block(
                 // caller-only evidence instead of discarding an attributable
                 // block; multiple callers stay ambiguous unless one request is
                 // clearly nearest (see `resolve_caller_only`).
-                let caller_only = correlator.correlate(&block.domain, 0, block.at);
+                let caller_only = correlator.correlate(&block.domain, 0, block.blocked_at.at);
                 if attributed_requesting_pid(caller_only).is_some() || caller_only.ambiguous {
                     caller_only
                 } else {
@@ -71,7 +71,7 @@ pub(super) fn correlate_block(
             }
         }
         Ownership::Ambiguous => {
-            let mut correlation = correlator.correlate(&block.domain, 0, block.at);
+            let mut correlation = correlator.correlate(&block.domain, 0, block.blocked_at.at);
             if correlation.status == DnsAttributionStatus::Unattributed {
                 correlation.status = DnsAttributionStatus::Ambiguous;
                 correlation.ambiguous = true;

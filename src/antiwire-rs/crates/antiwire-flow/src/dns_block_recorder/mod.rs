@@ -7,7 +7,7 @@
 //! when the platform offered no owner at all.
 //!
 //! One lookup reaches the resolver as several queries, so history gets one row
-//! for a process's blocks of a name inside [`DNS_BLOCK_COLLAPSE_MS`], not one
+//! for a process's blocks of a name inside [`DNS_BLOCK_COLLAPSE_WINDOW`], not one
 //! per query. A block with no owner always gets its row: nothing tells one
 //! application's second query from another application's lookup.
 
@@ -22,11 +22,10 @@ use antiwire_dns::DnsBlockSink;
 use antiwire_events::{AlertPublisher, CollectorHealth};
 use antiwire_platform::SiemExporter;
 use antiwire_store::Store;
-use antiwire_tuning::{
-    Backoff, DNS_BLOCK_COLLAPSE_MS, DNS_BLOCK_DEDUP_MS, DNS_BLOCK_RECONCILIATION_MS,
-};
+use antiwire_tuning::{Backoff, DNS_BLOCK_COLLAPSE_WINDOW, DNS_BLOCK_RECONCILIATION_DELAY};
 use arc_swap::ArcSwapOption;
 use netmetrics::Ownership;
+use netmetrics_core::Timestamp;
 use netmetrics_core::time_between;
 use parking_lot::Mutex;
 use time::OffsetDateTime;
@@ -86,19 +85,12 @@ struct ShutdownState {
     application_retry_exhausted: bool,
 }
 
-fn dns_dedup_window() -> Duration {
-    Duration::from_millis(DNS_BLOCK_DEDUP_MS)
-}
-
 #[derive(Debug, Clone)]
 struct PendingBlock {
     domain: String,
     ownership: Ownership,
     blocklist_names: Vec<String>,
-    timestamp: OffsetDateTime,
-    /// `timestamp` on the monotonic clock, which its query's event is matched and
-    /// the processes it names are found by.
-    at: Instant,
+    blocked_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -201,7 +193,7 @@ impl DnsBlockRecorder {
             alerts,
             siem,
             correlator,
-            Duration::from_millis(DNS_BLOCK_RECONCILIATION_MS),
+            DNS_BLOCK_RECONCILIATION_DELAY,
         )
     }
 
@@ -317,10 +309,9 @@ impl DnsBlockSink for DnsBlockRecorder {
         domain: &str,
         ownership: Ownership,
         blocklist_names: &[String],
-        timestamp: OffsetDateTime,
-        at: Instant,
+        blocked_at: Timestamp,
     ) {
-        self.enqueue(domain, ownership, blocklist_names, timestamp, at);
+        self.enqueue(domain, ownership, blocklist_names, blocked_at);
     }
 
     fn update_runtime_settings(&self, log_daemon_connections: bool, notify_threat_detected: bool) {
@@ -334,8 +325,7 @@ impl DnsBlockRecorder {
         domain: &str,
         ownership: Ownership,
         blocklist_names: &[String],
-        timestamp: OffsetDateTime,
-        at: Instant,
+        blocked_at: Timestamp,
     ) {
         // A blocked name may be attacker-crafted, and it is written to `SQLite`,
         // SIEM, notifications, and tracing: sanitize once at the boundary.
@@ -348,8 +338,7 @@ impl DnsBlockRecorder {
             domain,
             ownership,
             blocklist_names,
-            timestamp,
-            at,
+            blocked_at,
         };
         let send_result = {
             let tx = self.tx.lock();
@@ -462,7 +451,7 @@ impl RecentLru {
     }
 
     /// Whether a block at `at` belongs to a lookup that already has its row:
-    /// one was written for `key` less than [`DNS_BLOCK_COLLAPSE_MS`] before or
+    /// one was written for `key` less than [`DNS_BLOCK_COLLAPSE_WINDOW`] before or
     /// after it. A block that does not is remembered as that row.
     ///
     /// A block with no owner never does. Its row names no application, so two
@@ -476,11 +465,10 @@ impl RecentLru {
         if key.pid == 0 {
             return false;
         }
-        let window = Duration::from_millis(DNS_BLOCK_COLLAPSE_MS);
         let recent = self.map.peek(key).copied().unwrap_or_default();
         if recent
             .recorded
-            .is_some_and(|recorded| time_between(at, recorded) < window)
+            .is_some_and(|recorded| time_between(at, recorded) < DNS_BLOCK_COLLAPSE_WINDOW)
         {
             return true;
         }

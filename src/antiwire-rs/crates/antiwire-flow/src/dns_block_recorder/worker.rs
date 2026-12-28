@@ -4,10 +4,10 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use antiwire_events::{Alert, AlertKind, Severity};
-use antiwire_tuning::RECENT_DNS_BLOCKS_CAP;
+use antiwire_tuning::{DNS_BLOCK_DEDUP_WINDOW, RECENT_DNS_BLOCKS_CAP};
 use time::OffsetDateTime;
 use tracing::warn;
 
@@ -17,16 +17,14 @@ use super::attribution::{
 use super::{
     DnsBlockKey, DnsBlockWorker, DnsWriteBatch, PendingBlock, PreparedBlock, ReceiveResult,
     RecentLru, RetryState, SHUTDOWN_WRITE_RETRY_ATTEMPTS, ShutdownState, WORKER_STOP_POLL,
-    WRITE_BATCH_SIZE, WRITE_QUEUE_CAPACITY, WRITE_RETRY_BACKOFF, dns_dedup_window,
-    is_daemon_executable,
+    WRITE_BATCH_SIZE, WRITE_QUEUE_CAPACITY, WRITE_RETRY_BACKOFF, is_daemon_executable,
 };
 use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult};
 use crate::system_services::ResolverHost;
-use crate::timestamps::unix_secs;
+use crate::timestamps::{from_unix_ms, unix_secs};
 
 impl DnsBlockWorker {
     pub(super) fn run(self, rx: &mpsc::Receiver<PendingBlock>, stop: &AtomicBool) {
-        let dedup_window = dns_dedup_window();
         let mut recent = RecentLru::new(RECENT_DNS_BLOCKS_CAP);
         let mut pending: VecDeque<(Instant, PendingBlock)> =
             VecDeque::with_capacity(WRITE_QUEUE_CAPACITY);
@@ -43,13 +41,7 @@ impl DnsBlockWorker {
                 break 'worker;
             }
 
-            if self.persist_ready_pending(
-                &mut pending,
-                &mut recent,
-                dedup_window,
-                &mut batch,
-                &mut retry,
-            ) {
+            if self.persist_ready_pending(&mut pending, &mut recent, &mut batch, &mut retry) {
                 continue 'worker;
             }
 
@@ -61,13 +53,7 @@ impl DnsBlockWorker {
 
             match self.receive_next(rx, stop, &pending, &mut batch, &mut retry) {
                 ReceiveResult::Item(item) => {
-                    self.process_received(
-                        item,
-                        &mut pending,
-                        &mut recent,
-                        dedup_window,
-                        &mut batch,
-                    );
+                    self.process_received(item, &mut pending, &mut recent, &mut batch);
                 }
                 ReceiveResult::Timeout | ReceiveResult::Retry => {}
                 ReceiveResult::Stop | ReceiveResult::Disconnected => break 'worker,
@@ -83,13 +69,7 @@ impl DnsBlockWorker {
         // Drain anything that was accepted before closure, including an item
         // that arrived after the worker's last empty `try_recv`.
         self.drain_queued(rx, &mut pending, &mut recent, &mut batch);
-        self.finish_pending_shutdown(
-            pending,
-            &mut recent,
-            dedup_window,
-            &mut batch,
-            &mut shutdown,
-        );
+        self.finish_pending_shutdown(pending, &mut recent, &mut batch, &mut shutdown);
     }
 
     fn receive_next(
@@ -128,21 +108,20 @@ impl DnsBlockWorker {
         item: PendingBlock,
         pending: &mut VecDeque<(Instant, PendingBlock)>,
         recent: &mut RecentLru,
-        dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
         // A sender no process start has named yet may still be named by the
         // time its block is written, so the block waits rather than take
         // caller-only evidence, which may name another caller of the name.
         let Some(direct) = self.sent_by_its_owner(&item) else {
-            self.enqueue_pending(item, pending, recent, dedup_window, batch);
+            self.enqueue_pending(item, pending, recent, batch);
             return;
         };
         let correlation = correlate_block(&self.correlator, &item, direct);
         if direct || attributed_requesting_pid(correlation).is_some() {
-            self.persist_item_with_correlation(&item, correlation, recent, dedup_window, batch);
+            self.persist_item_with_correlation(&item, correlation, recent, batch);
         } else {
-            self.enqueue_pending(item, pending, recent, dedup_window, batch);
+            self.enqueue_pending(item, pending, recent, batch);
         }
     }
 
@@ -157,7 +136,7 @@ impl DnsBlockWorker {
         };
         self.app_resolver
             .processes()
-            .identity_at(pid, item.at)
+            .identity_at(pid, item.blocked_at.at)
             .map(|owner| sent_its_own_query(ResolverHost::CURRENT, &owner))
     }
 
@@ -216,7 +195,6 @@ impl DnsBlockWorker {
         &self,
         pending: &mut VecDeque<(Instant, PendingBlock)>,
         recent: &mut RecentLru,
-        dedup_window: Duration,
         batch: &mut DnsWriteBatch,
         retry: &mut RetryState,
     ) -> bool {
@@ -227,7 +205,7 @@ impl DnsBlockWorker {
         {
             let (_, item) = pending.pop_front().expect("front was present");
             self.pending_reconciliations.fetch_sub(1, Ordering::Relaxed);
-            self.persist_item(&item, recent, dedup_window, batch);
+            self.persist_item(&item, recent, batch);
             if batch.len() >= WRITE_BATCH_SIZE && !self.flush_batch_with_retry(batch, retry) {
                 return true;
             }
@@ -243,7 +221,6 @@ impl DnsBlockWorker {
         item: PendingBlock,
         pending: &mut VecDeque<(Instant, PendingBlock)>,
         recent: &mut RecentLru,
-        dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
         if pending.len() >= WRITE_QUEUE_CAPACITY
@@ -251,7 +228,7 @@ impl DnsBlockWorker {
         {
             self.pending_reconciliations.fetch_sub(1, Ordering::Relaxed);
             self.note_early_reconciliation();
-            self.persist_item(&oldest, recent, dedup_window, batch);
+            self.persist_item(&oldest, recent, batch);
         }
         pending.push_back((Instant::now() + self.reconciliation_delay, item));
         self.pending_reconciliations.fetch_add(1, Ordering::Relaxed);
@@ -275,7 +252,6 @@ impl DnsBlockWorker {
         &self,
         mut pending: VecDeque<(Instant, PendingBlock)>,
         recent: &mut RecentLru,
-        dedup_window: Duration,
         batch: &mut DnsWriteBatch,
         shutdown: &mut ShutdownState,
     ) {
@@ -286,7 +262,7 @@ impl DnsBlockWorker {
             }
             let (_, item) = pending.pop_front().expect("pending was not empty");
             self.pending_reconciliations.fetch_sub(1, Ordering::Relaxed);
-            self.persist_item(&item, recent, dedup_window, batch);
+            self.persist_item(&item, recent, batch);
             if batch.len() >= WRITE_BATCH_SIZE
                 && !self.flush_batch_for_shutdown(batch, !shutdown.records_shed, shutdown)
             {
@@ -473,9 +449,8 @@ impl DnsBlockWorker {
         recent: &mut RecentLru,
         batch: &mut DnsWriteBatch,
     ) {
-        let dedup_window = dns_dedup_window();
         while let Ok(item) = rx.try_recv() {
-            self.process_received(item, pending, recent, dedup_window, batch);
+            self.process_received(item, pending, recent, batch);
         }
     }
 
@@ -515,20 +490,14 @@ impl DnsBlockWorker {
         }
     }
 
-    fn persist_item(
-        &self,
-        item: &PendingBlock,
-        recent: &mut RecentLru,
-        dedup_window: Duration,
-        batch: &mut DnsWriteBatch,
-    ) {
+    fn persist_item(&self, item: &PendingBlock, recent: &mut RecentLru, batch: &mut DnsWriteBatch) {
         // A block waits here because it could not be written at once or
         // because its sender was not known yet. The second kind was never
         // judged, so the sender is asked for again. One still unknown is not
         // taken as direct.
         let direct = self.sent_by_its_owner(item).unwrap_or(false);
         let correlation = correlate_block(&self.correlator, item, direct);
-        self.persist_item_with_correlation(item, correlation, recent, dedup_window, batch);
+        self.persist_item_with_correlation(item, correlation, recent, batch);
     }
 
     fn persist_item_with_correlation(
@@ -536,7 +505,6 @@ impl DnsBlockWorker {
         item: &PendingBlock,
         correlation: DnsCorrelationResult,
         recent: &mut RecentLru,
-        dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
         let key = DnsBlockKey {
@@ -544,14 +512,14 @@ impl DnsBlockWorker {
             domain: item.domain.clone(),
         };
         // The other queries of a lookup that has its row add nothing to history,
-        // SIEM or the activity totals: see `DNS_BLOCK_COLLAPSE_MS`.
-        if recent.repeats_recorded(&key, item.at) {
+        // SIEM or the activity totals: see `DNS_BLOCK_COLLAPSE_WINDOW`.
+        if recent.repeats_recorded(&key, item.blocked_at.at) {
             return;
         }
         let mut prepared = self.prepare_dns_block(item, correlation);
         // A later lookup inside the dedup window keeps its row, SIEM event and
         // sighting: that window only throttles the user notification.
-        let notify_admitted = recent.should_admit(key, Instant::now(), dedup_window);
+        let notify_admitted = recent.should_admit(key, Instant::now(), DNS_BLOCK_DEDUP_WINDOW);
         prepared.suppress_notification |= !notify_admitted;
         batch.push(prepared);
     }
@@ -563,7 +531,6 @@ impl DnsBlockWorker {
     ) -> PreparedBlock {
         let domain = item.domain.as_str();
         let blocklist_names = &item.blocklist_names;
-        let timestamp = item.timestamp;
         let ownership = item.ownership;
         let resolver_pid = correlation.resolver_pid.unwrap_or(0);
         let owner_pid = attributed_owner_pid(correlation, ownership);
@@ -573,7 +540,7 @@ impl DnsBlockWorker {
         // later process, which must not be credited with it.
         let processes = self.app_resolver.processes();
         let (app_id, app_path, app_name) =
-            if let Some(identity) = processes.identity_at(owner_pid, item.at) {
+            if let Some(identity) = processes.identity_at(owner_pid, item.blocked_at.at) {
                 let (id, path, name) = self.app_resolver.application_for(identity).into_parts();
                 if id == 0 && (path.is_empty() || name.is_empty()) {
                     self.app_resolver.unknown_exited()
@@ -599,7 +566,7 @@ impl DnsBlockWorker {
         // a label, so it is not registered as an application, and it names the
         // process that had the PID when the query was sent, as for the owner.
         let resolver_desc = (resolver_pid > 0 && resolver_pid != owner_pid)
-            .then(|| processes.identity_at(resolver_pid, item.at))
+            .then(|| processes.identity_at(resolver_pid, item.blocked_at.at))
             .flatten()
             .map(|identity| identity.name)
             .filter(|name| {
@@ -607,7 +574,6 @@ impl DnsBlockWorker {
                     && !name.eq_ignore_ascii_case(crate::process_resolver::UNKNOWN_APP_NAME)
             });
 
-        let now = timestamp;
         let encoded_names = antiwire_store::encode_blocklist_names(blocklist_names);
         PreparedBlock {
             app_id,
@@ -616,7 +582,8 @@ impl DnsBlockWorker {
             domain: domain.to_owned(),
             blocklist_names: blocklist_names.clone(),
             encoded_names,
-            timestamp: now,
+            timestamp: from_unix_ms(item.blocked_at.unix_ms)
+                .unwrap_or_else(OffsetDateTime::now_utc),
             correlation,
             attributed: owner_pid > 0,
             resolver_desc,

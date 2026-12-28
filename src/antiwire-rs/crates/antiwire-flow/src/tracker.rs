@@ -9,7 +9,7 @@ use antiwire_tuning::{
     FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, UNOWNED_FLOW_WRITE_DELAY,
 };
 use antiwire_tuning::{
-    FLOW_BYTE_SAVE_INTERVAL, FLOW_EVICTED_OWNERS_CAP, FLOW_IDLE_TIMEOUT_MS,
+    FLOW_BYTE_SAVE_INTERVAL, FLOW_EVICTED_OWNERS_CAP, FLOW_IDLE_TIMEOUT,
     FLOW_PENDING_ATTRIBUTION_HARD_CAP, FLOW_PENDING_WRITE_HARD_CAP, FLOW_WRITE_BATCH_SIZE,
     FLOW_WRITE_COALESCE_WINDOW,
 };
@@ -18,7 +18,7 @@ use netmetrics_core::FlowEvent;
 use netmetrics_core::expiring_map::ExpiringMap;
 #[cfg(test)]
 use netmetrics_core::{ByteDelta, DegradeReason, FlowMeta, ProcessIdentity, Protocol};
-use netmetrics_core::{FlowKey, SocketCookie, Timestamp};
+use netmetrics_core::{FlowKey, SocketCookie};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -326,7 +326,7 @@ pub struct FlowTracker<S: FlowStore> {
     /// netmet names a flow's owner when it learns one, not again when the flow carries
     /// bytes after being idle here, so an evicted flow could not be named again. Each is
     /// kept until its flow is tracked again or closes; past the cap the oldest goes first.
-    evicted_owners: Mutex<ExpiringMap<FlowKey, FlowOwner, Instant>>,
+    evicted_owners: Mutex<ExpiringMap<FlowKey, FlowOwner>>,
     /// Bytes of finished flows per application identity, so an application's
     /// running total survives its connections closing.
     closed_app_bytes: Mutex<HashMap<String, (u64, u64)>>,
@@ -370,7 +370,7 @@ impl<S: FlowStore + Send + Sync + 'static> antiwire_dns::DnsHintSink for FlowTra
         query: &str,
         answers: &[std::net::IpAddr],
         ttl_ms: u64,
-        answered_at: Timestamp,
+        answered_at: Instant,
     ) {
         self.record_dns_hint(pid, query, answers, ttl_ms, answered_at);
     }
@@ -391,7 +391,7 @@ impl<S: FlowStore> FlowTracker<S> {
         query: &str,
         answers: &[std::net::IpAddr],
         ttl_ms: u64,
-        answered_at: Timestamp,
+        answered_at: Instant,
     ) {
         if let Some(processor) = &self.processor {
             processor.record_stub_hint(pid, query, answers, ttl_ms, answered_at);
@@ -432,7 +432,7 @@ impl<S: FlowStore> FlowTracker<S> {
             attribution_cap: usize::try_from(FLOW_PENDING_ATTRIBUTION_HARD_CAP)
                 .unwrap_or(usize::MAX),
             coalesce: FLOW_WRITE_COALESCE_WINDOW,
-            idle_timeout: Duration::from_millis(FLOW_IDLE_TIMEOUT_MS as u64),
+            idle_timeout: FLOW_IDLE_TIMEOUT,
         }
     }
 

@@ -358,10 +358,7 @@ fn spy_engine() -> QueryEngine<AllowAll> {
 
 /// Hints as `(pid, query, ttl_ms)`, and separately when each was answered.
 #[derive(Default)]
-struct RecordingHints(
-    Mutex<Vec<(u32, String, u64)>>,
-    Mutex<Vec<netmetrics_core::Timestamp>>,
-);
+struct RecordingHints(Mutex<Vec<(u32, String, u64)>>, Mutex<Vec<Instant>>);
 
 impl crate::DnsHintSink for RecordingHints {
     fn record_hint(
@@ -370,7 +367,7 @@ impl crate::DnsHintSink for RecordingHints {
         query: &str,
         _answers: &[std::net::IpAddr],
         ttl_ms: u64,
-        answered_at: netmetrics_core::Timestamp,
+        answered_at: Instant,
     ) {
         self.0.lock().push((pid, query.to_owned(), ttl_ms));
         self.1.lock().push(answered_at);
@@ -409,29 +406,20 @@ fn cached_hint_uses_the_ttl_sent_to_the_client() {
     answer.cached_at = Instant::now().checked_sub(Duration::from_secs(59)).unwrap();
     answer.fresh_until = Instant::now() + Duration::from_secs(1);
 
-    let unix_ms = || {
-        u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("after the epoch")
-                .as_millis(),
-        )
-        .expect("fits")
-    };
-    let before = unix_ms();
+    let before = Instant::now();
     engine.note_client_hint(
         Some(QueryClient::scanned_here(&hint_context())),
         "hint.example",
         &answer.serve_at(Instant::now()),
     );
-    let after = unix_ms();
+    let after = Instant::now();
     engine.owner_worker.settle();
 
     assert_eq!(&*hints.0.lock(), &[(0, "hint.example".to_owned(), 1_000)]);
-    let answered_at = hints.1.lock()[0].unix_ms;
+    let answered_at = hints.1.lock()[0];
     assert!(
         (before..=after).contains(&answered_at),
-        "the hint is stamped when the answer was served: {before} <= {answered_at} <= {after}"
+        "the hint is stamped when the answer was served"
     );
 }
 
@@ -887,8 +875,7 @@ mod ai_gate {
             _domain: &str,
             _ownership: netmetrics::Ownership,
             blocklist_names: &[String],
-            _timestamp: time::OffsetDateTime,
-            _at: std::time::Instant,
+            _blocked_at: netmetrics_core::Timestamp,
         ) {
             *self.names.lock().expect("names") = blocklist_names.to_vec();
         }
@@ -1429,8 +1416,7 @@ mod new_domain_gate {
             _domain: &str,
             _ownership: netmetrics::Ownership,
             blocklist_names: &[String],
-            _timestamp: time::OffsetDateTime,
-            _at: std::time::Instant,
+            _blocked_at: netmetrics_core::Timestamp,
         ) {
             *self.names.lock().expect("names") = blocklist_names.to_vec();
         }

@@ -5,13 +5,14 @@ use super::tables::{
     tcp_table_size_ok,
 };
 use super::*;
+use crate::filetime::TICKS_PER_MS;
 use arc_swap::ArcSwap;
 use netmetrics_core::test_support::moment;
 use netmetrics_core::{Protocol, TcpState};
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     MIB_TCP_STATE, MIB_TCP_STATE_CLOSE_WAIT, MIB_TCP_STATE_CLOSED, MIB_TCP_STATE_CLOSING,
@@ -330,12 +331,29 @@ fn ingest_tcp4_writes_rows_directly_into_the_working_map() {
     assert_eq!(seen.created, 133_000_000);
 }
 
+const TICKS_PER_SECOND: i64 = 1_000 * TICKS_PER_MS;
+/// [`PROCESS_CLOCK_SKEW`], as [`at`] counts.
+const CLOCK_SKEW: i64 = PROCESS_CLOCK_SKEW.as_secs().cast_signed() * TICKS_PER_SECOND;
+
+/// The moment `ticks` after the tests' timeline began, a while ago: what a system clock that
+/// nothing has set dates `ticks`, as a `FILETIME`.
+pub(crate) fn at(ticks: i64) -> Instant {
+    static BEGAN: LazyLock<Instant> = LazyLock::new(|| {
+        Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("the system has been up for longer")
+    });
+    (*BEGAN + ticks_duration(ticks))
+        .checked_sub(ticks_duration(-ticks))
+        .expect("the system has been up for longer")
+}
+
 /// A reading at `valid_through`, by a system clock nothing has set.
 fn reading(valid_through: i64) -> Reading {
     Reading {
-        valid_through,
-        read_at: valid_through,
-        clock_set_by: 0,
+        valid_through: at(valid_through),
+        read_at: at(valid_through),
+        dated: valid_through,
     }
 }
 
@@ -451,12 +469,12 @@ fn a_live_owner_matches_events_within_its_observed_lifetime() {
     ] {
         let pid = matches.then_some(4242);
         assert_eq!(
-            tcp.lookup(&key, event).map(|owner| owner.pid),
+            tcp.lookup(&key, at(event)).map(|owner| owner.pid),
             pid,
             "TCP {event}"
         );
         assert_eq!(
-            udp.lookup(address, port, event).map(|owner| owner.pid),
+            udp.lookup(address, port, at(event)).map(|owner| owner.pid),
             pid,
             "UDP {event}"
         );
@@ -465,19 +483,23 @@ fn a_live_owner_matches_events_within_its_observed_lifetime() {
 
 /// A row dates its socket by the system clock, which can be set between the socket's
 /// creation, a poll, and the event. Its owner is still found, from the poll that lists the
-/// socket to the one that no longer does, and no other event is taken for its own.
+/// socket to the one that no longer does, and no other event is taken for its own. Set
+/// centuries ahead, it leaves a socket dated from before any moment an `Instant` can say.
 #[test]
 fn a_sockets_owner_is_found_however_the_system_clock_was_set() {
-    const HOUR: i64 = 60 * 60 * 10_000_000;
-    const SECOND: i64 = 10_000_000;
+    const HOUR: i64 = 60 * 60 * TICKS_PER_SECOND;
+    const CENTURIES: i64 = 400 * 365 * 24 * HOUR;
     let (_, key) = tcp_owner_snapshot(100, 200);
     let created = 10 * HOUR;
-    let (listed, gone) = (created + 10 * SECOND, created + 20 * SECOND);
-    for clock_set_by in [0, HOUR, -HOUR] {
+    let (listed, gone) = (
+        created + 10 * TICKS_PER_SECOND,
+        created + 20 * TICKS_PER_SECOND,
+    );
+    for clock_set_by in [0, HOUR, -HOUR, CENTURIES] {
         // Whether the clock was set before the socket was created or after.
         for dated in [created, created + clock_set_by] {
             let read = |at| Reading {
-                clock_set_by,
+                dated: at + clock_set_by,
                 ..reading(at)
             };
             let row = TcpSeen {
@@ -493,8 +515,8 @@ fn a_sockets_owner_is_found_however_the_system_clock_was_set() {
             open.refresh(&previous, &live, &none, read(listed), now, validity);
             let mut closed = TcpOwnerSnapshot::default();
             closed.refresh(&open, &HashMap::new(), &none, read(gone), now, validity);
-            for (table, last) in [(&open, listed + SECOND), (&closed, gone)] {
-                let named = |at| table.lookup(&key, at).map(|owner| owner.pid);
+            for (table, last) in [(&open, listed + TICKS_PER_SECOND), (&closed, gone)] {
+                let named = |time| table.lookup(&key, at(time)).map(|owner| owner.pid);
                 let said = format!("set by {clock_set_by}, dated {dated}");
                 assert_eq!(named(listed), Some(4242), "{said}");
                 assert_eq!(named(last), Some(4242), "{said}");
@@ -523,14 +545,14 @@ fn tcp_owner_snapshot_names_one_end_of_an_ipv4_or_ipv6_connection() {
         },
     );
     for key in [key4, key6] {
-        assert_eq!(snapshot.lookup(&key, 150).unwrap().pid, 4242);
-        assert!(snapshot.lookup(&key.reverse(), 150).is_none());
+        assert_eq!(snapshot.lookup(&key, at(150)).unwrap().pid, 4242);
+        assert!(snapshot.lookup(&key.reverse(), at(150)).is_none());
     }
     snapshot.repoll_at(&HashMap::new(), 300, Instant::now(), Duration::ZERO);
     for key in [key4, key6] {
-        assert_eq!(snapshot.lookup(&key, 250).unwrap().pid, 4242);
-        assert!(snapshot.lookup(&key.reverse(), 250).is_none());
-        assert!(snapshot.lookup(&key, 301 + CLOCK_SKEW).is_none());
+        assert_eq!(snapshot.lookup(&key, at(250)).unwrap().pid, 4242);
+        assert!(snapshot.lookup(&key.reverse(), at(250)).is_none());
+        assert!(snapshot.lookup(&key, at(301 + CLOCK_SKEW)).is_none());
     }
 }
 
@@ -540,14 +562,14 @@ fn tcp_live_validity_is_bounded() {
     let live = snapshot.owners.live.clone();
     let interval = Duration::from_nanos(5_000);
     snapshot.repoll(&live, 200, interval);
-    assert!(snapshot.lookup(&key, 250).is_some());
-    assert!(snapshot.lookup(&key, 251 + CLOCK_SKEW).is_none());
-    assert!(snapshot.lookup(&key, 99 - CLOCK_SKEW).is_none());
+    assert!(snapshot.lookup(&key, at(250)).is_some());
+    assert!(snapshot.lookup(&key, at(251 + CLOCK_SKEW)).is_none());
+    assert!(snapshot.lookup(&key, at(99 - CLOCK_SKEW)).is_none());
     snapshot.repoll(&HashMap::new(), 300, interval);
-    assert!(snapshot.lookup(&key, 300).is_some());
-    assert!(snapshot.lookup(&key, 301 + CLOCK_SKEW).is_none());
-    snapshot.repoll(&live, i64::MAX - 1, interval);
-    assert_eq!(*snapshot.owners.valid_until.get_mut(), i64::MAX);
+    assert!(snapshot.lookup(&key, at(300)).is_some());
+    assert!(snapshot.lookup(&key, at(301 + CLOCK_SKEW)).is_none());
+    snapshot.repoll(&live, 200, Duration::MAX);
+    assert!(snapshot.lookup(&key, at(i64::MAX)).is_some());
 }
 
 /// A check that reads neither table, because nothing happened since the last one, keeps both
@@ -567,14 +589,14 @@ fn a_check_that_skips_its_reads_keeps_the_published_tables_current() {
         [by_tuple, by_port.map(|owner| owner.pid)]
     };
     let (sink, _receiver) = EventSink::channel(8);
-    let now = steady_filetime(Instant::now());
+    let now = Instant::now();
     assert_eq!(owners(now), [None, None], "read long ago");
     poller
         .poll(&sink, moment(1), false, false)
         .expect("reads nothing");
-    let next_check = valid_until(now, interval);
-    assert_eq!(owners(next_check + 1), [Some(4242), Some(4242)]);
-    assert_eq!(owners(valid_until(now, interval * 60)), [None, None]);
+    let past_the_next = now + interval + Duration::from_millis(1);
+    assert_eq!(owners(past_the_next), [Some(4242), Some(4242)]);
+    assert_eq!(owners(now + interval * 60), [None, None]);
 }
 
 #[test]
@@ -583,7 +605,7 @@ fn tcp_owner_snapshot_requires_an_exact_full_tuple() {
     let mut contradictory = key;
     contradictory.remote_addr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
 
-    assert!(snapshot.lookup(&contradictory, 150).is_none());
+    assert!(snapshot.lookup(&contradictory, at(150)).is_none());
 }
 
 /// A key a new socket took names the new owner for its events and the closed one for the
@@ -604,11 +626,11 @@ fn a_reused_key_names_the_live_owner_for_new_events_and_the_closed_one_for_old()
     snapshot.repoll_at(&live, 600, t0, Duration::ZERO);
 
     assert_eq!(
-        snapshot.lookup(&key, 550).map(|owner| owner.pid),
+        snapshot.lookup(&key, at(550)).map(|owner| owner.pid),
         Some(8484)
     );
     assert_eq!(
-        snapshot.lookup(&key, 150).map(|owner| owner.pid),
+        snapshot.lookup(&key, at(150)).map(|owner| owner.pid),
         Some(4242)
     );
 
@@ -628,8 +650,8 @@ fn a_reused_key_names_the_live_owner_for_new_events_and_the_closed_one_for_old()
         Duration::ZERO,
     );
     let (address, port) = new.key();
-    assert_eq!(udp.lookup(address, port, 550), Some(new));
-    assert_eq!(udp.lookup(address, port, 150), Some(old));
+    assert_eq!(udp.lookup(address, port, at(550)), Some(new));
+    assert_eq!(udp.lookup(address, port, at(150)), Some(old));
 }
 
 /// An event between two sockets on one key, which only the clocks' skew lets either have, is
@@ -653,7 +675,7 @@ fn an_event_only_the_skew_places_between_two_processes_has_no_owner() {
             Duration::ZERO,
         );
         tcp.repoll(&HashMap::from([(key, seen(pid, 500))]), 300, Duration::ZERO);
-        assert_eq!(tcp.lookup(&key, 400).map(|owner| owner.pid), owner);
+        assert_eq!(tcp.lookup(&key, at(400)).map(|owner| owner.pid), owner);
 
         let new = OwnedUdpEndpoint {
             pid,
@@ -665,7 +687,7 @@ fn an_event_only_the_skew_places_between_two_processes_has_no_owner() {
         udp.repoll(&HashMap::from([bind(old)]), 200, Duration::ZERO);
         udp.repoll(&HashMap::from([bind(new)]), 300, Duration::ZERO);
         let found = |udp: &UdpOwnerSnapshot| {
-            udp.lookup(old.local_addr, old.local_port, 400)
+            udp.lookup(old.local_addr, old.local_port, at(400))
                 .map(|owner| owner.pid)
         };
         assert_eq!(found(&udp), owner);
@@ -794,13 +816,13 @@ fn listener_fallback_rejects_events_before_creation_and_after_snapshot_expiry() 
     let mut snapshot = listening_until(250);
     ingest_tcp_listeners(&[row], &mut snapshot.listeners);
     assert!(
-        snapshot.lookup(&key, 99 - CLOCK_SKEW).is_none(),
+        snapshot.lookup(&key, at(99 - CLOCK_SKEW)).is_none(),
         "a replacement listener cannot own older events"
     );
-    assert_eq!(snapshot.lookup(&key, 100).unwrap().pid, 4242);
-    assert_eq!(snapshot.lookup(&key, 250).unwrap().created, 0);
+    assert_eq!(snapshot.lookup(&key, at(100)).unwrap().pid, 4242);
+    assert_eq!(snapshot.lookup(&key, at(250)).unwrap().created, 0);
     assert!(
-        snapshot.lookup(&key, 251 + CLOCK_SKEW).is_none(),
+        snapshot.lookup(&key, at(251 + CLOCK_SKEW)).is_none(),
         "failed polls cannot extend listener validity"
     );
 }
@@ -815,7 +837,7 @@ fn listener_fallback_rejects_missing_creation_time() {
         &[tcp4_row(TCP_STATE_LISTEN, 4242, 0)],
         &mut snapshot.listeners,
     );
-    assert!(snapshot.lookup(&key, 150).is_none());
+    assert!(snapshot.lookup(&key, at(150)).is_none());
 }
 
 #[test]
@@ -839,7 +861,7 @@ fn listener_fallback_attributes_inbound_when_the_tuple_is_absent() {
         sharer: 0,
     };
     let owner = snapshot
-        .lookup(&inbound, 150)
+        .lookup(&inbound, at(150))
         .expect("the listener owns the local port");
     assert_eq!(owner.pid, 4242);
     assert_eq!(
@@ -851,7 +873,7 @@ fn listener_fallback_attributes_inbound_when_the_tuple_is_absent() {
     std::mem::swap(&mut outbound.local_addr, &mut outbound.remote_addr);
     std::mem::swap(&mut outbound.local_port, &mut outbound.remote_port);
     assert!(
-        snapshot.lookup(&outbound, 150).is_none(),
+        snapshot.lookup(&outbound, at(150)).is_none(),
         "a listener must not claim a flow on the peer's port"
     );
 }
@@ -881,7 +903,8 @@ fn listener_fallback_reaches_a_dual_stack_listener() {
         remote_port: 51_000,
         sharer: 0,
     };
-    let owner = |snapshot: &TcpOwnerSnapshot| snapshot.lookup(&inbound, 150).map(|owner| owner.pid);
+    let owner =
+        |snapshot: &TcpOwnerSnapshot| snapshot.lookup(&inbound, at(150)).map(|owner| owner.pid);
     assert_eq!(owner(&snapshot), Some(6));
     listen(&mut snapshot, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 4_242);
     assert_eq!(
@@ -919,7 +942,7 @@ fn a_udp_bind_on_the_ipv6_wildcard_owns_ipv4_traffic() {
     snapshot.repoll(&live, 200, Duration::ZERO);
     let owner = |address: IpAddr, port| {
         snapshot
-            .lookup(address, port, 150)
+            .lookup(address, port, at(150))
             .map(|endpoint| endpoint.pid)
     };
     assert_eq!(
@@ -941,7 +964,7 @@ fn exact_socket_owner_wins_over_a_listener_fallback() {
             established: false,
         },
     );
-    let owner = snapshot.lookup(&key, 150).expect("exact owner");
+    let owner = snapshot.lookup(&key, at(150)).expect("exact owner");
     assert_eq!(owner.pid, 4242);
     assert!(owner.created > 0, "an exact owner keeps its cookie");
 }
@@ -976,7 +999,7 @@ fn ambiguous_listener_is_not_attributed() {
         remote_port: 51_000,
         sharer: 0,
     };
-    assert!(snapshot.lookup(&inbound, 150).is_none());
+    assert!(snapshot.lookup(&inbound, at(150)).is_none());
 }
 
 #[test]
@@ -1120,10 +1143,10 @@ fn conflicting_udp_binds_are_ambiguous_instead_of_last_write() {
     let mut snapshot = UdpOwnerSnapshot::default();
     snapshot.repoll(&map, 200, Duration::ZERO);
     let shared = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
-    assert!(snapshot.lookup(shared, 53, 150).is_none());
+    assert!(snapshot.lookup(shared, 53, at(150)).is_none());
     // It names no owner because the port is shared, which a port nothing is bound to is not.
-    assert!(snapshot.is_shared(shared, 53, 150));
-    assert!(!snapshot.is_shared(shared, 54, 150));
+    assert!(snapshot.is_shared(shared, 53, at(150)));
+    assert!(!snapshot.is_shared(shared, 54, at(150)));
 }
 
 #[test]
@@ -1144,23 +1167,23 @@ fn ambiguous_exact_bind_does_not_fall_back_to_a_wildcard_owner() {
     let mut snapshot = UdpOwnerSnapshot::default();
     snapshot.repoll(&live, 200, Duration::ZERO);
     assert!(
-        snapshot.lookup(specific, 53, 150).is_none(),
+        snapshot.lookup(specific, 53, at(150)).is_none(),
         "an ambiguous exact bind must not inherit a wildcard owner"
     );
-    assert!(snapshot.is_shared(specific, 53, 150));
+    assert!(snapshot.is_shared(specific, 53, at(150)));
     assert!(
-        !snapshot.is_shared(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)), 53, 150),
+        !snapshot.is_shared(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)), 53, at(150)),
         "another address has the wildcard's one owner"
     );
     assert_eq!(
         snapshot
-            .lookup(wildcard, 53, 150)
+            .lookup(wildcard, 53, at(150))
             .map(|endpoint| endpoint.pid),
         Some(99)
     );
     assert_eq!(
         snapshot
-            .lookup(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)), 53, 150)
+            .lookup(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)), 53, at(150))
             .map(|endpoint| endpoint.pid),
         Some(99),
         "a missing exact bind may still use a unique wildcard"
@@ -1187,15 +1210,19 @@ fn udp_validity_is_bounded_and_closed_generations_stay_strict() {
         let interval = Duration::from_nanos(5_000);
         snapshot.repoll(&live, 200, interval);
         for address in [addr, local] {
-            assert!(snapshot.lookup(address, endpoint.local_port, 250).is_some());
             assert!(
                 snapshot
-                    .lookup(address, endpoint.local_port, 251 + CLOCK_SKEW)
+                    .lookup(address, endpoint.local_port, at(250))
+                    .is_some()
+            );
+            assert!(
+                snapshot
+                    .lookup(address, endpoint.local_port, at(251 + CLOCK_SKEW))
                     .is_none()
             );
             assert!(
                 snapshot
-                    .lookup(address, endpoint.local_port, 99 - CLOCK_SKEW)
+                    .lookup(address, endpoint.local_port, at(99 - CLOCK_SKEW))
                     .is_none()
             );
         }
@@ -1211,14 +1238,14 @@ fn udp_validity_is_bounded_and_closed_generations_stay_strict() {
         );
         assert_eq!(
             snapshot
-                .lookup(local, endpoint.local_port, 400)
+                .lookup(local, endpoint.local_port, at(400))
                 .unwrap()
                 .pid,
             99
         );
         assert_eq!(
             snapshot
-                .lookup(local, endpoint.local_port, 250)
+                .lookup(local, endpoint.local_port, at(250))
                 .unwrap()
                 .pid,
             42
@@ -1226,11 +1253,12 @@ fn udp_validity_is_bounded_and_closed_generations_stay_strict() {
         snapshot.repoll(&HashMap::new(), 450, interval);
         assert!(
             snapshot
-                .lookup(local, endpoint.local_port, 451 + CLOCK_SKEW)
+                .lookup(local, endpoint.local_port, at(451 + CLOCK_SKEW))
                 .is_none()
         );
-        snapshot.repoll(&live, i64::MAX - 1, interval);
-        assert_eq!(*snapshot.binds.valid_until.get_mut(), i64::MAX);
+        snapshot.repoll(&live, 200, Duration::MAX);
+        let endless = snapshot.lookup(local, endpoint.local_port, at(i64::MAX));
+        assert!(endless.is_some());
     }
 }
 
@@ -1247,9 +1275,9 @@ fn sockets_of_one_process_on_a_bind_name_it_without_a_cookie() {
     let mut snapshot = UdpOwnerSnapshot::default();
     snapshot.repoll(&map, 200, Duration::ZERO);
     let at = |snapshot: &UdpOwnerSnapshot, time| {
-        assert!(!snapshot.is_shared(bind.local_addr, bind.local_port, time));
+        assert!(!snapshot.is_shared(bind.local_addr, bind.local_port, at(time)));
         snapshot
-            .lookup(bind.local_addr, bind.local_port, time)
+            .lookup(bind.local_addr, bind.local_port, at(time))
             .map(|owner| (owner.pid, owner.created))
     };
     assert_eq!(
@@ -1292,7 +1320,7 @@ fn newest_closed_udp_generation_replaces_the_older_one() {
 
     assert_eq!(
         snapshot
-            .lookup(new.local_addr, new.local_port, 650)
+            .lookup(new.local_addr, new.local_port, at(650))
             .map(|owner| owner.pid),
         Some(8484)
     );
@@ -1382,13 +1410,13 @@ fn closed_owners_outlive_later_polls_until_their_grace_ends() {
         (301 + CLOCK_SKEW, None),
     ] {
         assert_eq!(
-            tcp.lookup(&key, event).map(|owner| owner.pid),
+            tcp.lookup(&key, at(event)).map(|owner| owner.pid),
             pid,
             "{event}"
         );
     }
     tcp.repoll_at(&HashMap::new(), 500, grace_ends, Duration::ZERO);
-    assert!(tcp.lookup(&key, 250).is_none(), "its grace has ended");
+    assert!(tcp.lookup(&key, at(250)).is_none(), "its grace has ended");
 
     let endpoint = udp_endpoint(4242, 100);
     let mut udp = UdpOwnerSnapshot::default();
@@ -1403,11 +1431,11 @@ fn closed_owners_outlive_later_polls_until_their_grace_ends() {
         (300, Some(endpoint)),
         (301 + CLOCK_SKEW, None),
     ] {
-        assert_eq!(udp.lookup(address, port, event), owner, "{event}");
+        assert_eq!(udp.lookup(address, port, at(event)), owner, "{event}");
     }
     udp.repoll_at(&HashMap::new(), 500, grace_ends, Duration::ZERO);
     assert!(
-        udp.lookup(address, port, 250).is_none(),
+        udp.lookup(address, port, at(250)).is_none(),
         "its grace has ended"
     );
 }
@@ -1430,8 +1458,8 @@ fn at_the_closed_owner_bound_the_ones_whose_grace_ends_first_are_dropped() {
         let (key, seen) = tcp_seen_on(port, 100);
         let closed = Closed {
             owner: seen,
-            opened: 100,
-            valid_through: 200,
+            opened: Some(at(100)),
+            valid_through: at(200),
             keep_until: keep_until(port),
         };
         tcp.owners.closed.insert(key, closed);
@@ -1440,7 +1468,11 @@ fn at_the_closed_owner_bound_the_ones_whose_grace_ends_first_are_dropped() {
     assert_eq!(tcp.owners.closed.len(), MAX_CLOSED_OWNERS);
     for port in 1..=bound + 2 {
         let (key, _) = tcp_seen_on(port, 100);
-        assert_eq!(tcp.lookup(&key, 150).is_some(), port > 2, "TCP port {port}");
+        assert_eq!(
+            tcp.lookup(&key, at(150)).is_some(),
+            port > 2,
+            "TCP port {port}"
+        );
     }
 
     let on = |port| OwnedUdpEndpoint {
@@ -1453,8 +1485,8 @@ fn at_the_closed_owner_bound_the_ones_whose_grace_ends_first_are_dropped() {
     for port in 1..=bound {
         let closed = Closed {
             owner: UdpBind::Unique(on(port)),
-            opened: 100,
-            valid_through: 200,
+            opened: Some(at(100)),
+            valid_through: at(200),
             keep_until: keep_until(port),
         };
         udp.binds.closed.insert(on(port).key(), closed);
@@ -1464,7 +1496,7 @@ fn at_the_closed_owner_bound_the_ones_whose_grace_ends_first_are_dropped() {
     for port in 1..=bound + 2 {
         let (address, port_number) = on(port).key();
         assert_eq!(
-            udp.lookup(address, port_number, 150).is_some(),
+            udp.lookup(address, port_number, at(150)).is_some(),
             port > 2,
             "UDP port {port}"
         );

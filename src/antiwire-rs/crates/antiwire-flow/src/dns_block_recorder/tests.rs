@@ -4,7 +4,7 @@ use crate::correlator::DnsAttributionStatus;
 use crate::test_support::{
     NO_SUCH_PID, app_path, instant_of, seed_own_process, seed_system_resolver, timestamp_of,
 };
-use crate::timestamps::unix_ms;
+use crate::timestamps::{from_unix_ms, unix_ms};
 use crate::worker_join::WORKER_JOIN_TIMEOUT;
 use antiwire_events::{AlertKind, NotificationHub};
 
@@ -60,14 +60,13 @@ fn assert_reconciles_delivery_order(order: DeliveryOrder, caller_pid: u32) {
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
     seed_system_resolver(&app_resolver);
-    let asked = Timestamp::now();
     let query = test_support::query_event(
         "race.test",
         None,
         Some(caller_pid),
         Some(NO_SUCH_PID),
         DnsCorrelationId::default(),
-        asked,
+        Instant::now(),
     );
     app_resolver.processes().started(
         caller_pid,
@@ -168,7 +167,7 @@ fn query_event(
     domain: &str,
     logging_pid: Option<u32>,
     requesting_pid: u32,
-    asked: Timestamp,
+    asked: Instant,
 ) -> DnsQueryEvent {
     test_support::query_event(
         domain,
@@ -182,13 +181,7 @@ fn query_event(
 
 /// Hands `recorder` a query of `domain` blocked just now.
 fn block_now(recorder: &DnsBlockRecorder, domain: &str, ownership: Ownership) {
-    recorder.record_blocked_query(
-        domain,
-        ownership,
-        &[],
-        OffsetDateTime::now_utc(),
-        Instant::now(),
-    );
+    recorder.record_blocked_query(domain, ownership, &[], Timestamp::now());
 }
 
 /// The resolved socket owner is frequently the system resolver, whose
@@ -205,7 +198,7 @@ fn resolver_owned_block_falls_back_to_the_recorded_caller() {
         .processes()
         .started(caller, r"C:\apps\caller.exe", "caller.exe", 0);
 
-    correlator.record_query(&query_event("github.com", None, caller, Timestamp::now()));
+    correlator.record_query(&query_event("github.com", None, caller, Instant::now()));
     block_now(&recorder, "github.com", Ownership::Resolved(NO_SUCH_PID));
 
     assert_eq!(wait_for_persisted_app(&store).0, "caller.exe");
@@ -240,7 +233,7 @@ fn a_program_started_before_the_system_clock_was_set_back_is_still_named() {
             app_resolver.processes().process_started(&process, started);
 
             let owner = if sent_by_the_resolver {
-                correlator.record_query(&query_event("github.com", None, caller, asked));
+                correlator.record_query(&query_event("github.com", None, caller, asked.at));
                 NO_SUCH_PID
             } else {
                 caller
@@ -261,7 +254,7 @@ fn a_program_started_before_the_system_clock_was_set_back_is_still_named() {
 /// clock, so a block then went to the resolver, or to no one.
 #[test]
 fn a_system_clock_set_between_a_query_and_its_block_does_not_part_them() {
-    for set_by in [time::Duration::seconds(-20), time::Duration::seconds(20)] {
+    for set_by_ms in [-20_000, 20_000] {
         let (_dir, store) = test_support::fixture();
         let correlator = Arc::new(DnsQueryCorrelator::default());
         let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
@@ -272,16 +265,22 @@ fn a_system_clock_set_between_a_query_and_its_block_does_not_part_them() {
             .started(caller, r"C:\apps\caller.exe", "caller.exe", 0);
 
         let asked = Timestamp::now();
-        correlator.record_query(&query_event("github.com", None, caller, asked));
+        correlator.record_query(&query_event("github.com", None, caller, asked.at));
         recorder.record_blocked_query(
             "github.com",
             Ownership::Resolved(NO_SUCH_PID),
             &[],
-            OffsetDateTime::now_utc() + set_by,
-            asked.at + Duration::from_millis(5),
+            Timestamp {
+                at: asked.at + Duration::from_millis(5),
+                unix_ms: asked.unix_ms.saturating_add_signed(set_by_ms),
+            },
         );
 
-        assert_eq!(wait_for_persisted_app(&store).0, "caller.exe", "{set_by}");
+        assert_eq!(
+            wait_for_persisted_app(&store).0,
+            "caller.exe",
+            "{set_by_ms}"
+        );
     }
 }
 
@@ -307,13 +306,13 @@ fn scoped_ambiguity_falls_back_to_the_nearest_caller() {
         "github.com",
         Some(NO_SUCH_PID),
         nearest,
-        timestamp_of(blocked_ms - 40),
+        instant_of(blocked_ms - 40),
     ));
     correlator.record_query(&query_event(
         "github.com",
         Some(NO_SUCH_PID),
         older,
-        timestamp_of(blocked_ms - 3_000),
+        instant_of(blocked_ms - 3_000),
     ));
     block_now(&recorder, "github.com", Ownership::Resolved(NO_SUCH_PID));
 
@@ -340,7 +339,7 @@ fn near_simultaneous_callers_fall_back_to_the_socket_owner() {
 
     let blocked_ms = netmetrics_core::unix_now_ms();
     for (caller, before) in [(first, 100), (second, 200)] {
-        let asked = timestamp_of(blocked_ms - before);
+        let asked = instant_of(blocked_ms - before);
         correlator.record_query(&query_event("github.com", None, caller, asked));
     }
     block_now(&recorder, "github.com", Ownership::Resolved(NO_SUCH_PID));
@@ -405,8 +404,7 @@ fn a_direct_block_is_not_given_to_another_caller_of_the_name() {
     app_resolver
         .processes()
         .started(other, r"C:\apps\other.exe", "other.exe", 0);
-    let asked = Timestamp::now();
-    correlator.record_query(&query_event("github.com", None, other, asked));
+    correlator.record_query(&query_event("github.com", None, other, Instant::now()));
     seed_own_process(&app_resolver);
     let sender = Ownership::Resolved(std::process::id());
 
@@ -429,8 +427,7 @@ fn a_block_whose_sender_is_heard_of_late_is_still_its_own() {
     app_resolver
         .processes()
         .started(other, r"C:\apps\other.exe", "other.exe", 0);
-    let asked = Timestamp::now();
-    correlator.record_query(&query_event("github.com", None, other, asked));
+    correlator.record_query(&query_event("github.com", None, other, Instant::now()));
     let sender = Ownership::Resolved(std::process::id());
 
     block_now(&recorder, "github.com", sender);
@@ -472,23 +469,17 @@ fn a_block_whose_owner_started_after_the_query_waits() {
     let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, WAIT);
-    let sent_at = OffsetDateTime::now_utc();
+    let sent_at = Timestamp::now();
     let processes = app_resolver.processes();
     processes.started(
         NO_SUCH_PID,
         r"C:\apps\later.exe",
         "later.exe",
-        unix_ms(sent_at) + 5_000,
+        sent_at.unix_ms + 5_000,
     );
     processes.process_stopped(NO_SUCH_PID, Timestamp::now());
 
-    recorder.record_blocked_query(
-        "github.com",
-        Ownership::Resolved(NO_SUCH_PID),
-        &[],
-        sent_at,
-        Instant::now(),
-    );
+    recorder.record_blocked_query("github.com", Ownership::Resolved(NO_SUCH_PID), &[], sent_at);
 
     let deadline = Instant::now() + Duration::from_secs(1);
     while recorder.pending_reconciliation_count() == 0 {
@@ -879,8 +870,7 @@ fn pending_test_block(domain: &str, timestamp: OffsetDateTime) -> PendingBlock {
         domain: domain.to_owned(),
         ownership: Ownership::NotFound,
         blocklist_names: Vec::new(),
-        timestamp,
-        at: instant_of(unix_ms(timestamp)),
+        blocked_at: timestamp_of(unix_ms(timestamp)),
     }
 }
 
@@ -912,7 +902,7 @@ fn record_caller(
     pid: u32,
     timestamp: OffsetDateTime,
 ) {
-    let asked = timestamp_of(unix_ms(timestamp));
+    let asked = instant_of(unix_ms(timestamp));
     correlator.record_query(&query_event(domain, None, pid, asked));
 }
 
@@ -1487,7 +1477,7 @@ async fn records_blocked_dns_query_in_connection_logs() {
 fn correlates_blocked_dns_to_etw_caller() {
     let correlator = Arc::new(DnsQueryCorrelator::default());
 
-    let now = Timestamp::now();
+    let now = Instant::now();
 
     // ETW event: ClientPID = 5555, Dnscache PID = 1000
     correlator.record_query(&test_support::query_event(
@@ -1499,7 +1489,7 @@ fn correlates_blocked_dns_to_etw_caller() {
         now,
     ));
 
-    let correlation = correlator.correlate("malware.test", 1000, now.at);
+    let correlation = correlator.correlate("malware.test", 1000, now);
     assert_eq!(correlation.requesting_pid, Some(5555));
     assert_eq!(correlation.resolver_pid, Some(1000));
     assert!(!correlation.ambiguous);
@@ -1508,7 +1498,7 @@ fn correlates_blocked_dns_to_etw_caller() {
 #[test]
 fn distinct_callers_for_same_domain_dedup_separately() {
     let correlator = DnsQueryCorrelator::new(100, Duration::from_secs(1));
-    let (now, later) = (moment(0), moment(2_500));
+    let (now, later) = (moment(0).at, moment(2_500).at);
 
     correlator.record_query(&test_support::query_event(
         "blocked.test",
@@ -1528,8 +1518,8 @@ fn distinct_callers_for_same_domain_dedup_separately() {
         later,
     ));
 
-    let corr1 = correlator.correlate("blocked.test", 1000, now.at);
-    let corr2 = correlator.correlate("blocked.test", 1000, later.at);
+    let corr1 = correlator.correlate("blocked.test", 1000, now);
+    let corr2 = correlator.correlate("blocked.test", 1000, later);
 
     let pid1 = corr1.requesting_pid.unwrap_or(1000);
     let pid2 = corr2.requesting_pid.unwrap_or(1000);
@@ -1607,19 +1597,17 @@ fn a_block_with_no_owner_never_repeats_a_recorded_one() {
 fn a_repeat_does_not_put_off_the_next_row() {
     let mut recent = RecentLru::new(10);
     let recorded = Instant::now();
-    let window = Duration::from_millis(DNS_BLOCK_COLLAPSE_MS);
+    let window = DNS_BLOCK_COLLAPSE_WINDOW;
+    let tick = Duration::from_millis(1);
     let key = recorded_key(41, "blocked.test");
 
     assert!(!recent.repeats_recorded(&key, recorded));
-    assert!(recent.repeats_recorded(
-        &key,
-        recorded + Duration::from_millis(DNS_BLOCK_COLLAPSE_MS - 1)
-    ));
+    assert!(recent.repeats_recorded(&key, recorded + window.saturating_sub(tick)));
     assert!(
         !recent.repeats_recorded(&key, recorded + window),
         "the window runs from the recorded row, not from the last repeat"
     );
-    assert!(recent.repeats_recorded(&key, recorded + window + Duration::from_millis(1)));
+    assert!(recent.repeats_recorded(&key, recorded + window + tick));
 }
 
 /// The regression this guards: one lookup arrives as a query per record type,
@@ -1635,24 +1623,27 @@ fn the_queries_of_one_lookup_are_recorded_once() {
     processes.started(first_pid, r"C:\apps\first.exe", "first.exe", 0);
     processes.started(second_pid, r"C:\apps\second.exe", "second.exe", 0);
     let siem = worker.siem.clone();
-    let (asked, asked_at) = (OffsetDateTime::now_utc(), Instant::now());
-    let block = |domain, pid, after_ms| {
-        let after = Duration::from_millis(after_ms);
-        PendingBlock {
-            at: asked_at + after,
-            ..socket_owned_test_block(domain, pid, asked + after)
-        }
+    let asked_at = Timestamp::now();
+    let asked = from_unix_ms(asked_at.unix_ms).expect("a date");
+    let next_lookup = u64::try_from(DNS_BLOCK_COLLAPSE_WINDOW.as_millis()).expect("a few seconds");
+    let block = |domain, pid, after_ms| PendingBlock {
+        blocked_at: Timestamp {
+            at: asked_at.at + Duration::from_millis(after_ms),
+            unix_ms: asked_at.unix_ms + after_ms,
+        },
+        ..socket_owned_test_block(domain, pid, asked)
     };
     let (tx, rx) = mpsc::sync_channel(16);
-    for (after_ms, set_by) in (0..).zip([0, 0, 1, -1]) {
+    for (after_ms, set_by_ms) in (0..).zip([0, 0, 3_600_000, -3_600_000]) {
         let mut query = block("repeat.example", first_pid, after_ms);
-        query.timestamp += time::Duration::hours(set_by);
+        let dated = &mut query.blocked_at.unix_ms;
+        *dated = dated.saturating_add_signed(set_by_ms);
         tx.send(query).expect("queue block");
     }
     for block in [
         block("repeat.example", second_pid, 0),
         block("other.example", first_pid, 0),
-        block("repeat.example", first_pid, DNS_BLOCK_COLLAPSE_MS),
+        block("repeat.example", first_pid, next_lookup),
         pending_test_block("repeat.example", asked),
         pending_test_block("repeat.example", asked),
     ] {
@@ -1688,7 +1679,7 @@ fn the_queries_of_one_lookup_are_recorded_once() {
     let mut expected = [
         row("first.exe", "other.example", 0),
         row("first.exe", "repeat.example", 0),
-        row("first.exe", "repeat.example", DNS_BLOCK_COLLAPSE_MS),
+        row("first.exe", "repeat.example", next_lookup),
         row("second.exe", "repeat.example", 0),
         row(unknown, "repeat.example", 0),
         row(unknown, "repeat.example", 0),
@@ -1948,8 +1939,7 @@ async fn blocked_dns_names_and_labels_are_sanitized() {
         "evil\nexample.com",
         Ownership::Resolved(pid),
         &["list\ninjected".to_owned()],
-        now,
-        Instant::now(),
+        Timestamp::now(),
     );
 
     wait_for_domain_log(&store, "evilexample.com");
@@ -2035,7 +2025,6 @@ fn an_early_reconciliation_is_counted() {
             pending_test_block(&format!("early-{index}.example"), now),
             &mut pending,
             &mut recent,
-            dns_dedup_window(),
             &mut batch,
         );
     }

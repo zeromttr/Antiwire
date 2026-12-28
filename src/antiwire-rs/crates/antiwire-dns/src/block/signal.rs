@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use antiwire_policy::RecentLru;
-use antiwire_tuning::{BLOCK_SIGNAL_THROTTLE_MS, DNS_BLOCK_SIGNAL_QUEUE_CAPACITY};
+use antiwire_tuning::{BLOCK_SIGNAL_THROTTLE, DNS_BLOCK_SIGNAL_QUEUE_CAPACITY};
 use hickory_proto::rr::RecordType;
+use netmetrics_core::Timestamp;
 use parking_lot::Mutex;
 use tracing::{info, warn};
 
@@ -18,8 +19,7 @@ use crate::port_mapper::{Ownership, PendingOwner, Purpose, QueryClient};
 struct BlockSignalEvent {
     domain: String,
     owner: PendingOwner,
-    timestamp: time::OffsetDateTime,
-    at: Instant,
+    blocked_at: Timestamp,
     blocklist_names: Vec<String>,
 }
 
@@ -125,8 +125,7 @@ impl BlockSignalLogger {
         let event = BlockSignalEvent {
             domain: domain.to_owned(),
             owner,
-            timestamp: time::OffsetDateTime::now_utc(),
-            at: Instant::now(),
+            blocked_at: Timestamp::now(),
             blocklist_names,
         };
         if worker.submit(event).is_err() {
@@ -141,13 +140,12 @@ impl BlockSignalLogger {
     }
 
     fn should_signal(&self, domain: &str) -> bool {
-        let throttle = Duration::from_millis(BLOCK_SIGNAL_THROTTLE_MS as u64);
         let now = Instant::now();
         // Borrowed probe: a throttled repeat of the same domain allocates
         // nothing; the owned key is created only when it is admitted.
         self.recent
             .lock()
-            .should_admit_borrowed(domain, now, throttle)
+            .should_admit_borrowed(domain, now, BLOCK_SIGNAL_THROTTLE)
     }
 }
 
@@ -156,8 +154,7 @@ fn record_blocked_query(sink: &dyn DnsBlockSink, event: BlockSignalEvent) {
         &event.domain,
         event.owner.resolve(Purpose::BlockedQuery),
         &event.blocklist_names,
-        event.timestamp,
-        event.at,
+        event.blocked_at,
     );
 }
 
@@ -185,8 +182,7 @@ mod tests {
             _domain: &str,
             ownership: crate::port_mapper::Ownership,
             _blocklist_names: &[String],
-            _timestamp: time::OffsetDateTime,
-            _at: Instant,
+            _blocked_at: Timestamp,
         ) {
             *self.ownership.lock() = Some(ownership);
         }
@@ -205,8 +201,7 @@ mod tests {
             BlockSignalEvent {
                 domain: "blocked.example".to_owned(),
                 owner: PendingOwner::Resolved(Ownership::Resolved(4242)),
-                timestamp: time::OffsetDateTime::now_utc(),
-                at: Instant::now(),
+                blocked_at: Timestamp::now(),
                 blocklist_names: Vec::new(),
             },
         );
@@ -255,8 +250,7 @@ mod tests {
             _domain: &str,
             _ownership: netmetrics::Ownership,
             _blocklist_names: &[String],
-            _timestamp: time::OffsetDateTime,
-            _at: Instant,
+            _blocked_at: Timestamp,
         ) {
             self.recorded.fetch_add(1, Ordering::Relaxed);
         }

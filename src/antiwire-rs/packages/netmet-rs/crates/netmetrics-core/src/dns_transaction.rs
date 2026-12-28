@@ -1,9 +1,7 @@
 #![allow(missing_docs)]
 
 use crate::expiring_map::ExpiringMap;
-use crate::{
-    DnsCallerIdentity, DnsCorrelationId, DnsQueryObservation, Protocol, Timestamp, canonicalize_ip,
-};
+use crate::{DnsCallerIdentity, DnsCorrelationId, DnsQueryObservation, Protocol, canonicalize_ip};
 use hickory_proto::op::{Header, MessageType, Query};
 use hickory_proto::rr::{DNSClass, Name, RData, Record};
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
@@ -109,9 +107,9 @@ impl DnsTransactionTracker {
         &mut self,
         packet: DnsPacket,
         caller: DnsCallerIdentity,
-        now: Timestamp,
+        now: Instant,
     ) -> Option<DnsMessageObservation> {
-        self.pending.expire((now.at, u64::MAX));
+        self.pending.expire((now, u64::MAX));
         if packet.opcode != 0 || packet.qclass == 0 || packet.question.is_empty() {
             return None;
         }
@@ -120,7 +118,7 @@ impl DnsTransactionTracker {
             if packet.rcode != 0 {
                 return None;
             }
-            let expires_at = now.at + QUERY_TIMEOUT;
+            let expires_at = now + QUERY_TIMEOUT;
             if let Some(outstanding) = self.pending.get_mut(&key) {
                 if outstanding.caller.requesting_pid.is_none() {
                     outstanding.caller = caller;
@@ -158,7 +156,7 @@ impl DnsTransactionTracker {
 }
 
 /// The process-level event for `packet`, a query or the response to `query`.
-fn query_event(packet: &DnsPacket, query: &PendingQuery, now: Timestamp) -> DnsQueryObservation {
+fn query_event(packet: &DnsPacket, query: &PendingQuery, at: Instant) -> DnsQueryObservation {
     DnsQueryObservation {
         name: packet.question.clone(),
         caller: query.caller,
@@ -166,7 +164,7 @@ fn query_event(packet: &DnsPacket, query: &PendingQuery, now: Timestamp) -> DnsQ
             activity_id: None,
             query_blob: Some(query.generation),
         },
-        timestamp: now,
+        at,
     }
 }
 
@@ -395,7 +393,7 @@ fn name_text(name: &Name) -> Option<String> {
 mod tests {
     use super::*;
     use crate::test_support::{
-        QUESTION_NAME, dns_message, dns_name as encode_name, ipv4_udp, moment, mutate,
+        QUESTION_NAME, at, dns_message, dns_name as encode_name, ipv4_udp, mutate,
         push_a_record as push_a_for_question, push_record,
     };
     use proptest::prelude::*;
@@ -438,7 +436,7 @@ mod tests {
     /// The message a captured datagram carries, read as a capture reads it.
     fn parse_dns_packet(packet: &[u8]) -> Option<DnsPacket> {
         crate::DnsStreamReassembler::default()
-            .observe(packet, moment(0).at)
+            .observe(packet, at(0))
             .pop()
     }
 
@@ -455,7 +453,7 @@ mod tests {
     fn response_requires_exact_outstanding_query_and_is_consumed() {
         let mut tracker = DnsTransactionTracker::new(8);
         let sent = tracker
-            .observe(dns_packet(false, 7, 50_000, [0; 4]), caller(42), moment(0))
+            .observe(dns_packet(false, 7, 50_000, [0; 4]), caller(42), at(0))
             .expect("the query is reported when it is sent");
         assert_eq!(sent.query.name, "example.test");
         assert_eq!(sent.query.caller.requesting_pid, Some(42));
@@ -463,16 +461,16 @@ mod tests {
         let none = DnsCallerIdentity::default();
         assert!(
             tracker
-                .observe(dns_packet(true, 8, 50_000, [1, 2, 3, 4]), none, moment(1))
+                .observe(dns_packet(true, 8, 50_000, [1, 2, 3, 4]), none, at(1))
                 .is_none()
         );
         assert!(
             tracker
-                .observe(dns_packet(true, 7, 50_001, [1, 2, 3, 4]), none, moment(1))
+                .observe(dns_packet(true, 7, 50_001, [1, 2, 3, 4]), none, at(1))
                 .is_none()
         );
         let matched = tracker
-            .observe(dns_packet(true, 7, 50_000, [1, 2, 3, 4]), none, moment(1))
+            .observe(dns_packet(true, 7, 50_000, [1, 2, 3, 4]), none, at(1))
             .expect("matched response");
         assert_eq!(matched.query.caller.requesting_pid, Some(42));
         assert_eq!(
@@ -482,7 +480,7 @@ mod tests {
         assert_eq!(matched.resolution.expect("answer").pid, 42);
         assert!(
             tracker
-                .observe(dns_packet(true, 7, 50_000, [1, 2, 3, 4]), none, moment(2))
+                .observe(dns_packet(true, 7, 50_000, [1, 2, 3, 4]), none, at(2))
                 .is_none()
         );
     }
@@ -491,49 +489,20 @@ mod tests {
     fn timeout_and_capacity_are_bounded() {
         let mut tracker = DnsTransactionTracker::new(1);
         let none = DnsCallerIdentity::default();
-        tracker.observe(dns_packet(false, 1, 40_001, [0; 4]), caller(1), moment(0));
-        tracker.observe(dns_packet(false, 2, 40_002, [0; 4]), caller(2), moment(1));
+        tracker.observe(dns_packet(false, 1, 40_001, [0; 4]), caller(1), at(0));
+        tracker.observe(dns_packet(false, 2, 40_002, [0; 4]), caller(2), at(1));
         assert_eq!(tracker.pending.len(), 1);
         assert!(
             tracker
-                .observe(dns_packet(true, 1, 40_001, [1, 1, 1, 1]), none, moment(2))
+                .observe(dns_packet(true, 1, 40_001, [1, 1, 1, 1]), none, at(2))
                 .is_none()
         );
         assert!(
             tracker
-                .observe(
-                    dns_packet(true, 2, 40_002, [1, 1, 1, 1]),
-                    none,
-                    moment(10_001)
-                )
+                .observe(dns_packet(true, 2, 40_002, [1, 1, 1, 1]), none, at(10_001))
                 .is_none()
         );
         assert!(tracker.pending.is_empty());
-    }
-
-    #[test]
-    fn a_response_finds_its_query_however_the_clock_was_set_in_between() {
-        for step in [-3_600_000, 0, 3_600_000] {
-            let mut tracker = DnsTransactionTracker::new(8);
-            tracker.observe(
-                dns_packet(false, 1, 40_000, [0; 4]),
-                caller(42),
-                moment(4_000_000),
-            );
-            let mut answered = moment(4_000_020);
-            answered.unix_ms = answered.unix_ms.checked_add_signed(step).unwrap();
-            let response = tracker.observe(
-                dns_packet(true, 1, 40_000, [1, 2, 3, 4]),
-                DnsCallerIdentity::default(),
-                answered,
-            );
-            let resolution = response.and_then(|seen| seen.resolution);
-            assert_eq!(
-                resolution.map(|resolution| resolution.pid),
-                Some(42),
-                "clock set by {step} ms"
-            );
-        }
     }
 
     /// A query seen again is not reported again, so a second event with the query's
@@ -542,13 +511,13 @@ mod tests {
     fn a_failed_lookup_is_matched_to_its_query_and_resolves_nothing() {
         let mut tracker = DnsTransactionTracker::new(8);
         let sent = tracker
-            .observe(dns_packet(false, 1, 40_000, [0; 4]), caller(9), moment(0))
+            .observe(dns_packet(false, 1, 40_000, [0; 4]), caller(9), at(0))
             .expect("the query is reported when it is sent");
         let mut response = dns_packet(true, 1, 40_000, [0; 4]);
         response.rcode = 3;
         response.answers.clear();
         let failed = tracker
-            .observe(response, DnsCallerIdentity::default(), moment(1))
+            .observe(response, DnsCallerIdentity::default(), at(1))
             .expect("a failed lookup is still a lookup");
         assert!(sent.query.correlation.query_blob.is_some());
         assert_eq!(
@@ -563,13 +532,13 @@ mod tests {
     fn rejects_wrong_question_and_wrong_transport_responses() {
         let mut tracker = DnsTransactionTracker::new(8);
         let none = DnsCallerIdentity::default();
-        tracker.observe(dns_packet(false, 1, 40_000, [0; 4]), caller(1), moment(0));
+        tracker.observe(dns_packet(false, 1, 40_000, [0; 4]), caller(1), at(0));
         let mut response = dns_packet(true, 1, 40_000, [1, 1, 1, 1]);
         response.question = "forged.test".to_owned();
-        assert!(tracker.observe(response, none, moment(1)).is_none());
+        assert!(tracker.observe(response, none, at(1)).is_none());
         let mut response = dns_packet(true, 1, 40_000, [1, 1, 1, 1]);
         response.protocol = Protocol::Tcp;
-        assert!(tracker.observe(response, none, moment(1)).is_none());
+        assert!(tracker.observe(response, none, at(1)).is_none());
     }
 
     /// A capture shows a loopback query leaving and arriving. The second sighting carries
@@ -579,16 +548,12 @@ mod tests {
         let mut tracker = DnsTransactionTracker::new(8);
         assert!(
             tracker
-                .observe(dns_packet(false, 5, 40_000, [0; 4]), caller(7), moment(0))
+                .observe(dns_packet(false, 5, 40_000, [0; 4]), caller(7), at(0))
                 .is_some()
         );
         assert!(
             tracker
-                .observe(
-                    dns_packet(false, 5, 40_000, [0; 4]),
-                    caller(99),
-                    moment(6_000)
-                )
+                .observe(dns_packet(false, 5, 40_000, [0; 4]), caller(99), at(6_000))
                 .is_none(),
             "the same query again is not a second lookup"
         );
@@ -596,7 +561,7 @@ mod tests {
             .observe(
                 dns_packet(true, 5, 40_000, [1, 1, 1, 1]),
                 DnsCallerIdentity::default(),
-                moment(12_000),
+                at(12_000),
             )
             .expect("the retransmission moved the deadline");
         assert_eq!(answered.query.caller.requesting_pid, Some(7));
@@ -606,11 +571,11 @@ mod tests {
     fn a_query_is_answered_until_the_moment_it_expires() {
         for (answered_at, answered) in [(10_004, true), (10_005, false)] {
             let mut tracker = DnsTransactionTracker::new(8);
-            tracker.observe(dns_packet(false, 1, 40_000, [0; 4]), caller(1), moment(5));
+            tracker.observe(dns_packet(false, 1, 40_000, [0; 4]), caller(1), at(5));
             let response = tracker.observe(
                 dns_packet(true, 1, 40_000, [1, 1, 1, 1]),
                 DnsCallerIdentity::default(),
-                moment(answered_at),
+                at(answered_at),
             );
             assert_eq!(response.is_some(), answered, "answered at {answered_at}");
         }
@@ -622,18 +587,14 @@ mod tests {
     fn a_full_tracker_forgets_the_query_seen_first_and_keeps_the_rest() {
         let mut tracker = DnsTransactionTracker::new(3);
         for id in [4, 3, 2, 1] {
-            tracker.observe(
-                dns_packet(false, id, 40_000 + id, [0; 4]),
-                caller(1),
-                moment(0),
-            );
+            tracker.observe(dns_packet(false, id, 40_000 + id, [0; 4]), caller(1), at(0));
         }
         let answered: Vec<u16> = [4, 3, 2, 1]
             .into_iter()
             .filter(|id| {
                 let response = dns_packet(true, *id, 40_000 + id, [1, 1, 1, 1]);
                 tracker
-                    .observe(response, DnsCallerIdentity::default(), moment(1))
+                    .observe(response, DnsCallerIdentity::default(), at(1))
                     .is_some()
             })
             .collect();
@@ -646,7 +607,7 @@ mod tests {
     fn a_query_repeated_ten_thousand_times_keeps_one_deadline() {
         let mut tracker = DnsTransactionTracker::new(8);
         for _ in 0..10_000 {
-            tracker.observe(dns_packet(false, 5, 40_000, [0; 4]), caller(7), moment(0));
+            tracker.observe(dns_packet(false, 5, 40_000, [0; 4]), caller(7), at(0));
         }
         assert_eq!(tracker.pending.len(), 1);
     }
@@ -654,16 +615,16 @@ mod tests {
     #[test]
     fn a_full_tracker_keeps_a_query_seen_again_over_one_not_seen_since() {
         let mut tracker = DnsTransactionTracker::new(2);
-        tracker.observe(dns_packet(false, 1, 40_001, [0; 4]), caller(1), moment(0));
-        tracker.observe(dns_packet(false, 2, 40_002, [0; 4]), caller(1), moment(1));
-        tracker.observe(dns_packet(false, 1, 40_001, [0; 4]), caller(1), moment(2));
-        tracker.observe(dns_packet(false, 3, 40_003, [0; 4]), caller(1), moment(3));
+        tracker.observe(dns_packet(false, 1, 40_001, [0; 4]), caller(1), at(0));
+        tracker.observe(dns_packet(false, 2, 40_002, [0; 4]), caller(1), at(1));
+        tracker.observe(dns_packet(false, 1, 40_001, [0; 4]), caller(1), at(2));
+        tracker.observe(dns_packet(false, 3, 40_003, [0; 4]), caller(1), at(3));
         let answered: Vec<u16> = [1, 2, 3]
             .into_iter()
             .filter(|id| {
                 let response = dns_packet(true, *id, 40_000 + id, [1, 1, 1, 1]);
                 tracker
-                    .observe(response, DnsCallerIdentity::default(), moment(4))
+                    .observe(response, DnsCallerIdentity::default(), at(4))
                     .is_some()
             })
             .collect();
@@ -677,20 +638,20 @@ mod tests {
             .observe(
                 dns_packet(false, 5, 40_000, [0; 4]),
                 DnsCallerIdentity::default(),
-                moment(0),
+                at(0),
             )
             .expect("the query is reported when it is sent");
         assert_eq!(sent.query.caller.requesting_pid, None);
         assert!(
             tracker
-                .observe(dns_packet(false, 5, 40_000, [0; 4]), caller(7), moment(1))
+                .observe(dns_packet(false, 5, 40_000, [0; 4]), caller(7), at(1))
                 .is_none()
         );
         let answered = tracker
             .observe(
                 dns_packet(true, 5, 40_000, [1, 1, 1, 1]),
                 DnsCallerIdentity::default(),
-                moment(2),
+                at(2),
             )
             .expect("matched response");
         assert_eq!(answered.query.caller.requesting_pid, Some(7));

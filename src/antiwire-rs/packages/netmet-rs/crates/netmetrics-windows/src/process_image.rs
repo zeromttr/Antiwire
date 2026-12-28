@@ -99,7 +99,8 @@ mod tests {
             Some(own),
             "a handle from OpenProcess and the pseudo handle name the same process"
         );
-        let now = u64::try_from(crate::filetime::filetime_now()).expect("a time after 1601");
+        let now = crate::filetime::system_filetime_at(std::time::Instant::now());
+        let now = u64::try_from(now).expect("a time after 1601");
         assert!(own <= now, "created at {own}, and it is now {now}");
     }
 }

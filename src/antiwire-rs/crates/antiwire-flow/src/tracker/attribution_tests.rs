@@ -3,6 +3,7 @@ use super::*;
 use crate::test_support::owner;
 use crate::test_support::{allocations, processor, saved_fixture};
 use antiwire_events::TrafficStreamingHub;
+use netmetrics_core::Timestamp;
 
 fn key(port: u16) -> FlowKey {
     FlowKey {

@@ -1,9 +1,8 @@
 //! DNS as a backend that reads packets sees it.
 
 use crate::{BackendEvent, EventSink};
-use netmetrics_core::{
-    DnsCallerIdentity, DnsPacket, DnsStreamReassembler, DnsTransactionTracker, Timestamp,
-};
+use netmetrics_core::{DnsCallerIdentity, DnsPacket, DnsStreamReassembler, DnsTransactionTracker};
+use std::time::Instant;
 
 /// Turns captured port-53 packets, over UDP or TCP, into DNS events.
 ///
@@ -35,17 +34,17 @@ impl DnsCapture {
     pub fn observe(
         &mut self,
         packet: &[u8],
-        now: Timestamp,
+        at: Instant,
         sink: &EventSink,
         mut caller: impl FnMut(&DnsPacket) -> DnsCallerIdentity,
     ) {
-        for message in self.streams.observe(packet, now.at) {
+        for message in self.streams.observe(packet, at) {
             let identity = if message.is_response {
                 DnsCallerIdentity::default()
             } else {
                 caller(&message)
             };
-            let Some(observation) = self.transactions.observe(message, identity, now) else {
+            let Some(observation) = self.transactions.observe(message, identity, at) else {
                 continue;
             };
             sink.emit(BackendEvent::DnsQuery(observation.query));
@@ -59,7 +58,7 @@ impl DnsCapture {
                     query: resolution.query,
                     answers: resolution.answers,
                     ttl_ms: resolution.ttl_ms,
-                    timestamp: now,
+                    at,
                 });
             }
         }
@@ -70,7 +69,7 @@ impl DnsCapture {
 mod tests {
     use super::*;
     use netmetrics_core::test_support::{
-        dns_message, dns_over_tcp, ipv4_tcp, ipv4_udp, moment, push_a_record,
+        at, dns_message, dns_over_tcp, ipv4_tcp, ipv4_udp, push_a_record,
     };
     use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -117,8 +116,8 @@ mod tests {
             CLIENT,
             &dns_message(7, "missing.test", Some(3), 0),
         );
-        capture.observe(&query, moment(1), &sink, sent_by(42));
-        capture.observe(&refusal, moment(2), &sink, |_| {
+        capture.observe(&query, at(1), &sink, sent_by(42));
+        capture.observe(&refusal, at(2), &sink, |_| {
             unreachable!("a response does not say who asked")
         });
 
@@ -135,13 +134,13 @@ mod tests {
         push_a_record(&mut answer, [192, 0, 2, 1], 30);
         capture.observe(
             &ipv4_udp(CLIENT, RESOLVER, &dns_message(7, "example.test", None, 0)),
-            moment(1),
+            at(1),
             &sink,
             sent_by(42),
         );
         capture.observe(
             &ipv4_udp(RESOLVER, CLIENT, &answer),
-            moment(2),
+            at(2),
             &sink,
             sent_by(0),
         );
@@ -150,8 +149,8 @@ mod tests {
         assert_sent_and_answered(&events, "example.test", 42);
         assert!(matches!(
             events.last(),
-            Some(BackendEvent::DnsResolved { pid: 42, query, answers, ttl_ms: 30_000, timestamp })
-                if query == "example.test" && answers.len() == 1 && *timestamp == moment(2)
+            Some(BackendEvent::DnsResolved { pid: 42, query, answers, ttl_ms: 30_000, at: answered })
+                if query == "example.test" && answers.len() == 1 && *answered == at(2)
         ));
     }
 
@@ -167,19 +166,19 @@ mod tests {
         let (head, tail) = answer.split_at(10);
         capture.observe(
             &ipv4_tcp(CLIENT, RESOLVER, 100, 0, &query),
-            moment(1),
+            at(1),
             &sink,
             sent_by(7),
         );
         capture.observe(
             &ipv4_tcp(RESOLVER, CLIENT, 500, 0, head),
-            moment(2),
+            at(2),
             &sink,
             sent_by(0),
         );
         capture.observe(
             &ipv4_tcp(RESOLVER, CLIENT, 510, 0, tail),
-            moment(3),
+            at(3),
             &sink,
             sent_by(0),
         );

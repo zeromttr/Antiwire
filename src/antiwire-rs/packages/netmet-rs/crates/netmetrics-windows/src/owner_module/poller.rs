@@ -4,7 +4,6 @@ use super::tables::{ingest_tcp, ingest_tcp_listeners, ingest_udp, with_tcp_rows,
 use super::{
     Reading, TcpOwnerSnapshot, TcpSeen, UdpBind, UdpOwnerSnapshot, store_tcp_socket_count,
 };
-use crate::filetime::steady_filetime;
 use arc_swap::ArcSwap;
 use netmetrics_core::{
     ATTRIBUTION, AttributionCounters, FlowKey, Protocol, SocketCookie, Timestamp,
@@ -192,9 +191,7 @@ impl CookiePoller {
             self.poll_tcp(sink, timestamp)
         } else {
             let current = self.tcp_owners.load();
-            current
-                .owners
-                .extend(steady_filetime(Instant::now()), self.validity);
+            current.owners.extend(Instant::now(), self.validity);
             Ok(())
         };
         let udp = if udp {
@@ -202,9 +199,7 @@ impl CookiePoller {
             self.poll_udp(sink)
         } else {
             let current = self.udp_owners.load();
-            current
-                .binds
-                .extend(steady_filetime(Instant::now()), self.validity);
+            current.binds.extend(Instant::now(), self.validity);
             Ok(())
         };
         match (tcp, udp) {

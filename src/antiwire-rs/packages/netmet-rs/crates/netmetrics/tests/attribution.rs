@@ -1479,7 +1479,7 @@ fn scorer_scores_dns_questions_through_the_index() {
             name,
             caller,
             correlation: DnsCorrelationId::default(),
-            timestamp: moment(0),
+            at: moment(0).at,
             requester,
         })
     };
@@ -1490,7 +1490,7 @@ fn scorer_scores_dns_questions_through_the_index() {
         query: name.to_owned(),
         answers: Vec::new(),
         ttl_ms: 0,
-        observed_at: moment(0),
+        observed_at: moment(0).at,
     };
     let score = |events: &[FlowEvent]| Index::new(events, &truths).score(&truths[0]);
     assert_eq!(score(&[]), Score::Unknown);

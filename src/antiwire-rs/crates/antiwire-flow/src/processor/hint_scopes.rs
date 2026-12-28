@@ -58,15 +58,15 @@ const APPLICATION_HINT_CAP: usize = 10_000;
 /// reuse an address for minutes after its answer's TTL, which is often under
 /// a minute; past half an hour the address has more likely been handed to
 /// another site.
-const HINT_RETENTION_MS: u64 = 30 * 60 * 1_000;
+const HINT_RETENTION: Duration = Duration::from_secs(30 * 60);
 /// When one of several names a process holds for an address is taken as the
 /// one its connection went to: the process asked for it within two seconds
 /// before connecting, and at least 750 ms after any other. A process asks and
 /// then connects at once, so a name that recent is very likely the one;
 /// names asked for together, as a page's resources are, stay untold.
 const NEAREST: NearestHint = NearestHint {
-    within_ms: 2_000,
-    lead_ms: 750,
+    within: Duration::from_secs(2),
+    lead: Duration::from_millis(750),
 };
 
 /// When a connection opened, as far as naming it needs.
@@ -134,8 +134,8 @@ pub(super) struct HintScopes {
 impl HintScopes {
     pub(super) fn new() -> Self {
         Self {
-            processes: DnsHintMap::with_retention(PROCESS_HINT_CAP, HINT_RETENTION_MS),
-            applications: DnsHintMap::with_retention(APPLICATION_HINT_CAP, HINT_RETENTION_MS),
+            processes: DnsHintMap::with_retention(PROCESS_HINT_CAP, HINT_RETENTION),
+            applications: DnsHintMap::with_retention(APPLICATION_HINT_CAP, HINT_RETENTION),
         }
     }
 
@@ -219,8 +219,9 @@ impl HintScopes {
     }
 
     /// Forgets the hints `pid` recorded before `started_at`
-    /// ([`netmetrics::counting_sleep`]): an earlier process had that PID. What its application was given is kept, since
-    /// the application is the same whichever process runs it.
+    /// ([`netmetrics::counting_sleep`]): an earlier process had that PID. What its
+    /// application was given is kept, since the application is the same whichever process
+    /// runs it.
     pub(super) fn forget_before(&mut self, pid: u32, started_at: Instant) {
         self.processes.forget_before(pid, started_at);
     }
@@ -302,7 +303,7 @@ mod tests {
             "the application may still be using the address from its cache"
         );
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(at(101 + HINT_RETENTION_MS))),
+            hints.name(11, BROWSER, IP, Opening::at(at(101) + HINT_RETENTION)),
             HintedName::Unknown
         );
     }

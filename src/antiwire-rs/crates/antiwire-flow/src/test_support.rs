@@ -315,7 +315,7 @@ pub fn query_event(
     requesting_pid: Option<u32>,
     resolver_pid: Option<u32>,
     correlation: DnsCorrelationId,
-    timestamp: Timestamp,
+    at: Instant,
 ) -> DnsQueryEvent {
     DnsQueryEvent {
         name: name.to_owned(),
@@ -325,7 +325,7 @@ pub fn query_event(
             resolver_pid,
         },
         correlation,
-        timestamp,
+        at,
         requester: crate::test_support::owner(requesting_pid.unwrap_or(0), None),
     }
 }

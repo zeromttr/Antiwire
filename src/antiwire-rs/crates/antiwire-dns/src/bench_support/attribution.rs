@@ -31,15 +31,7 @@ const ROUNDS: usize = 5;
 pub(super) struct NoopSink;
 
 impl DnsHintSink for NoopSink {
-    fn record_hint(
-        &self,
-        _: u32,
-        _: &str,
-        _: &[std::net::IpAddr],
-        _: u64,
-        _: netmetrics_core::Timestamp,
-    ) {
-    }
+    fn record_hint(&self, _: u32, _: &str, _: &[std::net::IpAddr], _: u64, _: std::time::Instant) {}
     fn record_resolution(&self, _: &str, _: &[std::net::IpAddr]) {}
 }
 
@@ -49,8 +41,7 @@ impl DnsBlockSink for NoopSink {
         _: &str,
         _: netmetrics::Ownership,
         _: &[String],
-        _: time::OffsetDateTime,
-        _: std::time::Instant,
+        _: netmetrics_core::Timestamp,
     ) {
     }
 }

@@ -374,8 +374,7 @@ impl Hold {
     /// to one buffer, so it delivers them in the order their space in it was taken (see
     /// `etw_trace_properties`). Process events that come with the flows, from the kernel
     /// session, say nothing about how far the process session has come, and move nothing.
-    /// Nor does a stop: its time is the process's exit time, on another clock than the
-    /// flows', and the session's own progress after the stop covers it. A start for the PID
+    /// Nor does a stop: the session's own progress after the stop covers it. A start for the PID
     /// itself, from any source, settles it too when the table then names that start for the
     /// time and the process was created near it ([`Self::take_started`]), unless the flow
     /// waits for its key. The session may lose an event: its queue has no room

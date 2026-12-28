@@ -258,7 +258,7 @@ impl FlowProcessor {
             } if self
                 .app_resolver
                 .processes()
-                .must_ask(ReportedOwner::of(attribution).pid, observed_at.at) =>
+                .must_ask(ReportedOwner::of(attribution).pid, *observed_at) =>
             {
                 return false;
             }

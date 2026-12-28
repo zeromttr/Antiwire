@@ -13,6 +13,7 @@ use super::session::{
     SessionLosses, etw_trace_properties, failed_start_may_own_session, session_losses,
 };
 use super::*;
+use crate::owner_module::tests::at;
 use crate::owner_module::{OwnedSocket, UdpOwnerSnapshot};
 use ferrisetw::native::EvntraceNativeError;
 use ferrisetw::trace::{LoggingMode, TraceError};
@@ -1225,7 +1226,7 @@ fn a_shared_udp_port_has_no_owner_in_the_socket_table() {
         sharer: 0,
     };
     let owner = |sockets: &[(u32, i64)]| {
-        udp_table_owner(&UdpOwnerSnapshot::listing(key, sockets, 200), &key, 150)
+        udp_table_owner(&UdpOwnerSnapshot::listing(key, sockets, 200), &key, at(150))
             .map(|(pid, cookie)| (pid, cookie.map(|cookie| cookie.value)))
     };
     assert_eq!(owner(&[]), None);

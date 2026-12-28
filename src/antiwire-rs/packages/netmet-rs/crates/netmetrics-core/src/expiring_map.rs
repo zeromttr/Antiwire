@@ -12,8 +12,8 @@ use std::time::Instant;
 /// a new key evicts the entry closest to expiry, and of two that expire
 /// together the one with the lesser key.
 ///
-/// A deadline is any ordered value: an [`Instant`], a timestamp, or a
-/// timestamp with a tie-break after it.
+/// A deadline is any ordered value: an [`Instant`], one with a tie-break after
+/// it, or a rank that only says which entry goes first.
 #[derive(Debug)]
 pub struct ExpiringMap<K, V, D = Instant> {
     entries: HashMap<K, (V, D)>,

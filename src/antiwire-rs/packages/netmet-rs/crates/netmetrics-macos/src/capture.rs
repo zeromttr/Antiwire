@@ -91,14 +91,7 @@ pub(crate) fn parse_bpf_buffer<S: ProcessSource>(
                 // after the block of the name it caused. One stamped later than the read
                 // that found it, which the clock set back in between leaves, is timed by
                 // the read.
-                let captured_at = event_at
-                    .zip(record.timestamp)
-                    .and_then(|(at, stamped)| {
-                        let unix_ms = u64::try_from(stamped.as_millis()).ok()?;
-                        Some(Timestamp { at, unix_ms })
-                    })
-                    .unwrap_or(timestamp);
-                capture.observe(dns, captured_at, sink, |_| caller);
+                capture.observe(dns, event_at.unwrap_or(timestamp.at), sink, |_| caller);
             }
         }
     }
@@ -514,7 +507,7 @@ mod tests {
         seconds: i32,
         micros: i32,
         event_time: impl Fn(Duration) -> Option<Instant>,
-    ) -> Timestamp {
+    ) -> Instant {
         let resolver = SocketAddrV4::new(*REMOTE.ip(), 53);
         let frame = sent(&ipv4_udp(
             LOCAL,
@@ -546,15 +539,15 @@ mod tests {
         let queries: Vec<_> = events
             .try_iter()
             .filter_map(|event| match event {
-                BackendEvent::DnsQuery(query) => Some((query.name, query.timestamp)),
+                BackendEvent::DnsQuery(query) => Some((query.name, query.at)),
                 _ => None,
             })
             .collect();
-        let [(name, timestamp)] = queries.as_slice() else {
+        let [(name, at)] = queries.as_slice() else {
             panic!("one query: {queries:?}");
         };
         assert_eq!(name, "example.test");
-        *timestamp
+        *at
     }
 
     /// A DNS query is timed when it was captured, not when a lagging read found it, so it
@@ -566,8 +559,8 @@ mod tests {
         let seconds = |at: u64| i32::try_from(at / 1_000).expect("seconds fit");
         let micros = |at: u64| i32::try_from(at % 1_000 * 1_000).expect("micros fit");
         let captured_at = READ_AT - 800;
-        let captured = moment(captured_at);
-        let placed = |_| Some(captured.at);
+        let captured = moment(captured_at).at;
+        let placed = |_| Some(captured);
         assert_eq!(
             dns_query_time(seconds(captured_at), micros(captured_at), placed),
             captured
@@ -575,11 +568,11 @@ mod tests {
         let later = READ_AT + 5_000;
         assert_eq!(
             dns_query_time(seconds(later), micros(later), |_| None),
-            moment(READ_AT)
+            moment(READ_AT).at
         );
         assert_eq!(
             dns_query_time(seconds(captured_at), 1_000_000, placed),
-            moment(READ_AT),
+            moment(READ_AT).at,
             "no capture time"
         );
     }

@@ -22,7 +22,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use crate::time::time_between;
-use crate::{DnsCallerIdentity, DnsCorrelationId, Timestamp, normalize_dns_name};
+use crate::{DnsCallerIdentity, DnsCorrelationId, normalize_dns_name};
 
 /// How long an unmatched transaction stays eligible for delayed recovery.
 const RETENTION: Duration = Duration::from_secs(10);
@@ -60,7 +60,7 @@ pub struct DnsCallerObservation {
     /// Answer lifetime in milliseconds. `None` leaves the collector default.
     pub ttl_ms: Option<u64>,
     /// When the event happened.
-    pub timestamp: Timestamp,
+    pub at: Instant,
 }
 
 /// A resolution the DNS path should publish.
@@ -75,7 +75,7 @@ pub struct DnsCallerResolution {
     /// Answer lifetime in milliseconds; zero asks for the configured default.
     pub ttl_ms: u64,
     /// When the answer was given.
-    pub observed_at: Timestamp,
+    pub observed_at: Instant,
 }
 
 /// Bounded request/completion transaction cache.
@@ -106,7 +106,7 @@ impl TxnRecord {
     fn extend(&mut self, observation: &DnsCallerObservation, retention: Duration) {
         self.activity = self.activity.or(observation.correlation.activity_id);
         self.blob = self.blob.or(observation.correlation.query_blob);
-        self.expires_at = self.expires_at.max(observation.timestamp.at + retention);
+        self.expires_at = self.expires_at.max(observation.at + retention);
     }
 }
 
@@ -128,7 +128,7 @@ enum CallerStrength {
 struct CompletionEvidence {
     answers: Vec<IpAddr>,
     ttl_ms: Option<u64>,
-    timestamp: Timestamp,
+    at: Instant,
     caller: Option<CallerEvidence>,
     emitted_shared: bool,
     emitted_process: Option<u32>,
@@ -139,7 +139,7 @@ impl CompletionEvidence {
         Self {
             answers: observation.answers.clone(),
             ttl_ms: observation.ttl_ms,
-            timestamp: observation.timestamp,
+            at: observation.at,
             caller,
             emitted_shared: false,
             emitted_process: None,
@@ -183,7 +183,7 @@ impl DnsCallerRecovery {
     pub fn observe(&mut self, observation: &DnsCallerObservation) -> Option<DnsCallerResolution> {
         // Drops transactions whose retention window has passed.
         self.records
-            .retain(|record| record.expires_at > observation.timestamp.at);
+            .retain(|record| record.expires_at > observation.at);
         let name = normalize_dns_name(&observation.name);
         if name.is_empty() {
             return None;
@@ -220,13 +220,7 @@ impl DnsCallerRecovery {
         // A request without caller evidence cannot improve any completion.
         let caller = caller?;
 
-        match self.find_match(
-            activity,
-            blob,
-            name,
-            observation.query_type,
-            observation.timestamp.at,
-        ) {
+        match self.find_match(activity, blob, name, observation.query_type, observation.at) {
             Match::Ambiguous => None,
             Match::None => {
                 self.push_record(TxnRecord {
@@ -237,8 +231,8 @@ impl DnsCallerRecovery {
                     request: Some(caller),
                     request_conflict: false,
                     completion: None,
-                    first_seen: observation.timestamp.at,
-                    expires_at: observation.timestamp.at + self.retention,
+                    first_seen: observation.at,
+                    expires_at: observation.at + self.retention,
                 });
                 None
             }
@@ -280,13 +274,7 @@ impl DnsCallerRecovery {
         let found = if activity.is_none() && blob.is_none() {
             Match::Ambiguous
         } else {
-            self.find_match(
-                activity,
-                blob,
-                name,
-                observation.query_type,
-                observation.timestamp.at,
-            )
+            self.find_match(activity, blob, name, observation.query_type, observation.at)
         };
         match found {
             Match::Ambiguous => Some(DnsCallerResolution {
@@ -294,7 +282,7 @@ impl DnsCallerRecovery {
                 query: name.to_owned(),
                 answers: observation.answers.clone(),
                 ttl_ms: observation.ttl_ms.unwrap_or(0),
-                observed_at: observation.timestamp,
+                observed_at: observation.at,
             }),
             Match::None => {
                 self.push_record(TxnRecord {
@@ -305,8 +293,8 @@ impl DnsCallerRecovery {
                     request: None,
                     request_conflict: false,
                     completion: Some(CompletionEvidence::new(observation, caller)),
-                    first_seen: observation.timestamp.at,
-                    expires_at: observation.timestamp.at + self.retention,
+                    first_seen: observation.at,
+                    expires_at: observation.at + self.retention,
                 });
                 self.emit_resolution(self.records.len() - 1)
             }
@@ -350,7 +338,7 @@ impl DnsCallerRecovery {
             query: record.name.clone(),
             answers: completion.answers.clone(),
             ttl_ms: completion.ttl_ms.unwrap_or(0),
-            observed_at: completion.timestamp,
+            observed_at: completion.at,
         })
     }
 
@@ -433,7 +421,7 @@ fn resolved_pid(record: &TxnRecord) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::moment;
+    use crate::test_support::at;
     use std::net::Ipv4Addr;
 
     fn ip(last: u8) -> IpAddr {
@@ -468,7 +456,7 @@ mod tests {
             },
             answers: Vec::new(),
             ttl_ms: None,
-            timestamp: moment(timestamp),
+            at: at(timestamp),
         }
     }
 
@@ -496,7 +484,7 @@ mod tests {
             },
             answers: vec![ip(1)],
             ttl_ms: Some(30_000),
-            timestamp: moment(timestamp),
+            at: at(timestamp),
         }
     }
 
@@ -570,7 +558,7 @@ mod tests {
         assert_eq!(second.pid, 4242);
         assert_eq!(
             second.observed_at,
-            moment(100),
+            at(100),
             "the upgrade keeps the original answer timestamp"
         );
         assert_eq!(second.ttl_ms, 30_000);
@@ -679,24 +667,6 @@ mod tests {
             1,
             "the expired request is dropped, leaving the completion"
         );
-    }
-
-    /// Only the identifier says who asked here, and it does so within two seconds of the
-    /// question. The system clock is set by more than that between the two.
-    #[test]
-    fn an_answer_finds_its_question_however_the_clock_was_set_in_between() {
-        for step in [-3_600_000, -2_349, 0, 2_349, 3_600_000] {
-            let mut recovery = DnsCallerRecovery::default();
-            recovery.observe(&request("set.test", None, Some(99), 4242, 1000, 4_000_000));
-            let mut answer = completion("set.test", None, Some(99), None, 1000, 4_000_020);
-            answer.timestamp.unix_ms = answer.timestamp.unix_ms.checked_add_signed(step).unwrap();
-            let out = recovery.observe(&answer).expect("resolution");
-            assert_eq!(
-                (out.pid, out.observed_at),
-                (4242, answer.timestamp),
-                "clock set by {step} ms"
-            );
-        }
     }
 
     #[test]

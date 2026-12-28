@@ -647,7 +647,7 @@ mod tests {
             query: "example.com".to_owned(),
             answers: Vec::new(),
             ttl_ms: 1,
-            timestamp: moment(2),
+            at: moment(2).at,
         }));
         assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
     }
