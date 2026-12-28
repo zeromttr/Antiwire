@@ -1,8 +1,10 @@
 //! Reusable owner-table polling buffers, snapshot publication, and lifecycle events.
 
 use super::tables::{ingest_tcp, ingest_tcp_listeners, ingest_udp, with_tcp_rows, with_udp_rows};
-use super::{TcpOwnerSnapshot, TcpSeen, UdpBind, UdpOwnerSnapshot, store_tcp_socket_count};
-use crate::filetime::filetime_now;
+use super::{
+    Reading, TcpOwnerSnapshot, TcpSeen, UdpBind, UdpOwnerSnapshot, store_tcp_socket_count,
+};
+use crate::filetime::steady_filetime;
 use arc_swap::ArcSwap;
 use netmetrics_core::{
     ATTRIBUTION, AttributionCounters, FlowKey, Protocol, SocketCookie, Timestamp,
@@ -190,7 +192,9 @@ impl CookiePoller {
             self.poll_tcp(sink, timestamp)
         } else {
             let current = self.tcp_owners.load();
-            current.owners.extend(filetime_now(), self.validity);
+            current
+                .owners
+                .extend(steady_filetime(Instant::now()), self.validity);
             Ok(())
         };
         let udp = if udp {
@@ -198,7 +202,9 @@ impl CookiePoller {
             self.poll_udp(sink)
         } else {
             let current = self.udp_owners.load();
-            current.binds.extend(filetime_now(), self.validity);
+            current
+                .binds
+                .extend(steady_filetime(Instant::now()), self.validity);
             Ok(())
         };
         match (tcp, udp) {
@@ -219,7 +225,7 @@ impl CookiePoller {
     fn poll_tcp(&mut self, sink: &EventSink, timestamp: Timestamp) -> Result<(), String> {
         // Every row returned below was observed no earlier than this point. An event at or
         // before this boundary therefore occurred while a returned socket was still alive.
-        let valid_through = filetime_now();
+        let valid_through = Instant::now();
         with_tcp_rows(|rows4, rows6| {
             self.working_tcp.clear();
             self.working_listeners.clear();
@@ -228,6 +234,8 @@ impl CookiePoller {
             ingest_tcp_listeners(rows4, &mut self.working_listeners);
             ingest_tcp_listeners(rows6, &mut self.working_listeners);
         })?;
+        let read = Instant::now();
+        let reading = Reading::over(valid_through, read);
         // Before the rows are announced: a tuple the fallback listed that now belongs to
         // another connection is then opened under its new cookie, not closed.
         self.close_ended_fallback_flows(sink, timestamp.at);
@@ -266,8 +274,8 @@ impl CookiePoller {
                 previous,
                 &self.working_tcp,
                 &self.working_listeners,
-                valid_through,
-                Instant::now(),
+                reading,
+                read,
                 self.validity,
             );
         });
@@ -277,12 +285,14 @@ impl CookiePoller {
     }
 
     fn poll_udp(&mut self, sink: &EventSink) -> Result<(), String> {
-        let valid_through = filetime_now();
+        let valid_through = Instant::now();
         with_udp_rows(|rows4, rows6| {
             self.working_udp.clear();
             ingest_udp(rows4, &mut self.working_udp);
             ingest_udp(rows6, &mut self.working_udp);
         })?;
+        let read = Instant::now();
+        let reading = Reading::over(valid_through, read);
         for (key, previous) in &self.seen_udp {
             if self.working_udp.contains_key(key) {
                 continue;
@@ -299,8 +309,8 @@ impl CookiePoller {
             next.binds.refresh(
                 &previous.binds,
                 &self.working_udp,
-                valid_through,
-                Instant::now(),
+                reading,
+                read,
                 self.validity,
             );
         });

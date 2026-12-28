@@ -39,7 +39,7 @@ impl DnsCapture {
         sink: &EventSink,
         mut caller: impl FnMut(&DnsPacket) -> DnsCallerIdentity,
     ) {
-        for message in self.streams.observe(packet, now.unix_ms) {
+        for message in self.streams.observe(packet, now.at) {
             let identity = if message.is_response {
                 DnsCallerIdentity::default()
             } else {

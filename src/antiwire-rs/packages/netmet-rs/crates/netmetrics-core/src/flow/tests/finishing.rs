@@ -20,7 +20,10 @@ fn a_finishing_flow_keeps_taking_bytes_until_it_closes() {
     let outcome = table.add_bytes(key(1), moment(3));
     assert!(!outcome.inserted, "the bytes belong to the finishing flow");
     assert!(table.is_finishing(&key(1)));
-    assert_eq!(table.get(&key(1)).expect("finishing flow").meta.open_ts, 1);
+    assert_eq!(
+        table.get(&key(1)).expect("finishing flow").meta.opened,
+        moment(1)
+    );
 
     let closed = table.close(&key(1)).expect("closed flow");
     assert_eq!(closed.meta.cookie, Some(cookie(7)));

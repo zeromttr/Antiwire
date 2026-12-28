@@ -19,9 +19,8 @@
 //! from there on the system clock as it reads now. Every time a session's event gives goes
 //! through it: no raw timestamp of a record is compared with anything.
 
-use crate::filetime::{filetime_ticks, filetime_to_unix_ms, unix_filetime};
+use crate::filetime::{filetime_ticks, filetime_to_unix_ms, system_filetime_at};
 use netmetrics_core::Timestamp;
-use netmetrics_sys::endpoint_owner::ClockSample;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -41,8 +40,8 @@ pub(super) struct EventTime {
     pub(super) at: Instant,
     /// When it was decoded, on the same clock.
     pub(super) decoded: Instant,
-    /// On the system clock as it read when the event was decoded, as a `FILETIME`, which
-    /// socket tables go by.
+    /// On the system clock as it read when the event was decoded, as a `FILETIME`: its date,
+    /// which nothing is matched by.
     pub(super) filetime: i64,
 }
 
@@ -172,13 +171,6 @@ impl SessionClock {
         }
         stamp.saturating_sub(session).clamp(0, now)
     }
-}
-
-/// What the system clock, as it reads now, gives for `at`, as a `FILETIME`.
-fn system_filetime_at(at: Instant) -> i64 {
-    let since_unix_epoch =
-        ClockSample::realtime().map_or(Duration::ZERO, |sample| sample.reading_at(at));
-    unix_filetime(since_unix_epoch)
 }
 
 #[cfg(test)]

@@ -16,6 +16,12 @@ pub fn moment(ms: u64) -> Timestamp {
     }
 }
 
+/// When [`moment`] `ms` is, on the monotonic clock.
+#[must_use]
+pub fn at(ms: u64) -> Instant {
+    moment(ms).at
+}
+
 /// Overwrites bytes of a well-formed seed and cuts it short, so a parser sees input that
 /// is almost valid rather than only noise.
 ///

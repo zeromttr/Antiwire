@@ -27,13 +27,13 @@ fn contradicting_cookie_supersedes_flow_with_a_new_one() {
         .expect("recycled tuple must close the old row");
     assert_eq!(superseded.meta.cookie, Some(cookie(7)));
     assert_eq!(superseded.meta.owner.pid(), Some(42));
-    assert_eq!(superseded.meta.open_ts, 10);
+    assert_eq!(superseded.meta.opened, moment(10));
     assert!(outcome.inserted);
 
     let row = table.get(&key(1)).expect("replacement flow");
     assert_eq!(row.meta.cookie, Some(cookie(8)));
     assert_eq!(row.meta.owner.pid(), Some(43));
-    assert_eq!(row.meta.open_ts, 20);
+    assert_eq!(row.meta.opened, moment(20));
     assert_eq!(table.entries.len(), 1);
 }
 
@@ -62,7 +62,7 @@ fn matching_cookie_refreshes_flow_in_place() {
     assert!(outcome.superseded.is_none());
     assert!(!outcome.inserted);
     assert!(!outcome.cookie_learned);
-    assert_eq!(table.get(&key(1)).expect("flow").meta.open_ts, 10);
+    assert_eq!(table.get(&key(1)).expect("flow").meta.opened, moment(10));
 }
 
 #[test]
@@ -91,7 +91,7 @@ fn absent_cookie_never_supersedes_a_flow() {
     assert!(outcome.superseded.is_none());
     assert!(!outcome.inserted);
     let row = table.get(&key(1)).expect("flow survives");
-    assert_eq!(row.meta.open_ts, 10);
+    assert_eq!(row.meta.opened, moment(10));
     assert_eq!(
         row.meta.cookie,
         Some(cookie(7)),
@@ -191,7 +191,11 @@ fn learning_a_cookie_enriches_a_tracked_flow_without_reopening_it() {
     assert!(!outcome.inserted);
     let row = table.get(&key(1)).expect("flow");
     assert_eq!(row.meta.cookie, Some(cookie(5)));
-    assert_eq!(row.meta.open_ts, 10, "enrichment must not reopen the flow");
+    assert_eq!(
+        row.meta.opened,
+        moment(10),
+        "enrichment must not reopen the flow"
+    );
     assert_eq!(
         row.meta.owner.pid(),
         Some(42),
@@ -226,10 +230,10 @@ fn learning_a_contradicting_cookie_still_splits_a_tracked_flow() {
         .superseded
         .expect("recycled tuple closes the old row");
     assert_eq!(superseded.meta.cookie, Some(cookie(5)));
-    assert_eq!(superseded.meta.open_ts, 10);
+    assert_eq!(superseded.meta.opened, moment(10));
     let replacement = table.get(&key(1)).expect("replacement");
     assert_eq!(replacement.meta.cookie, Some(cookie(6)));
-    assert_eq!(replacement.meta.open_ts, 12);
+    assert_eq!(replacement.meta.opened, moment(12));
 }
 
 #[test]
@@ -300,7 +304,7 @@ fn kernel_cookie_upgrades_provisional_linux_inode_in_place() {
     assert!(outcome.superseded.is_none());
     let flow = table.get(&key(1)).expect("flow");
     assert_eq!(flow.meta.cookie, Some(kernel));
-    assert_eq!(flow.meta.open_ts, 10);
+    assert_eq!(flow.meta.opened, moment(10));
 }
 
 /// Every backend gives an event the key of the end it happened at, so an event on the reverse
@@ -378,5 +382,5 @@ fn a_contradicting_byte_cookie_splits_the_flow() {
     let new = table.get(&key(1)).expect("new");
     assert_eq!(new.meta.cookie, Some(cookie(2)));
     assert_eq!(new.meta.owner.pid(), Some(43));
-    assert_eq!(new.meta.open_ts, 12);
+    assert_eq!(new.meta.opened, moment(12));
 }

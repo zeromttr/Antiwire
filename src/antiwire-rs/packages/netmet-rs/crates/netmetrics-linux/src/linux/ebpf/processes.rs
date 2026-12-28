@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
+use std::time::{Duration, Instant};
 
 /// PIDs remembered as having used the network before `/proc` could name them.
 const MAX_UNNAMED: usize = 4_096;
@@ -106,12 +107,12 @@ pub(super) struct Processes {
     /// PIDs that used the network and were gone from `/proc` when it was read. Their exit
     /// record comes later in the ring and names them. When it is full, the PID that has
     /// waited longest makes room, and none waits past [`UNNAMED_WAIT_MS`] once swept.
-    unnamed: ExpiringMap<u32, (), u64>,
+    unnamed: ExpiringMap<u32, ()>,
     /// The latest exec of each process, from its exec record, kept until its exit record.
-    execs: ExpiringMap<u32, Exec, u64>,
+    execs: ExpiringMap<u32, Exec>,
     /// Program paths, read from `/proc/<pid>/exe` once for each program: a process whose
     /// exec ran a program here is named without reading its `/proc` entry.
-    paths: ExpiringMap<Program, String, u64>,
+    paths: ExpiringMap<Program, String>,
     /// This process's mount namespace, in which a path an exec was given names the same
     /// file as in the process that gave it.
     mount_namespace: Option<u64>,
@@ -149,7 +150,7 @@ impl Processes {
     /// no read of its `/proc` entry, and otherwise from `/proc`, remembering the program's
     /// path for the next process that runs it. When `/proc` shows a later process than the
     /// exec's, the exec's is the one that had the PID where the records read so far end.
-    fn read(&mut self, proc_root: &Path, pid: u32, now: u64) -> Option<ProcessReading> {
+    fn read(&mut self, proc_root: &Path, pid: u32, now: Instant) -> Option<ProcessReading> {
         self.forget_expired(now);
         let boot = BootTime::new(proc_root);
         let exec = self.execs.get(&pid);
@@ -158,8 +159,10 @@ impl Processes {
         if let Some(exec) = exec
             && let Some(path) = self.paths.get(&exec.program).cloned()
         {
-            self.paths
-                .set_deadline(&exec.program, now.saturating_add(PATH_RETENTION_MS));
+            self.paths.set_deadline(
+                &exec.program,
+                now + Duration::from_millis(PATH_RETENTION_MS),
+            );
             return exec_reading(exec, path, &boot);
         }
         let reading = read_process(proc_root, pid, &boot)?;
@@ -189,14 +192,14 @@ impl Processes {
             self.paths.insert(
                 program,
                 reading.identity.executable.clone(),
-                now.saturating_add(PATH_RETENTION_MS),
+                now + Duration::from_millis(PATH_RETENTION_MS),
             );
         }
         Some(reading)
     }
 
     /// Forgets the execs and program paths kept past their retention.
-    fn forget_expired(&mut self, now: u64) {
+    fn forget_expired(&mut self, now: Instant) {
         self.execs.expire(now);
         self.paths.expire(now);
     }
@@ -221,7 +224,7 @@ impl Processes {
     /// room for waits for a name again, so the next record of it reads it again, and its exit
     /// record names it if that comes first.
     fn refresh_from(&mut self, proc_root: &Path, pid: u32, timestamp: Timestamp, sink: &EventSink) {
-        let Some(mut reading) = self.read(proc_root, pid, timestamp.unix_ms) else {
+        let Some(mut reading) = self.read(proc_root, pid, timestamp.at) else {
             if !self.named.contains_key(&pid) {
                 self.wait_for_name(pid, timestamp);
             }
@@ -262,8 +265,11 @@ impl Processes {
 
     /// Remembers that `pid` used the network and is not named.
     fn wait_for_name(&mut self, pid: u32, timestamp: Timestamp) {
-        self.unnamed
-            .insert(pid, (), timestamp.unix_ms.saturating_add(UNNAMED_WAIT_MS));
+        self.unnamed.insert(
+            pid,
+            (),
+            timestamp.at + Duration::from_millis(UNNAMED_WAIT_MS),
+        );
     }
 
     /// Makes room for another process when there is none, by reporting the process that
@@ -319,7 +325,7 @@ impl Processes {
         timestamp: Timestamp,
         sink: &EventSink,
     ) {
-        self.forget_expired(timestamp.unix_ms);
+        self.forget_expired(timestamp.at);
         let pid = record.pid;
         match record.kind {
             // Every process on the host execs. Only one already seen on the network is
@@ -338,7 +344,7 @@ impl Processes {
                             name: record.name.clone(),
                             start_boottime_ns: record.start_boottime_ns,
                         },
-                        timestamp.unix_ms.saturating_add(EXEC_RETENTION_MS),
+                        timestamp.at + Duration::from_millis(EXEC_RETENTION_MS),
                     );
                 } else {
                     // The process's earlier exec no longer says what it runs.
@@ -432,7 +438,7 @@ impl Processes {
                 identity: Some(known.identity.clone()),
             })
         });
-        self.unnamed.expire(now.unix_ms);
+        self.unnamed.expire(now.at);
     }
 }
 

@@ -69,7 +69,7 @@ impl FlowProcessor {
     /// process whose executable and start time are unknown.
     #[cfg(test)]
     pub(super) fn lookup_domain(&self, flow_pid: u32, ip: &IpAddr) -> String {
-        self.name_connection(flow_pid, 0, ip, Opening::at(netmetrics_core::unix_now_ms()))
+        self.name_connection(flow_pid, 0, ip, Opening::at(Instant::now()))
             .domain
     }
 

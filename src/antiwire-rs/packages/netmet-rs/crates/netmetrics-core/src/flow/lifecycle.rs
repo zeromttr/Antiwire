@@ -78,13 +78,16 @@ impl FlowTable {
             Entry::Occupied(mut occupied) => {
                 let entry = occupied.get_mut();
                 entry.last_event = entry.last_event.max(timestamp.at);
-                if refresh_open && timestamp.at < entry.opened {
-                    entry.opened = timestamp.at;
-                    entry.meta.open_ts = timestamp.unix_ms;
+                if refresh_open && timestamp.at < entry.meta.opened.at {
+                    entry.meta.opened = timestamp;
                 }
                 // A flow with a start key is named for it alone.
                 let owner_changed = entry.start_key == 0
-                    && Self::take_owner(&mut entry.meta.owner, named(entry.opened), self.counters);
+                    && Self::take_owner(
+                        &mut entry.meta.owner,
+                        named(entry.meta.opened.at),
+                        self.counters,
+                    );
                 let cookie_learned = Self::should_upgrade_cookie(entry.meta.cookie, cookie);
                 if cookie_learned {
                     entry.meta.cookie = cookie;
@@ -114,10 +117,9 @@ impl FlowTable {
             FlowEntry {
                 meta: FlowMeta {
                     owner: named(timestamp.at).owner(),
-                    open_ts: timestamp.unix_ms,
+                    opened: timestamp,
                     cookie,
                 },
-                opened: timestamp.at,
                 last_event: timestamp.at,
                 generation,
                 finishing: false,
@@ -253,7 +255,7 @@ impl FlowTable {
     /// When the flow at `key` opened.
     #[must_use]
     pub fn opened(&self, key: &FlowKey) -> Option<Instant> {
-        self.entries.get(key).map(|entry| entry.opened)
+        self.entries.get(key).map(|entry| entry.meta.opened.at)
     }
 
     /// Removes and returns a terminal record for a flow.

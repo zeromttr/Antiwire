@@ -41,7 +41,13 @@ pub fn owner(pid: u32, process: Option<ProcessIdentity>) -> Owner {
 /// before any the host can say, one of some while ago: a host up for minutes may know none
 /// from an hour before.
 pub fn instant_of(unix_ms: u64) -> Instant {
-    let (now, now_ms) = (Instant::now(), netmetrics_core::unix_now_ms());
+    // Read together: a thread put off between the two readings tries again.
+    let (now, now_ms) = loop {
+        let Timestamp { at, unix_ms } = Timestamp::now();
+        if at.elapsed() < Duration::from_millis(1) {
+            break (at, unix_ms);
+        }
+    };
     if let Some(ahead) = unix_ms.checked_sub(now_ms) {
         return now + Duration::from_millis(ahead);
     }
@@ -235,7 +241,7 @@ pub fn dhcp_server_key() -> FlowKey {
 pub fn ownerless_meta() -> FlowMeta {
     FlowMeta {
         owner: owner(0, None),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     }
 }

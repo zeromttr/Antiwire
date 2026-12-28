@@ -10,10 +10,11 @@ use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 /// The port plain DNS uses.
 pub const DNS_PORT: u16 = 53;
-const QUERY_TIMEOUT_MS: u64 = 10_000;
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest answer section read.
 const MAX_ANSWERS: u16 = 1_024;
 /// How many times the answer section is read through, front to back, for CNAME records
@@ -79,7 +80,7 @@ struct PendingQuery {
 
 /// When a query stops waiting for its answer, then its generation: of queries that
 /// expire together, the one seen first goes first.
-type QueryDeadline = (u64, u64);
+type QueryDeadline = (Instant, u64);
 
 #[derive(Debug)]
 pub struct DnsTransactionTracker {
@@ -110,7 +111,7 @@ impl DnsTransactionTracker {
         caller: DnsCallerIdentity,
         now: Timestamp,
     ) -> Option<DnsMessageObservation> {
-        self.pending.expire((now.unix_ms, u64::MAX));
+        self.pending.expire((now.at, u64::MAX));
         if packet.opcode != 0 || packet.qclass == 0 || packet.question.is_empty() {
             return None;
         }
@@ -119,7 +120,7 @@ impl DnsTransactionTracker {
             if packet.rcode != 0 {
                 return None;
             }
-            let expires_at = now.unix_ms.saturating_add(QUERY_TIMEOUT_MS);
+            let expires_at = now.at + QUERY_TIMEOUT;
             if let Some(outstanding) = self.pending.get_mut(&key) {
                 if outstanding.caller.requesting_pid.is_none() {
                     outstanding.caller = caller;
@@ -437,7 +438,7 @@ mod tests {
     /// The message a captured datagram carries, read as a capture reads it.
     fn parse_dns_packet(packet: &[u8]) -> Option<DnsPacket> {
         crate::DnsStreamReassembler::default()
-            .observe(packet, 0)
+            .observe(packet, moment(0).at)
             .pop()
     }
 
@@ -508,6 +509,31 @@ mod tests {
                 .is_none()
         );
         assert!(tracker.pending.is_empty());
+    }
+
+    #[test]
+    fn a_response_finds_its_query_however_the_clock_was_set_in_between() {
+        for step in [-3_600_000, 0, 3_600_000] {
+            let mut tracker = DnsTransactionTracker::new(8);
+            tracker.observe(
+                dns_packet(false, 1, 40_000, [0; 4]),
+                caller(42),
+                moment(4_000_000),
+            );
+            let mut answered = moment(4_000_020);
+            answered.unix_ms = answered.unix_ms.checked_add_signed(step).unwrap();
+            let response = tracker.observe(
+                dns_packet(true, 1, 40_000, [1, 2, 3, 4]),
+                DnsCallerIdentity::default(),
+                answered,
+            );
+            let resolution = response.and_then(|seen| seen.resolution);
+            assert_eq!(
+                resolution.map(|resolution| resolution.pid),
+                Some(42),
+                "clock set by {step} ms"
+            );
+        }
     }
 
     /// A query seen again is not reported again, so a second event with the query's

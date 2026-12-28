@@ -340,7 +340,7 @@ mod tests {
         ClosedName {
             pid: 1234,
             executable: 0,
-            opening: Opening::at(0),
+            opening: Opening::at(Instant::now()),
             conn_id: 7,
             conn_pid: 1234,
             conn_start: OffsetDateTime::UNIX_EPOCH,

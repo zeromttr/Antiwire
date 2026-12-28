@@ -1083,7 +1083,7 @@ impl Engine {
                 .processes
                 .with_start_key(held.pid, held.start_key)
                 .settled();
-            let open_ts = meta.as_ref().map_or(0, |meta| meta.open_ts);
+            let open_ts = meta.as_ref().map_or(0, |meta| meta.opened.unix_ms);
             super::journal::record_flow(key, &held, open_ts, why, key_settled, now);
         }
         if let Some(meta) = meta {

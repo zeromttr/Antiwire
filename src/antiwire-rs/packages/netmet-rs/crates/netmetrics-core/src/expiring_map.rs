@@ -49,6 +49,14 @@ impl<K: Clone + Eq + Hash + Ord, V, D: Copy + Ord> ExpiringMap<K, V, D> {
         })
     }
 
+    /// Removes the entry closest to its deadline, whether or not that has passed, and of two
+    /// that expire together the one with the lesser key.
+    pub fn pop_soonest(&mut self) -> Option<(K, V)> {
+        let (_, key) = self.deadlines.pop_first()?;
+        let (value, _) = self.entries.remove(&key)?;
+        Some((key, value))
+    }
+
     /// Removes and yields every entry, in no particular order.
     pub fn drain(&mut self) -> impl Iterator<Item = (K, V)> {
         self.deadlines.clear();
@@ -140,12 +148,6 @@ impl<K: Clone + Eq + Hash + Ord, V, D: Copy + Ord> ExpiringMap<K, V, D> {
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.entries.iter().map(|(key, (value, _))| (key, value))
-    }
-
-    fn pop_soonest(&mut self) -> Option<(K, V)> {
-        let (_, key) = self.deadlines.pop_first()?;
-        let (value, _) = self.entries.remove(&key)?;
-        Some((key, value))
     }
 }
 

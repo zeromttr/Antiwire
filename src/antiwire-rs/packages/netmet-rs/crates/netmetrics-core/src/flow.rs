@@ -15,8 +15,6 @@ mod tests;
 #[derive(Debug)]
 struct FlowEntry {
     meta: FlowMeta,
-    /// When it opened, which `meta.open_ts` dates.
-    opened: Instant,
     /// When the latest event on it happened.
     last_event: Instant,
     generation: u64,

@@ -132,9 +132,10 @@ struct ActiveFlow {
     /// netmet names for the flow is checked against it, so another process
     /// that took the PID over cannot rename the flow.
     process_start_ts: Option<u64>,
-    /// When the backend saw the flow open, Unix milliseconds, zero when it did
-    /// not say. A process created after it is a later holder of the PID.
-    open_ts: u64,
+    /// When that process started, and when the backend saw the flow open, as DNS hints
+    /// are stamped ([`netmetrics::counting_sleep`]).
+    process_started: Option<Instant>,
+    open_at: Instant,
     /// Set once the backend reports the flow's connection no longer established
     /// (`FlowEvent::Finishing`). The flow is then no longer one of its
     /// application's connections, and still takes bytes until it closes.
@@ -162,6 +163,8 @@ impl ActiveFlow {
 struct FlowOwner {
     pid: u32,
     process_start_ts: Option<u64>,
+    /// When the process started, as [`ActiveFlow::process_started`].
+    process_started: Option<Instant>,
     app_id: i32,
     app_path: String,
     app_name: String,

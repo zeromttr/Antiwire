@@ -2,6 +2,7 @@
 
 use super::session_clock::{EventTime, SessionClock};
 use super::tcpip_trace::TcpipOwners;
+use crate::filetime::steady_filetime;
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
 use arc_swap::ArcSwap;
 use ferrisetw::EventRecord;
@@ -360,7 +361,7 @@ impl OwnerSources {
     fn why_unowned(
         &self,
         key: &FlowKey,
-        timestamp: i64,
+        at: Instant,
         bound: Option<(u32, u64)>,
     ) -> Option<UnknownCause> {
         let mut shared = bound.is_some();
@@ -369,7 +370,7 @@ impl OwnerSources {
         {
             shared |= owners
                 .load()
-                .is_shared(key.local_addr, key.local_port, timestamp);
+                .is_shared(key.local_addr, key.local_port, steady_filetime(at));
             AttributionCounters::count(if shared {
                 &ATTRIBUTION.udp_unowned_shared_port
             } else {
@@ -379,25 +380,25 @@ impl OwnerSources {
         unknown_cause(shared, self.tcpip.verified())
     }
 
-    /// The owner of the socket of `key`'s flow for an event at `timestamp` (its `FILETIME`)
-    /// that names `payload_pid` (zero for none), with the socket's cookie: the socket
-    /// table's for TCP; for UDP as [`udp_owner`] decides, from `bound`, the process TCPIP saw
-    /// bind it ([`Self::bound`]), and the socket table's, which is the owner when the table
-    /// was read.
+    /// The owner of the socket of `key`'s flow for an event at `at` that names `payload_pid`
+    /// (zero for none), with the socket's cookie: the socket table's for TCP; for UDP as
+    /// [`udp_owner`] decides, from `bound`, the process TCPIP saw bind it
+    /// ([`Self::bound`]), and the socket table's, which is the owner when the table was read.
     fn socket_owner(
         &self,
         key: &FlowKey,
-        timestamp: i64,
+        at: Instant,
         payload_pid: u32,
         bound: Option<(u32, u64)>,
     ) -> Option<(u32, Option<netmetrics_core::SocketCookie>)> {
+        let event_time = steady_filetime(at);
         match key.protocol {
-            Protocol::Tcp => tcp_snapshot_owner(self.tcp.as_deref(), key, timestamp),
+            Protocol::Tcp => tcp_snapshot_owner(self.tcp.as_deref(), key, event_time),
             Protocol::Udp => {
                 let table = self
                     .udp
                     .as_deref()
-                    .and_then(|owners| udp_table_owner(&owners.load(), key, timestamp));
+                    .and_then(|owners| udp_table_owner(&owners.load(), key, event_time));
                 udp_owner(payload_pid, bound, table)
             }
         }
@@ -458,7 +459,7 @@ pub(super) fn decode_network_event(
             at, decoded: now, ..
         } = time;
         let bound = owners.bound(&key, at);
-        let snapshot = owners.socket_owner(&key, time.filetime, payload_pid, bound);
+        let snapshot = owners.socket_owner(&key, at, payload_pid, bound);
         let preferred = prefer_flow_owner(payload_pid, &key, snapshot, &owners.flows, now);
         let connid = parse_connid(&parser);
         let attribution = seen
@@ -473,7 +474,7 @@ pub(super) fn decode_network_event(
                 NetworkClass::Bytes { .. } => bound_start_key(bound, pid),
             },
             unknown: (pid == 0)
-                .then(|| owners.why_unowned(&key, time.filetime, bound))
+                .then(|| owners.why_unowned(&key, at, bound))
                 .flatten(),
         }
     });

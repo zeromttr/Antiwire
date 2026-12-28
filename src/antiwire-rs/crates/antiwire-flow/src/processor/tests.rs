@@ -12,7 +12,7 @@ use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_policy::{RuleDirection, RuleSnapshot, TargetType, normalize_rule};
 use antiwire_store::{ConnectionDomainUpgrade, DnsCacheEntry, Store};
 use antiwire_tuning::{FLOW_DNS_ANSWER_HARD_CAP, FLOW_DNS_ANSWER_WRITE_AT};
-use netmetrics_core::test_support::moment;
+use netmetrics_core::test_support::{at, moment};
 use netmetrics_core::{DnsHintAt, FlowMeta, ProcessIdentity, Protocol, Timestamp};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 /// The opening of the connection `log` describes, by a process whose start
 /// time is unknown.
 fn opening_of(log: &NewConnectionLog) -> Opening {
-    Opening::at(unix_ms(log.timestamp))
+    Opening::at(instant_of(unix_ms(log.timestamp)))
 }
 
 /// What a lookup made as the connection `log` describes closed says of a
@@ -469,11 +469,11 @@ fn dns_hint_uses_native_ttl_and_observation_time() {
     let hints = processor.dns_hints.read();
     let hints = hints.processes();
     assert_eq!(
-        hints.name_at(1234, key.remote_addr, 1_050, 1_050, 0),
+        hints.name_at(1234, key.remote_addr, at(1_050), at(1_050), None),
         DnsHintAt::Live("short.example")
     );
     assert_eq!(
-        hints.name_at(1234, key.remote_addr, 1_051, 1_051, 0),
+        hints.name_at(1234, key.remote_addr, at(1_051), at(1_051), None),
         DnsHintAt::Retained("short.example"),
         "the answer's own lifetime ended, so the name is only a kept one"
     );
@@ -679,7 +679,7 @@ fn app_meta(pid: u32, executable: &str, name: &str) -> FlowMeta {
                 start_key: 0,
             }),
         ),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     }
 }
@@ -697,7 +697,7 @@ fn verified_dhcp_meta(pid: u32, start_ts: u64) -> FlowMeta {
                 start_key: 0,
             }),
         ),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     }
 }
@@ -1078,7 +1078,7 @@ fn system_never_folds_daemon_pid() {
     let (_dir, _, _, _, processor) = system_test_fixture();
     let meta = FlowMeta {
         owner: owner(std::process::id(), None),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     };
     let (app_id, app_path, app_name) =
@@ -1096,7 +1096,7 @@ fn system_pid_four_returns_system_without_further_rule() {
 
     let meta = FlowMeta {
         owner: owner(4, None),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     };
     let (app_id, app_path, app_name) =
@@ -1429,14 +1429,13 @@ const EDITOR: &str = "/apps/editor/editor.exe";
 /// the host does not have cannot be resolved to its image, so the tests name
 /// the executable themselves.
 fn hint_from(processor: &FlowProcessor, pid: u32, executable: &str, query: &str, ip: IpAddr) {
-    let now_ms = netmetrics_core::unix_now_ms();
     processor.record_dns_resolution(query, &[ip]);
     processor.dns_hints.write().insert(
         pid,
         executable_key(executable),
         query,
         &[ip],
-        now_ms,
+        Instant::now(),
         60_000,
     );
     processor.note_named([ip]);
@@ -1589,7 +1588,7 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
     });
     let meta = FlowMeta {
         owner: owner(pid, Some(identity)),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     };
 
@@ -1738,7 +1737,7 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
     // recorded: an earlier process had its PID, and the hint is not its own.
     let mut reused = closed_log(&key, 1234, "app.exe", "");
     let opening = Opening {
-        process_started_ms: now_ms - 60_000,
+        process_started: Some(instant_of(now_ms - 60_000)),
         ..opening_of(&reused)
     };
     processor.enrich_connection_log(
@@ -1779,7 +1778,7 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
         1234,
         "app.exe",
         "app.exe",
-        NameRequest::adding(Opening::at(now_ms)),
+        NameRequest::adding(Opening::at(instant_of(now_ms))),
         &mut log,
     );
     assert_eq!(
@@ -1797,7 +1796,7 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
         1235,
         "app.exe",
         "app.exe",
-        NameRequest::adding(Opening::at(now_ms)),
+        NameRequest::adding(Opening::at(instant_of(now_ms))),
         &mut reused,
     );
     assert_eq!(reused.dst_domain, "");
@@ -1834,7 +1833,7 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
     // The name, and whether evidence arriving now could still change it.
     let name = |pid: u32, opened_at| {
         let mut log = closed_log(&key, 1234, "app.exe", "");
-        let opening = Opening::at(opened_at);
+        let opening = Opening::at(instant_of(opened_at));
         let naming = processor
             .enrich_connection_log(
                 &key,
@@ -1919,7 +1918,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
             pid,
             "app.exe",
             "app.exe",
-            request(Opening::at(now_ms)),
+            request(Opening::at(instant_of(now_ms))),
             &mut log,
         );
         (log.dst_domain, log.replace_domain)
@@ -1996,7 +1995,7 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let mut log = closed_log(&key, 1234, "app.exe", "");
-    let opening = opening_of(&log);
+    let (opening, opened_ms) = (opening_of(&log), unix_ms(log.timestamp));
     let hint = |query: &str, answered_at_ms| {
         processor.record_stub_hint(
             1234,
@@ -2006,7 +2005,7 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
             timestamp_of(answered_at_ms),
         );
     };
-    hint("earlier.example", opening.at_ms - 60_000);
+    hint("earlier.example", opened_ms - 60_000);
 
     let naming = processor.enrich_connection_log(
         &key,
@@ -2029,7 +2028,7 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
     // Evidence the tick before the hint arrives is not about this address.
     settle_closed(&processor);
 
-    hint("just-asked.example", opening.at_ms - 100);
+    hint("just-asked.example", opened_ms - 100);
     settle_closed(&processor);
     let rows = store
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
@@ -2053,7 +2052,7 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
     let key = sample_key();
     let now_ms = netmetrics_core::unix_now_ms();
     // Opened a minute ago: nothing from before then is still on its way.
-    let opening = Opening::at(now_ms - 60_000);
+    let opening = Opening::at(instant_of(now_ms - 60_000));
     let complete = |lasting| {
         Some(Naming {
             complete_at: domain_names::complete_at(opening),
@@ -2156,7 +2155,7 @@ fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
         1234,
         "app.exe",
         "app.exe",
-        NameRequest::adding(Opening::at(opened_at)),
+        NameRequest::adding(Opening::at(instant_of(opened_at))),
         &mut log,
     );
     assert_eq!(log.dst_domain, "opened-with.example");
@@ -2192,7 +2191,8 @@ fn a_connection_is_named_by_the_hints_that_stood_when_it_opened() {
     let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
-    let now_ms = netmetrics_core::unix_now_ms();
+    // Ahead, so that a host just started can say what was ten minutes before it.
+    let now_ms = netmetrics_core::unix_now_ms() + 600_000;
     let hint = |query: &str, observed_at| {
         processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
             attribution: crate::test_support::owner(1234, None),
@@ -2207,7 +2207,7 @@ fn a_connection_is_named_by_the_hints_that_stood_when_it_opened() {
 
     // Opened ten minutes ago, one second after the first answer.
     let mut log = closed_log(&key, 1234, "app.exe", "");
-    let opening = Opening::at(now_ms - 599_000);
+    let opening = Opening::at(instant_of(now_ms - 599_000));
     processor.enrich_connection_log(
         &key,
         1234,
@@ -2369,7 +2369,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         4321,
         BROWSER,
         "browser.exe",
-        NameRequest::adding(Opening::at(now_ms - 8_000)),
+        NameRequest::adding(Opening::at(instant_of(now_ms - 8_000))),
         &mut log,
     );
     assert_eq!(
@@ -2391,7 +2391,8 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
         let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
         let key = sample_key();
         // Opened a minute ago: nothing from before then is still on its way.
-        let opening = Opening::at(netmetrics_core::unix_now_ms() - 60_000);
+        let opened_ms = netmetrics_core::unix_now_ms() - 60_000;
+        let opening = Opening::at(instant_of(opened_ms));
         let log = closed_log(&key, 1234, "app.exe", "guess.example (inferred)");
         store
             .insert_connection_logs(std::slice::from_ref(&log))
@@ -2420,8 +2421,8 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
                 timestamp_of(answered_at_ms),
             );
         };
-        hint("earlier.example", opening.at_ms - 60_000);
-        hint("just-asked.example", opening.at_ms - 100);
+        hint("earlier.example", opened_ms - 60_000);
+        hint("just-asked.example", opened_ms - 100);
         if let Some(after_ms) = arrived_after_opening_ms {
             processor.note_named_at(
                 [key.remote_addr],

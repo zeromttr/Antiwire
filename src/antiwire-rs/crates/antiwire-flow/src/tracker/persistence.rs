@@ -3,10 +3,8 @@
 use super::ActiveFlow;
 use super::FlowTracker;
 use super::attribution::is_unowned;
-use super::lifecycle::event_or_receipt_ms;
 use crate::Result;
 use crate::store::FlowStore;
-use crate::timestamps::unix_ms;
 use antiwire_store::{ConnectionLogAttribution, NewConnectionLog};
 use antiwire_tuning::{
     FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, FLOW_ISOLATION_BUDGET, FLOW_ISOLATION_MAX_REJECTIONS,
@@ -833,12 +831,12 @@ where
     Some(recent)
 }
 
-/// When `flow` opened, as its DNS hints are stamped ([`event_or_receipt_ms`]), when the
-/// tracker heard of it, and when its process started, for judging the hints that name it.
+/// When `flow` opened, when the tracker heard of it, and when its process started, for
+/// judging the hints that name it.
 fn opening(flow: &ActiveFlow) -> crate::processor::Opening {
     crate::processor::Opening {
-        at_ms: event_or_receipt_ms(flow.open_ts, unix_ms(flow.opened_at)),
+        at: flow.open_at,
         heard_at: flow.heard_at,
-        process_started_ms: flow.process_start_ts.unwrap_or(0),
+        process_started: flow.process_started,
     }
 }

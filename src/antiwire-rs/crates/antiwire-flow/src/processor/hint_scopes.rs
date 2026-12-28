@@ -15,7 +15,7 @@
 
 use std::hash::Hasher;
 use std::net::IpAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use netmetrics_core::{DnsHintAt, DnsHintMap, NearestHint, PROCESS_CLOCK_SKEW};
 
@@ -23,9 +23,9 @@ use crate::process_resolver;
 
 /// How far after a connection opened a hint may be stamped and still count as
 /// covering its opening. A hint carries the time its answer was given and a
-/// connection the time its open event was logged; both are on the system
-/// clock, but come from different code paths, and can disagree by a little.
-const OPEN_SLACK_MS: u64 = 250;
+/// connection the time its open event was logged; both come from different
+/// code paths, and can disagree by a little.
+const OPEN_SLACK: Duration = Duration::from_millis(250);
 
 /// A stable key for the executable at `path`, to tell whether two processes
 /// run the same one. Zero when `path` names no real executable.
@@ -72,26 +72,25 @@ const NEAREST: NearestHint = NearestHint {
 /// When a connection opened, as far as naming it needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Opening {
-    /// When it opened, in Unix epoch milliseconds, as its hints are stamped.
-    pub(crate) at_ms: u64,
+    /// When it opened, as its hints are stamped ([`netmetrics::counting_sleep`]).
+    pub(crate) at: Instant,
     /// When the tracker heard of it. The hints from before it opened have all
     /// arrived within `HINTS_ARRIVE_WITHIN` of then.
     pub(crate) heard_at: Instant,
-    /// When its process started, in Unix epoch milliseconds, or zero when
-    /// unknown. Hints from before then belong to an earlier process that had
-    /// the same PID.
-    pub(crate) process_started_ms: u64,
+    /// When its process started, on the same clock as `at`, where known. Hints
+    /// from before then belong to an earlier process that had the same PID.
+    pub(crate) process_started: Option<Instant>,
 }
 
 impl Opening {
-    /// An opening at `at_ms`, heard of at once, by a process whose start time
-    /// is unknown.
+    /// An opening at `at`, heard of at once, by a process whose start time is
+    /// unknown.
     #[cfg(test)]
-    pub(crate) fn at(at_ms: u64) -> Self {
+    pub(crate) fn at(at: Instant) -> Self {
         Self {
-            at_ms,
-            heard_at: crate::test_support::instant_of(at_ms),
-            process_started_ms: 0,
+            at,
+            heard_at: at,
+            process_started: None,
         }
     }
 }
@@ -140,17 +139,18 @@ impl HintScopes {
         }
     }
 
-    /// Records that `pid` was given `answers` for `query` at `now`, valid for
-    /// `ttl_ms`. `executable` is the key of the application the hint is shared
-    /// with, or zero to keep it to the process: a process that asks on
-    /// others' behalf says nothing about its own application.
+    /// Records that `pid` was given `answers` for `query` at `now`
+    /// ([`netmetrics::counting_sleep`]), valid for `ttl_ms`. `executable` is
+    /// the key of the application the hint is shared with, or zero to keep it
+    /// to the process: a process that asks on others' behalf says nothing
+    /// about its own application.
     pub(super) fn insert(
         &mut self,
         pid: u32,
         executable: u64,
         query: &str,
         answers: &[IpAddr],
-        now: u64,
+        now: Instant,
         ttl_ms: u64,
     ) {
         self.processes
@@ -177,13 +177,13 @@ impl HintScopes {
         remote: IpAddr,
         opening: Opening,
     ) -> HintedName<'_> {
-        let from = opening.at_ms;
-        let until = from.saturating_add(OPEN_SLACK_MS);
+        let from = opening.at;
+        let until = from + OPEN_SLACK;
         // A hint recorded this much before its process's recorded start is still
         // that process's: the two times come from clocks that can differ.
         let since = opening
-            .process_started_ms
-            .saturating_sub(PROCESS_CLOCK_SKEW.as_secs() * 1_000);
+            .process_started
+            .and_then(|started| started.checked_sub(PROCESS_CLOCK_SKEW));
         let own = if pid == 0 {
             DnsHintAt::None
         } else {
@@ -200,7 +200,7 @@ impl HintScopes {
             DnsHintAt::Retained(_) | DnsHintAt::None => {}
         }
         let application = application_scope(executable).map_or(DnsHintAt::None, |scope| {
-            self.applications.name_at(scope, remote, from, until, 0)
+            self.applications.name_at(scope, remote, from, until, None)
         });
         if let DnsHintAt::Live(name) = application {
             return HintedName::Application(name);
@@ -211,17 +211,17 @@ impl HintScopes {
         if let DnsHintAt::Retained(name) = application {
             return HintedName::RetainedApplication(name);
         }
-        match self.processes.name_at(0, remote, from, until, 0) {
+        match self.processes.name_at(0, remote, from, until, None) {
             DnsHintAt::Live(name) => HintedName::Shared(name),
             DnsHintAt::Ambiguous => HintedName::SharedAmbiguous,
             DnsHintAt::Retained(_) | DnsHintAt::None => HintedName::Unknown,
         }
     }
 
-    /// Forgets the hints `pid` recorded before `started_at`: an earlier
-    /// process had that PID. What its application was given is kept, since
+    /// Forgets the hints `pid` recorded before `started_at`
+    /// ([`netmetrics::counting_sleep`]): an earlier process had that PID. What its application was given is kept, since
     /// the application is the same whichever process runs it.
-    pub(super) fn forget_before(&mut self, pid: u32, started_at: u64) {
+    pub(super) fn forget_before(&mut self, pid: u32, started_at: Instant) {
         self.processes.forget_before(pid, started_at);
     }
 
@@ -246,6 +246,7 @@ fn application_scope(executable: u64) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netmetrics_core::test_support::at;
     use std::net::Ipv4Addr;
 
     #[test]
@@ -276,32 +277,32 @@ mod tests {
     #[test]
     fn a_sibling_process_of_the_same_executable_confirms_the_name() {
         let mut hints = HintScopes::new();
-        hints.insert(10, BROWSER, "site.example", &[IP], 0, 100);
+        hints.insert(10, BROWSER, "site.example", &[IP], at(0), 100);
 
         assert_eq!(
-            hints.name(10, BROWSER, IP, Opening::at(1)),
+            hints.name(10, BROWSER, IP, Opening::at(at(1))),
             HintedName::Process("site.example")
         );
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(1)),
+            hints.name(11, BROWSER, IP, Opening::at(at(1))),
             HintedName::Application("site.example")
         );
         assert_eq!(
-            hints.name(12, OTHER, IP, Opening::at(1)),
+            hints.name(12, OTHER, IP, Opening::at(at(1))),
             HintedName::Unknown
         );
         assert_eq!(
-            hints.name(11, 0, IP, Opening::at(1)),
+            hints.name(11, 0, IP, Opening::at(at(1))),
             HintedName::Unknown,
             "a connection whose executable is unknown has no siblings"
         );
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(101)),
+            hints.name(11, BROWSER, IP, Opening::at(at(101))),
             HintedName::RetainedApplication("site.example"),
             "the application may still be using the address from its cache"
         );
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(101 + HINT_RETENTION_MS)),
+            hints.name(11, BROWSER, IP, Opening::at(at(101 + HINT_RETENTION_MS))),
             HintedName::Unknown
         );
     }
@@ -309,20 +310,20 @@ mod tests {
     #[test]
     fn a_name_valid_at_the_opening_outranks_a_retained_one() {
         let mut hints = HintScopes::new();
-        hints.insert(11, 0, "earlier.example", &[IP], 0, 100);
+        hints.insert(11, 0, "earlier.example", &[IP], at(0), 100);
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(5_000)),
+            hints.name(11, BROWSER, IP, Opening::at(at(5_000))),
             HintedName::RetainedProcess("earlier.example")
         );
         // A sibling asked just before the connection opened.
-        hints.insert(10, BROWSER, "current.example", &[IP], 4_990, 100);
+        hints.insert(10, BROWSER, "current.example", &[IP], at(4_990), 100);
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(5_000)),
+            hints.name(11, BROWSER, IP, Opening::at(at(5_000))),
             HintedName::Application("current.example")
         );
         // With no application, the process's own kept name is all there is.
         assert_eq!(
-            hints.name(11, 0, IP, Opening::at(5_000)),
+            hints.name(11, 0, IP, Opening::at(at(5_000))),
             HintedName::RetainedProcess("earlier.example")
         );
     }
@@ -330,20 +331,20 @@ mod tests {
     #[test]
     fn a_long_lived_connection_keeps_the_name_it_opened_with() {
         let mut hints = HintScopes::new();
-        hints.insert(11, 0, "opened-with.example", &[IP], 0, 100);
+        hints.insert(11, 0, "opened-with.example", &[IP], at(0), 100);
         // Looked up again much later, after the process asked for another
         // name at the same address: what was valid at the opening decides.
-        hints.insert(11, 0, "asked-later.example", &[IP], 60_000, 100);
+        hints.insert(11, 0, "asked-later.example", &[IP], at(60_000), 100);
         assert_eq!(
-            hints.name(11, 0, IP, Opening::at(50)),
+            hints.name(11, 0, IP, Opening::at(at(50))),
             HintedName::Process("opened-with.example")
         );
         assert_eq!(
-            hints.name(11, 0, IP, Opening::at(60_050)),
+            hints.name(11, 0, IP, Opening::at(at(60_050))),
             HintedName::Process("asked-later.example")
         );
         assert_eq!(
-            hints.name(11, 0, IP, Opening::at(30_000)),
+            hints.name(11, 0, IP, Opening::at(at(30_000))),
             HintedName::Unknown,
             "between the two, neither name can be told from the other"
         );
@@ -352,14 +353,14 @@ mod tests {
     #[test]
     fn a_hint_an_earlier_process_with_the_pid_left_is_not_this_process_own() {
         let mut hints = HintScopes::new();
-        hints.insert(11, 0, "earlier-process.example", &[IP], 1_000, 100);
+        hints.insert(11, 0, "earlier-process.example", &[IP], at(1_000), 100);
         let opening = Opening {
-            process_started_ms: 9_000,
-            ..Opening::at(10_000)
+            process_started: Some(at(9_000)),
+            ..Opening::at(at(10_000))
         };
         assert_eq!(hints.name(11, 0, IP, opening), HintedName::Unknown);
         assert_eq!(
-            hints.name(11, 0, IP, Opening::at(10_000)),
+            hints.name(11, 0, IP, Opening::at(at(10_000))),
             HintedName::RetainedProcess("earlier-process.example"),
             "with no start time there is nothing to rule it out by"
         );
@@ -368,13 +369,13 @@ mod tests {
     #[test]
     fn a_shared_hint_names_only_while_it_is_valid() {
         let mut hints = HintScopes::new();
-        hints.insert(0, 0, "shared.example", &[IP], 0, 100);
+        hints.insert(0, 0, "shared.example", &[IP], at(0), 100);
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(50)),
+            hints.name(11, BROWSER, IP, Opening::at(at(50))),
             HintedName::Shared("shared.example")
         );
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(500)),
+            hints.name(11, BROWSER, IP, Opening::at(at(500))),
             HintedName::Unknown
         );
     }
@@ -382,9 +383,9 @@ mod tests {
     #[test]
     fn a_hint_kept_to_its_process_names_no_sibling() {
         let mut hints = HintScopes::new();
-        hints.insert(10, 0, "private.example", &[IP], 0, 100);
+        hints.insert(10, 0, "private.example", &[IP], at(0), 100);
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(1)),
+            hints.name(11, BROWSER, IP, Opening::at(at(1))),
             HintedName::Unknown
         );
     }
@@ -392,16 +393,16 @@ mod tests {
     #[test]
     fn the_process_own_hints_outrank_its_application() {
         let mut hints = HintScopes::new();
-        hints.insert(10, BROWSER, "sibling.example", &[IP], 0, 100);
-        hints.insert(11, BROWSER, "own.example", &[IP], 0, 100);
+        hints.insert(10, BROWSER, "sibling.example", &[IP], at(0), 100);
+        hints.insert(11, BROWSER, "own.example", &[IP], at(0), 100);
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(1)),
+            hints.name(11, BROWSER, IP, Opening::at(at(1))),
             HintedName::Process("own.example")
         );
         // Two names of its own compete, and the application's are not asked.
-        hints.insert(11, BROWSER, "own-too.example", &[IP], 0, 100);
+        hints.insert(11, BROWSER, "own-too.example", &[IP], at(0), 100);
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(1)),
+            hints.name(11, BROWSER, IP, Opening::at(at(1))),
             HintedName::Ambiguous
         );
     }
@@ -409,14 +410,14 @@ mod tests {
     #[test]
     fn of_competing_own_names_the_one_just_asked_for_is_the_likeliest() {
         let mut hints = HintScopes::new();
-        hints.insert(11, 0, "earlier.example", &[IP], 1_000, 60_000);
-        hints.insert(11, 0, "just-asked.example", &[IP], 9_950, 60_000);
+        hints.insert(11, 0, "earlier.example", &[IP], at(1_000), 60_000);
+        hints.insert(11, 0, "just-asked.example", &[IP], at(9_950), 60_000);
         assert_eq!(
-            hints.name(11, 0, IP, Opening::at(10_000)),
+            hints.name(11, 0, IP, Opening::at(at(10_000))),
             HintedName::Likeliest("just-asked.example")
         );
         assert_eq!(
-            hints.name(11, 0, IP, Opening::at(30_000)),
+            hints.name(11, 0, IP, Opening::at(at(30_000))),
             HintedName::Ambiguous,
             "long after either was asked for, there is no telling"
         );
@@ -425,26 +426,26 @@ mod tests {
     #[test]
     fn competing_application_names_fall_back_to_the_shared_hint() {
         let mut hints = HintScopes::new();
-        hints.insert(10, BROWSER, "first.example", &[IP], 0, 100);
-        hints.insert(12, BROWSER, "second.example", &[IP], 0, 100);
+        hints.insert(10, BROWSER, "first.example", &[IP], at(0), 100);
+        hints.insert(12, BROWSER, "second.example", &[IP], at(0), 100);
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(1)),
+            hints.name(11, BROWSER, IP, Opening::at(at(1))),
             HintedName::Unknown
         );
-        hints.insert(0, 0, "shared.example", &[IP], 0, 100);
+        hints.insert(0, 0, "shared.example", &[IP], at(0), 100);
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(1)),
+            hints.name(11, BROWSER, IP, Opening::at(at(1))),
             HintedName::Shared("shared.example")
         );
-        hints.insert(0, 0, "shared-too.example", &[IP], 0, 100);
+        hints.insert(0, 0, "shared-too.example", &[IP], at(0), 100);
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(1)),
+            hints.name(11, BROWSER, IP, Opening::at(at(1))),
             HintedName::SharedAmbiguous
         );
         // The process's own hint, arriving late, still decides.
-        hints.insert(11, 0, "own.example", &[IP], 1, 100);
+        hints.insert(11, 0, "own.example", &[IP], at(1), 100);
         assert_eq!(
-            hints.name(11, BROWSER, IP, Opening::at(1)),
+            hints.name(11, BROWSER, IP, Opening::at(at(1))),
             HintedName::Process("own.example")
         );
     }
@@ -452,14 +453,14 @@ mod tests {
     #[test]
     fn a_reused_pid_forgets_its_own_hints_but_not_its_application() {
         let mut hints = HintScopes::new();
-        hints.insert(10, BROWSER, "old.example", &[IP], 100, 10_000);
-        hints.forget_before(10, 200);
+        hints.insert(10, BROWSER, "old.example", &[IP], at(100), 10_000);
+        hints.forget_before(10, at(200));
         assert_eq!(
-            hints.name(10, BROWSER, IP, Opening::at(300)),
+            hints.name(10, BROWSER, IP, Opening::at(at(300))),
             HintedName::Application("old.example")
         );
         assert_eq!(
-            hints.name(10, OTHER, IP, Opening::at(300)),
+            hints.name(10, OTHER, IP, Opening::at(at(300))),
             HintedName::Unknown
         );
     }

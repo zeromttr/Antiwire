@@ -356,7 +356,8 @@ impl FlowTable {
         processes: &ProcessTable,
         counters: &AttributionCounters,
     ) -> bool {
-        let (matched, process) = processes.match_start_key(pid, entry.start_key, entry.opened);
+        let (matched, process) =
+            processes.match_start_key(pid, entry.start_key, entry.meta.opened.at);
         if entry.start_key == 0 {
             let named = Named::of(pid, process, UnknownCause::NoSource);
             return Self::take_owner(&mut entry.meta.owner, named, counters);
@@ -369,7 +370,7 @@ impl FlowTable {
         let unmatched = matches!(matched, StartKeyMatch::Keyless | StartKeyMatch::Unknown);
         if unmatched
             && process.is_none()
-            && processes.at(pid, entry.opened).is_none()
+            && processes.at(pid, entry.meta.opened.at).is_none()
             && !processes.holds_start(pid, held)
         {
             return false;
