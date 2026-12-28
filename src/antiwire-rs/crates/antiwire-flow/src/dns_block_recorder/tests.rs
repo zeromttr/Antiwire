@@ -44,6 +44,7 @@ fn dropping_the_recorder_stops_its_worker_without_waiting() {
 use crate::test_support;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_store::ConnectionLogQuery;
+use netmetrics_core::test_support::moment;
 use netmetrics_core::{DnsCorrelationId, DnsQueryEvent, ProcessIdentity, ProcessInfo, Timestamp};
 use serde_json::Value;
 use tempfile::tempdir;
@@ -252,6 +253,35 @@ fn a_program_started_before_the_system_clock_was_set_back_is_still_named() {
                 "set by {set_by_ms} ms, sent by the resolver: {sent_by_the_resolver}"
             );
         }
+    }
+}
+
+/// The time service can set the system clock between a lookup and its block,
+/// or before the lookup's event is read. Their times were compared by that
+/// clock, so a block then went to the resolver, or to no one.
+#[test]
+fn a_system_clock_set_between_a_query_and_its_block_does_not_part_them() {
+    for set_by in [time::Duration::seconds(-20), time::Duration::seconds(20)] {
+        let (_dir, store) = test_support::fixture();
+        let correlator = Arc::new(DnsQueryCorrelator::default());
+        let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
+        seed_system_resolver(&app_resolver);
+        let caller = 71_708;
+        app_resolver
+            .processes()
+            .started(caller, r"C:\apps\caller.exe", "caller.exe", 0);
+
+        let asked = Timestamp::now();
+        correlator.record_query(&query_event("github.com", None, caller, asked));
+        recorder.record_blocked_query(
+            "github.com",
+            Ownership::Resolved(NO_SUCH_PID),
+            &[],
+            OffsetDateTime::now_utc() + set_by,
+            asked.at + Duration::from_millis(5),
+        );
+
+        assert_eq!(wait_for_persisted_app(&store).0, "caller.exe", "{set_by}");
     }
 }
 
@@ -1457,7 +1487,7 @@ async fn records_blocked_dns_query_in_connection_logs() {
 fn correlates_blocked_dns_to_etw_caller() {
     let correlator = Arc::new(DnsQueryCorrelator::default());
 
-    let (now, blocked_at) = (Timestamp::now(), OffsetDateTime::now_utc());
+    let now = Timestamp::now();
 
     // ETW event: ClientPID = 5555, Dnscache PID = 1000
     correlator.record_query(&test_support::query_event(
@@ -1469,7 +1499,7 @@ fn correlates_blocked_dns_to_etw_caller() {
         now,
     ));
 
-    let correlation = correlator.correlate("malware.test", 1000, Some(blocked_at));
+    let correlation = correlator.correlate("malware.test", 1000, now.at);
     assert_eq!(correlation.requesting_pid, Some(5555));
     assert_eq!(correlation.resolver_pid, Some(1000));
     assert!(!correlation.ambiguous);
@@ -1477,9 +1507,8 @@ fn correlates_blocked_dns_to_etw_caller() {
 
 #[test]
 fn distinct_callers_for_same_domain_dedup_separately() {
-    let correlator = DnsQueryCorrelator::new(100, 1000);
-    let now = OffsetDateTime::now_utc();
-    let later = now + Duration::from_millis(2_500);
+    let correlator = DnsQueryCorrelator::new(100, Duration::from_secs(1));
+    let (now, later) = (moment(0), moment(2_500));
 
     correlator.record_query(&test_support::query_event(
         "blocked.test",
@@ -1487,7 +1516,7 @@ fn distinct_callers_for_same_domain_dedup_separately() {
         Some(1111),
         Some(1000),
         DnsCorrelationId::default(),
-        timestamp_of(unix_ms(now)),
+        now,
     ));
 
     correlator.record_query(&test_support::query_event(
@@ -1496,11 +1525,11 @@ fn distinct_callers_for_same_domain_dedup_separately() {
         Some(2222),
         Some(1000),
         DnsCorrelationId::default(),
-        timestamp_of(unix_ms(later)),
+        later,
     ));
 
-    let corr1 = correlator.correlate("blocked.test", 1000, Some(now));
-    let corr2 = correlator.correlate("blocked.test", 1000, Some(later));
+    let corr1 = correlator.correlate("blocked.test", 1000, now.at);
+    let corr2 = correlator.correlate("blocked.test", 1000, later.at);
 
     let pid1 = corr1.requesting_pid.unwrap_or(1000);
     let pid2 = corr2.requesting_pid.unwrap_or(1000);

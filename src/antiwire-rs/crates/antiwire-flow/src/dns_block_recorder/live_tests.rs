@@ -83,15 +83,15 @@ fn a_blocked_lookup_names_who_asked_while_the_tracker_is_stalled() {
     let mut waits = Vec::new();
     for line in BufReader::new(asking.stdout.take().expect("piped")).lines() {
         let name = line.expect("a looked up name");
-        let (blocked_at, blocked) = (OffsetDateTime::now_utc(), Instant::now());
+        let blocked = Instant::now();
         recorder.record_blocked_query(
             &name,
             Ownership::Resolved(dns_client),
             &[],
-            blocked_at,
+            OffsetDateTime::now_utc(),
             blocked,
         );
-        while attributed_requesting_pid(correlator.correlate(&name, 0, Some(blocked_at)))
+        while attributed_requesting_pid(correlator.correlate(&name, 0, blocked))
             != Some(asking.id())
         {
             assert!(

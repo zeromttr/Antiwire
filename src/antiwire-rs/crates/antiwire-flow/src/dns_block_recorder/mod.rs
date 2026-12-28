@@ -95,7 +95,8 @@ struct PendingBlock {
     ownership: Ownership,
     blocklist_names: Vec<String>,
     timestamp: OffsetDateTime,
-    /// `timestamp` on the monotonic clock, which the processes it names are found by.
+    /// `timestamp` on the monotonic clock, which its query's event is matched and
+    /// the processes it names are found by.
     at: Instant,
 }
 
