@@ -770,6 +770,51 @@ fn run_all(specs: &[Spec], group: usize) -> Vec<Truth> {
     truths.into_inner().expect("truths")
 }
 
+/// Answers Windows Firewall's question about a program before it is asked, until dropped.
+///
+/// Windows asks the user the first time a program without a rule listens beyond loopback, and
+/// keeps two rules for its path whatever the answer. A path here is new in every run, so every
+/// run left two. A program that has a rule is not asked about
+/// (<https://learn.microsoft.com/windows/security/operating-system-security/network-security/windows-firewall/rules>),
+/// so this gives it one, and takes it back. The rule blocks: what connects here does so over
+/// loopback, which the rule does not stop, and nothing else should connect.
+#[cfg(windows)]
+struct FirewallAnswer {
+    program: PathBuf,
+}
+
+#[cfg(windows)]
+impl FirewallAnswer {
+    fn block(program: PathBuf) -> Self {
+        let answer = Self { program };
+        if let Err(error) = answer.netsh("add", &["action=block"]) {
+            eprintln!("Windows Firewall may ask about a helper, and keep a rule for it: {error}");
+        }
+        answer
+    }
+
+    /// Adds or deletes the inbound rule for the program
+    /// (<https://learn.microsoft.com/windows-server/administration/windows-commands/netsh-advfirewall>).
+    fn netsh(&self, verb: &str, more: &[&str]) -> Result<(), String> {
+        let windows = std::env::var("SystemRoot").map_err(|error| error.to_string())?;
+        let netsh = PathBuf::from(windows).join(r"System32\netsh.exe");
+        let program = format!("program={}", self.program.display());
+        let mut args = vec!["advfirewall", "firewall", verb, "rule"];
+        args.extend(["name=netmetrics attribution test", "dir=in", &program]);
+        args.extend(more);
+        netmetrics_sys::run_command(&netsh, &args, None).map(drop)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FirewallAnswer {
+    fn drop(&mut self) {
+        if let Err(error) = self.netsh("delete", &[]) {
+            eprintln!("the helper's Windows Firewall rule is still there: {error}");
+        }
+    }
+}
+
 /// The temporary directory as a collector reports it: resolved (macOS `/private/var`, no
 /// Windows 8.3 names) and without the `\\?\` prefix that `current_exe` never has.
 fn temp_root() -> PathBuf {
@@ -900,7 +945,10 @@ impl Run {
         measured("H5 DNS query", self.ask_all(&asking, 1));
         measured("H6 two helpers, one name", self.ask_all(&pairs, 2));
         measured("H7 PID reuse", self.pid_reuse());
-        measured("H9 IPv4 to dual-stack [::]", run("h9", "accept6", each));
+        let dual_stack = self.plan("h9", "accept6", each, false);
+        #[cfg(windows)]
+        let _answer = FirewallAnswer::block(PathBuf::from(&dual_stack[0].command[0]));
+        measured("H9 IPv4 to dual-stack [::]", run_all(&dual_stack, 1));
         measured("H10 started before the collector", release(prestarted));
         measured("H12 one group, a shared port", run_all(&sharing, SHARERS));
         #[cfg(target_os = "linux")]
