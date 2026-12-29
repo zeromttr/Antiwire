@@ -10,6 +10,6 @@ mod siem;
 mod syslog_message;
 
 pub use config::DataPaths;
-pub use retention::{RetentionPolicy, purge_connection_logs};
+pub use retention::{RetentionPolicy, purge_expired_history};
 pub use retention_scheduler::RetentionScheduler;
 pub use siem::{SiemConfig, SiemExporter, SiemProtocol};

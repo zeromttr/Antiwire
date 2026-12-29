@@ -16,6 +16,7 @@ workspace = true
 test-support = [
     "antiwire-enforce/test-support",
     "antiwire-events/test-support",
+    "antiwire-store/test-support",
     "dep:antiwire-geo",
     "dep:antiwire-platform",
     "dep:arc-swap",

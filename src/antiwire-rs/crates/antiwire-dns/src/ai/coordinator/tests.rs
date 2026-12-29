@@ -59,7 +59,7 @@ fn test_policy(mode: AiDecisionMode, block_malicious: bool) -> AiPolicySnapshot 
     }
 }
 
-use crate::test_support::leaked_store as test_store;
+use crate::test_support::memory_store as test_store;
 
 fn malicious_decision(domain: &str, policy: &AiPolicySnapshot) -> antiwire_store::DomainDecision {
     let scores = CategoryScores::from_assessment(&assessment_for(domain, 0.95));
@@ -477,7 +477,7 @@ async fn retroactive_blocks_the_next_query_from_a_saved_score() {
 
 #[tokio::test]
 async fn retroactive_enforces_a_saved_block_missing_from_the_decision_cache() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = antiwire_store::test_support::tempdir().expect("tempdir");
     let keystore = antiwire_secrets::UnixSecureFileKeyProvider::new(dir.path().join("key"));
     let path = dir.path().join("db.sqlite");
     let store = Arc::new(Store::open_with_keystore(&path, &keystore).expect("store"));

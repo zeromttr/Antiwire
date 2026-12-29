@@ -137,7 +137,7 @@ mod tests {
             record::save(&store, dir, "wifi+vpn").unwrap();
             std::process::exit(33);
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = antiwire_store::test_support::tempdir().unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

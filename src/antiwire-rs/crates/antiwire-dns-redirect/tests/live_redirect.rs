@@ -37,7 +37,7 @@ async fn elevated_redirect_extend_and_restore() {
     let saved = capture_state().expect("DNS settings captured");
     let mut cleanup = RestoreOnDrop(Some(saved.clone()));
 
-    let data_dir = tempfile::tempdir().expect("data dir");
+    let data_dir = antiwire_store::test_support::tempdir().expect("data dir");
     let keystore = UnixSecureFileKeyProvider::new(data_dir.path().join("key"));
     let store = Arc::new(
         Store::open_with_keystore(data_dir.path().join("antiwire.libsql"), &keystore)

@@ -12,10 +12,10 @@
 use std::process::Command;
 
 /// Rule IDs Windows gives prompt answers, restricted to cargo's hashed test
-/// and bench executables in a `deps` directory. Anything else, including a
+/// and bench executables: `build\<package>\<hash>\out\<name>-<hash>.exe`, or
+/// `deps\<name>-<hash>.exe` from an older cargo. Anything else, including a
 /// `target\debug\antiwire-daemon.exe` rule or another program's, is kept.
-const STALE_RULE_ID: &str =
-    r"^(TCP|UDP) Query User\{[0-9A-Fa-f-]+\}.*\\deps\\[^\\]+-[0-9a-f]{16}\.exe$";
+const STALE_RULE_ID: &str = r"^(TCP|UDP) Query User\{[0-9A-Fa-f-]+\}.*\\(deps|build\\[^\\]+\\[0-9a-f]{16}\\out)\\[^\\]+-[0-9a-f]{16}\.exe$";
 
 fn powershell(script: &str) -> String {
     let output = Command::new("powershell")
@@ -36,6 +36,28 @@ fn stale_rules_script(action: &str) -> String {
         "$ErrorActionPreference = 'Stop'; \
          Get-NetFirewallRule | Where-Object {{ $_.Name -match '{STALE_RULE_ID}' }} | {action}"
     )
+}
+
+#[test]
+fn only_hashed_test_binaries_match() {
+    const RULE: &str = r"TCP Query User{6CDB9535-A6D6-4E03-803B-6FADC6086086}C:\repo\target\debug";
+    for (path, stale) in [
+        (r"\deps\antiwire_dns-1d9673e605b8ebb6.exe", true),
+        (
+            r"\build\antiwire-dns\1d9673e605b8ebb6\out\antiwire_dns-1d9673e605b8ebb6.exe",
+            true,
+        ),
+        (r"\antiwire-daemon.exe", false),
+        (r"\build\antiwire-dns\out\antiwire_dns.exe", false),
+        (r"\out\antiwire_dns-1d9673e605b8ebb6.exe", false),
+    ] {
+        let matched = powershell(&format!("'{RULE}{path}' -match '{STALE_RULE_ID}'"));
+        assert_eq!(
+            matched.trim(),
+            if stale { "True" } else { "False" },
+            "{path}"
+        );
+    }
 }
 
 #[test]
