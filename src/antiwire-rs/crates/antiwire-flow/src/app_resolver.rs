@@ -6,6 +6,7 @@ use antiwire_policy::{AppIdentity, AppKind};
 use antiwire_store::{ApplicationSighting, Store};
 use antiwire_tuning::{KNOWN_APP_IDS_CACHE_CAP, PROGRAM_REPORT_INTERVAL};
 use moka::sync::Cache;
+use netmetrics::Owner;
 use time::OffsetDateTime;
 use tracing::warn;
 
@@ -45,8 +46,8 @@ pub struct AppIdResolver {
     known: Cache<ApplicationKey, i32>,
     rule_retargeter: Option<Arc<dyn AppRuleRetargeter>>,
     observer: Option<Arc<dyn ProgramObserver>>,
-    /// The programs reported to `observer` of late, by path.
-    reported: Cache<String, ()>,
+    /// The runs of programs reported to `observer` of late.
+    reported: Cache<ProgramRun, ()>,
     /// The process evidence every resolution through this resolver draws on.
     processes: ProcessIdentities,
 }
@@ -57,6 +58,10 @@ pub(crate) struct ResolvedApplication {
     pub app_id: i32,
     pub app: AppIdentity,
 }
+
+/// One run of a program: its path, and the PID and start time of its process, as far as they
+/// are known.
+type ProgramRun = (String, Option<u32>, Option<u64>);
 
 /// What tells one application from another here: its kind, and its path or, when it is
 /// known by name only, its name. The name shown for a path is no part of its identity.
@@ -121,22 +126,27 @@ impl AppIdResolver {
         &self.processes
     }
 
-    /// `app` with its row, created on first sight.
-    pub(crate) fn application_for(&self, app: AppIdentity) -> ResolvedApplication {
+    /// `app`, which `owner` is, with its row, created on first sight.
+    pub(crate) fn application_for(&self, app: AppIdentity, owner: &Owner) -> ResolvedApplication {
         ResolvedApplication {
-            app_id: self.get_or_create_app_id(&app),
+            app_id: self.app_id_of(&app, Some(owner)),
             app,
         }
     }
 
+    /// As [`Self::app_id_of`], for an owner that is no longer at hand.
+    pub(crate) fn get_or_create_app_id(&self, app: &AppIdentity) -> i32 {
+        self.app_id_of(app, None)
+    }
+
     /// Returns the database id for `app`, creating the application row when needed, or
-    /// zero when the store would not take one.
+    /// zero when the store would not take one. `owner` is the process it was seen as.
     ///
     /// A program is its path, so a first sighting of a path always reaches
     /// the store and a later name collision cannot repoint an existing row.
     /// Its strings are sanitized here, the single boundary through which
     /// process-chosen strings enter the applications table and its alerts.
-    pub(crate) fn get_or_create_app_id(&self, app: &AppIdentity) -> i32 {
+    pub(crate) fn app_id_of(&self, app: &AppIdentity, owner: Option<&Owner>) -> i32 {
         let app = AppIdentity {
             kind: app.kind,
             path: sanitize::trimmed(&app.path, sanitize::MAX_PATH_CHARS),
@@ -144,18 +154,20 @@ impl AppIdResolver {
         };
         let app_id = self.recorded_app_id(&app);
         if app_id > 0 && app.kind == AppKind::Program {
-            self.report_program(app_id, &app.path);
+            let process = (owner.and_then(Owner::pid), owner.and_then(Owner::start_ts));
+            self.report_program(app_id, (app.path, process.0, process.1));
         }
         app_id
     }
 
-    /// Tells the observer of a program it has not heard of for a while.
-    fn report_program(&self, app_id: i32, path: &str) {
+    /// Tells the observer of a program that was started anew, or that it has not heard of for a
+    /// while. The file at its path may be another one by then.
+    fn report_program(&self, app_id: i32, run: ProgramRun) {
         let Some(observer) = &self.observer else {
             return;
         };
-        if !self.reported.contains_key(path) && observer.program_seen(app_id, path) {
-            self.reported.insert(path.to_owned(), ());
+        if !self.reported.contains_key(&run) && observer.program_seen(app_id, &run.0) {
+            self.reported.insert(run, ());
         }
     }
 
@@ -346,6 +358,27 @@ mod tests {
             run(&other);
         }
         assert_eq!(told(), [], "none of these is a program");
+    }
+
+    #[test]
+    fn a_program_that_is_started_again_is_reported_again() {
+        let dir = tempdir().expect("tempdir");
+        let (_, _, resolver) = fixture(dir.path());
+        let observer = Arc::new(RecordingObserver::default());
+        let resolver =
+            resolver.with_program_observer(Arc::clone(&observer) as Arc<dyn ProgramObserver>);
+        let path = r"C:\apps\app.exe";
+        let runs = |pid, start_ts| {
+            for _ in 0..2 {
+                let owner = test_support::program(pid, path, "app.exe", start_ts);
+                resolver.application_for(AppIdentity::program(path, "app.exe"), &owner);
+            }
+            std::mem::take(&mut *observer.told.lock().expect("told")).len()
+        };
+        assert_eq!(runs(41, 1_000), 1);
+        assert_eq!(runs(42, 1_000), 1, "another process");
+        assert_eq!(runs(41, 2_000), 1, "a later process with the same PID");
+        assert_eq!(runs(41, 1_000), 0, "one already reported");
     }
 
     #[test]

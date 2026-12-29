@@ -69,10 +69,10 @@ impl FlowProcessor {
             let protocol = (enabled && unowned)
                 .then(|| profile.unowned_protocol(key))
                 .flatten();
-            self.app_resolver
-                .application_for(protocol.map_or(identity, |service| {
-                    AppIdentity::unowned_protocol(service.label())
-                }))
+            let app = protocol.map_or(identity, |service| {
+                AppIdentity::unowned_protocol(service.label())
+            });
+            self.app_resolver.application_for(app, owner)
         };
         let Some(signature) = profile.match_signature(key) else {
             return unclassified(identity);
@@ -95,9 +95,11 @@ impl FlowProcessor {
         let verdict = profile.verdict(signature, OwnerEvidence::from_identity(&identity));
         if matches!(verdict, system_services::SystemVerdict::FoldSystem { .. }) {
             note(AttributionOutcome::FoldedVerified);
-            return self.app_resolver.application_for(AppIdentity::system());
+            return self
+                .app_resolver
+                .application_for(AppIdentity::system(), owner);
         }
-        let resolved = self.app_resolver.application_for(identity);
+        let resolved = self.app_resolver.application_for(identity, owner);
         if resolved.app.kind == AppKind::System {
             // Already the System identity (e.g. PID 4): nothing to fold and no
             // rule to apply. Counted as matched above, nothing further.

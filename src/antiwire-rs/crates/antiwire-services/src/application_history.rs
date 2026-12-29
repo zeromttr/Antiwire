@@ -9,7 +9,7 @@ use antiwire_code_signing::{
 use antiwire_store::{
     Application, ApplicationPathHistoryEntry, RecordedSignature, SignatureStatus, Store, StoreError,
 };
-use antiwire_tuning::{CHECKED_PROGRAM_TTL, CHECKED_PROGRAMS_CACHE_CAP};
+use antiwire_tuning::{CHECKED_PROGRAM_TTL, CHECKED_PROGRAMS_CACHE_CAP, PROGRAM_REPORT_INTERVAL};
 use moka::sync::Cache;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -23,6 +23,9 @@ pub struct ApplicationHistoryService {
     /// What each program was last found to be, by its path. A check reads the whole program,
     /// so a file that has not changed is not checked again for as long as this is kept.
     checked: Cache<String, Verification>,
+    /// When the use of a program by an application was last recorded, for the programs in
+    /// `checked`.
+    recorded: Cache<(i32, String), OffsetDateTime>,
 }
 
 /// What is on record of one application. Every list has the latest first.
@@ -63,13 +66,15 @@ impl ApplicationHistoryService {
                 .max_capacity(CHECKED_PROGRAMS_CACHE_CAP)
                 .time_to_live(CHECKED_PROGRAM_TTL)
                 .build(),
+            recorded: Cache::new(CHECKED_PROGRAMS_CACHE_CAP),
         }
     }
 
     /// Records that the application `app_id` ran the program at `path` at `seen_at`, and the
     /// signature that program has now. A signature that cannot be told is not recorded.
     ///
-    /// Reads the whole program unless it is the one last checked, so it can take seconds.
+    /// Reads the whole program unless it is the one last checked, so it can take seconds. A
+    /// program that is started again and again is recorded once in a while.
     ///
     /// # Errors
     ///
@@ -80,19 +85,36 @@ impl ApplicationHistoryService {
         path: &str,
         seen_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
+        let file = Path::new(path);
+        let earlier = self
+            .checked
+            .get(path)
+            .filter(|earlier| self.signatures.is_current(file, earlier));
+        let recorded = (app_id, path.to_owned());
+        if earlier.is_some()
+            && let Some(at) = self.recorded.get(&recorded)
+            && std::time::Duration::try_from(seen_at - at)
+                .is_ok_and(|since| since < PROGRAM_REPORT_INTERVAL)
+        {
+            return Ok(());
+        }
         self.store
             .record_application_location(app_id, path, seen_at)?;
-        let Some((status, signers)) = conclusion(self.check(path)) else {
-            return Ok(());
-        };
-        let signature = RecordedSignature {
-            status,
-            signer_key: signers.as_ref().map(|signers| signers.first().to_key()),
-        };
-        self.store
-            .record_application_signature(app_id, path, &signature, seen_at, |recorded| {
-                is_same(recorded, &signature, signers.as_ref())
-            })?;
+        let verification = earlier.unwrap_or_else(|| self.check(path));
+        if let Some((status, signers)) = conclusion(verification.finding) {
+            let signature = RecordedSignature {
+                status,
+                signer_key: signers.as_ref().map(|signers| signers.first().to_key()),
+            };
+            self.store.record_application_signature(
+                app_id,
+                path,
+                &signature,
+                seen_at,
+                |recorded| is_same(recorded, &signature, signers.as_ref()),
+            )?;
+        }
+        self.recorded.insert(recorded, seen_at);
         Ok(())
     }
 
@@ -129,14 +151,8 @@ impl ApplicationHistoryService {
         }))
     }
 
-    fn check(&self, path: &str) -> Finding {
-        let file = Path::new(path);
-        if let Some(earlier) = self.checked.get(path)
-            && self.signatures.is_current(file, &earlier)
-        {
-            return earlier.finding;
-        }
-        let check = self.signatures.verify(file);
+    fn check(&self, path: &str) -> Verification {
+        let check = self.signatures.verify(Path::new(path));
         // Any other reason may be gone by the next time.
         let settled = !matches!(
             check.finding,
@@ -147,7 +163,7 @@ impl ApplicationHistoryService {
         } else {
             self.checked.invalidate(path);
         }
-        check.finding
+        check
     }
 }
 
@@ -343,6 +359,24 @@ mod tests {
         app.run(V1, 5);
         app.run(V1, 6);
         assert_eq!(reads(), 2);
+    }
+
+    #[test]
+    fn a_program_started_again_and_again_is_recorded_once_in_a_while() {
+        let app = Harness::new();
+        app.signatures.put_signed(V1, "Contoso");
+        let last_seen = |seconds| {
+            app.history
+                .record_use(app.app_id, V1, START + Duration::seconds(seconds))
+                .expect("record");
+            (app.read().locations[0].last_seen - START).whole_seconds()
+        };
+        let interval = i64::try_from(PROGRAM_REPORT_INTERVAL.as_secs()).expect("short");
+        assert_eq!(last_seen(10), 10);
+        assert_eq!(last_seen(20), 10);
+        assert_eq!(last_seen(10 + interval), 10 + interval);
+        app.signatures.put_signed(V1, "Contoso");
+        assert_eq!(last_seen(11 + interval), 11 + interval, "another file");
     }
 
     #[test]

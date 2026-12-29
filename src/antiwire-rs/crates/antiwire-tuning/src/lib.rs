@@ -318,9 +318,9 @@ pub const SEEN_DOMAINS_CAP: usize = 100_000;
 
 // ---- Flow/AppIdResolver ----
 pub const KNOWN_APP_IDS_CACHE_CAP: u64 = 50_000;
-/// Least time between two reports of one program to the history of its application. It is
-/// how soon a program that was replaced where it is, and how exactly when it was last used,
-/// is known.
+/// Least time between two reports of one run of a program to the history of its application. It
+/// is how exactly the time a program was last used is known, and how soon one that was replaced
+/// while it runs is.
 pub const PROGRAM_REPORT_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 // ---- BoundedVerifier ----
