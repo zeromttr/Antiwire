@@ -3,7 +3,12 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Plugin } from 'vite';
-import { assetsInlineLimit, projectDefines, rendererConfig } from './vite.shared.ts';
+import {
+  assetsInlineLimit,
+  compileMessages,
+  projectDefines,
+  rendererConfig,
+} from './vite.shared.ts';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const alias = { '#shared': path.resolve(root, 'shared') };
@@ -40,7 +45,8 @@ export default defineConfig({
   main: {
     resolve: { alias },
     define: projectDefines(root),
-    plugins: [bundleDaemonProto()],
+    // The tray is translated too, and this build runs before the renderer's.
+    plugins: [bundleDaemonProto(), compileMessages()],
     build: {
       outDir: 'out/main',
       minify,

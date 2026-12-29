@@ -70,7 +70,7 @@ bun run package:dir  # unpacked app in dist/, which the installers package
 | `src/lib/components/` | Components by feature (`dashboard`, `records`, `firewall`, `analytics`, `alerts`, `ai`, `capture`, `network`, `blocklists`, `settings`, `shell`), plus `charts` (hand-written SVG) and `ui` (shared controls). |
 | `src/lib/utils/` | Small shared helpers: formatting, errors, clipboard, paths, URLs. |
 | `src/lib/preview/` | The synthetic backend behind `bun run dev:web`. |
-| `src/lib/i18n/`, `messages/`, `project.inlang/` | Translations: 24 catalogs in `messages/`, compiled by Paraglide into `src/lib/paraglide/` (generated; do not edit). |
+| `src/lib/i18n/`, `messages/`, `project.inlang/` | Translations: 24 catalogs in `messages/`, compiled by Paraglide into `src/lib/paraglide/` (generated; do not edit). The main process translates the tray from the same catalogs (pass `{ locale }` to each message) and gives the side windows their language in the `lang` query parameter. |
 | `src/app.css` | Design tokens. |
 | `scripts/` | `after-pack.mjs` (flips the Electron fuses), `paraglide.ts`, `i18n/build-locale.mjs`, `update-country-cidrs.mjs`. |
 | `resources/icons`, `static/` | Packaged icons, and files served as-is. |

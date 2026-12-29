@@ -1,7 +1,7 @@
 import clsx from 'clsx';
 import { Dropdown } from '#lib/components/ui/Dropdown.tsx';
 import { m } from '#lib/i18n/messages.ts';
-import { SUPPORTED_LOCALES, type AppLocale } from '#lib/models/locales.ts';
+import { SUPPORTED_LOCALES, type AppLocale } from '#shared/locales.ts';
 import { useSelector } from '#lib/state/reactive.ts';
 import { client } from '#lib/stores/client.ts';
 import { toasts } from '#lib/stores/toasts.ts';

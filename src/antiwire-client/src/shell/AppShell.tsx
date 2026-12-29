@@ -277,6 +277,15 @@ function SideWindow({ kind, label }: { kind: 'inspector' | 'history'; label: str
   // Background mode applies to these windows too.
   useEffect(() => windowActivity.start(), []);
 
+  // The window's title, which the system shows in the task bar and the window switcher.
+  useEffect(() => {
+    const previous = document.title;
+    document.title = label;
+    return () => {
+      document.title = previous;
+    };
+  }, [label]);
+
   useEffect(() => {
     const onKeydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') void api.closeWindow();

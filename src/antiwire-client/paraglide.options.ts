@@ -4,7 +4,7 @@
  *
  * No .d.ts files: generating them took about 25 of 33 seconds per compile. TypeScript
  * reads the message types from the generated JSDoc instead (`allowJs` in
- * tsconfig.web.json), so a wrong key or parameter is still a type error.
+ * tsconfig.base.json), so a wrong key or parameter is still a type error.
  */
 export const PARAGLIDE_OPTIONS = {
   project: './project.inlang',

@@ -12,6 +12,8 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": false,
     "allowImportingTsExtensions": true,
+    // Paraglide emits JS with JSDoc types and no .d.ts (generating those took ~25 s).
+    "allowJs": true,
     "noEmit": true,
     "skipLibCheck": true,
     "paths": {

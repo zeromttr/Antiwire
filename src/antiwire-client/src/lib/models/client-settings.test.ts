@@ -7,7 +7,6 @@ import {
   relativeLuminance,
 } from './accent-colors';
 import { normalizeClientSettings } from './client-settings';
-import { normalizeLocale } from './locales';
 import { parseThemeBootState, normalizeThemePreference, resolveTheme } from './theme';
 
 describe('accent-colors', () => {
@@ -137,14 +136,5 @@ describe('theme', () => {
       theme: 'dark',
     });
     expect(parseThemeBootState('{"preference":"neon"}')).toEqual({});
-  });
-});
-
-describe('locales', () => {
-  test('normalizeLocale accepts supported tags and falls back', () => {
-    expect(normalizeLocale('fr')).toBe('fr');
-    expect(normalizeLocale('nb-NO')).toBe('nb');
-    expect(normalizeLocale(undefined)).toBe('en');
-    expect(normalizeLocale('nope')).toBe('en');
   });
 });

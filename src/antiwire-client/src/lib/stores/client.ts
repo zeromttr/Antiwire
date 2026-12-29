@@ -8,7 +8,7 @@ import {
   normalizeTextScale,
   type FontRole,
 } from '#lib/models/fonts.ts';
-import { normalizeLocale, type AppLocale } from '#lib/models/locales.ts';
+import { normalizeLocale, type AppLocale } from '#shared/locales.ts';
 import {
   applyThemeAppearance,
   normalizeThemePreference,

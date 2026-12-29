@@ -1,12 +1,14 @@
 import { app } from 'electron';
 import path from 'node:path';
 import { DEFAULT_TEXT_SCALE } from '#shared/appearance';
+import { normalizeLocale } from '#shared/locales';
 import { ClientSettingsStore, clientSettingsPatchSchema } from '../client-settings-store';
 import { daemon, setDesktopNotificationsEnabled } from '../daemon/connection';
 import { rejected } from '../daemon/errors';
 import { settingsSchema, settingsToDto, settingsToRequest } from '../dto/settings';
 import { listSystemFonts } from '../system-fonts';
-import { setTextScale } from '../windows';
+import { setTrayLocale } from '../tray';
+import { setTextScale, setWindowLocale } from '../windows';
 import { command, noArgs, type CommandTable } from './define';
 
 const SETTINGS_FILE = 'client-settings.json';
@@ -32,10 +34,18 @@ export function clientSettingsStore(): ClientSettingsStore {
   return clientSettings;
 }
 
-/** Puts the saved text size into effect; call it before the first window opens. */
-export async function applySavedTextScale(): Promise<void> {
-  const { textScale } = await clientSettingsStore().read();
+/** Puts the tray and the side windows in the language the settings hold. */
+function applyLocale(stored: string | undefined): void {
+  const locale = normalizeLocale(stored);
+  setTrayLocale(locale);
+  setWindowLocale(locale);
+}
+
+/** Puts the saved text size and language into effect; call it before the first window opens. */
+export async function applySavedClientSettings(): Promise<void> {
+  const { textScale, locale } = await clientSettingsStore().read();
   setTextScale(textScale ?? DEFAULT_TEXT_SCALE);
+  applyLocale(locale);
 }
 
 export const settingsCommands = {
@@ -75,6 +85,7 @@ export const settingsCommands = {
   set_client_settings: command({ patch: clientSettingsPatchSchema }, async ({ patch }) => {
     const next = await clientSettingsStore().update(patch);
     if (patch.textScale !== undefined) setTextScale(next.textScale ?? DEFAULT_TEXT_SCALE);
+    if (patch.locale !== undefined) applyLocale(next.locale);
     return next;
   }),
 
