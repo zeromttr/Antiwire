@@ -29,18 +29,13 @@ const OPTION_HEADER_BYTES: usize = 4;
 ///
 /// Over an `encrypted` transport the query is padded.
 pub(super) fn upstream_query(request: &Message, encrypted: bool) -> Message {
-    let mut query = Message::query();
-    if request.signature.is_some() {
+    let Some(mut query) = query_without_edns(request) else {
         // RFC 8945 §5.5: a query signed with a key unknown here is forwarded
         // unchanged. The signature does not cover the ID in the header.
-        let id = query.metadata.id;
-        query.clone_from(request);
-        query.metadata.id = id;
+        let mut query = request.clone();
+        query.metadata.id = Message::query().metadata.id;
         return query;
-    }
-    query.queries.clone_from(&request.queries);
-    query.metadata.recursion_desired = request.metadata.recursion_desired;
-    query.metadata.checking_disabled = request.metadata.checking_disabled;
+    };
     // RFC 6840 §5.7: AD asks the upstream to report validation. Whether a
     // client sees it is decided per client when the answer is served, so
     // the cached answer keeps it for every client that asks.
@@ -64,6 +59,23 @@ pub(super) fn upstream_query(request: &Message, encrypted: bool) -> Message {
         pad(&mut query);
     }
     query
+}
+
+/// The query to send for `request` to a server that does not know EDNS: the
+/// question, RD and CD. AD is left out because such a server cannot validate, and
+/// may be old enough to take it for a reserved bit (RFC 1035 §4.1.1). Without an
+/// OPT record there is nowhere to put padding.
+///
+/// `None` for a signed query, which must go as it came: see [`upstream_query`].
+pub(super) fn query_without_edns(request: &Message) -> Option<Message> {
+    if request.signature.is_some() {
+        return None;
+    }
+    let mut query = Message::query();
+    query.queries.clone_from(&request.queries);
+    query.metadata.recursion_desired = request.metadata.recursion_desired;
+    query.metadata.checking_disabled = request.metadata.checking_disabled;
+    Some(query)
 }
 
 /// Pads `query` to a multiple of [`PADDED_QUERY_BLOCK`], so the size of the
@@ -182,6 +194,14 @@ mod tests {
             [EdnsCode::DAU, EdnsCode::DHU, EdnsCode::N3U]
         );
 
+        let without = query_without_edns(&request).expect("an unsigned query");
+        assert_eq!(without.queries, request.queries);
+        assert!(without.metadata.recursion_desired);
+        assert!(without.metadata.checking_disabled);
+        assert!(!without.metadata.authentic_data);
+        assert_eq!(without.additionals, []);
+        assert_eq!(without.edns, None);
+
         let bare = upstream_query(&a_query(7, "example.test."), false);
         assert!(!bare.metadata.checking_disabled);
         assert!(!bare.edns.as_ref().expect("an OPT record").flags().dnssec_ok);
@@ -210,6 +230,7 @@ mod tests {
         let mut query = upstream_query(&request, true);
         query.metadata.id = request.metadata.id;
         assert_eq!(query, request);
+        assert_eq!(query_without_edns(&request), None);
     }
 
     #[test]

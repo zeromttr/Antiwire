@@ -1,11 +1,14 @@
 //! Upstream resolver construction, provider tables, and admission.
 
+mod address_cache;
 mod admission;
 mod doh_block;
 mod error;
 mod providers;
 mod resolver;
 
+pub(crate) use address_cache::AddressCache;
+pub use address_cache::UpstreamAddresses;
 pub(crate) use admission::{AdmissionClass, SharedUpstreamAdmission, UpstreamAdmission};
 pub use doh_block::{DOH_PORT, doh_block_targets};
 pub(crate) use error::{LookupFailure, NotSent, ServerFailure, UpstreamError};
@@ -14,10 +17,8 @@ pub(crate) use providers::resolve_upstream_urls;
 pub(crate) use providers::upstreams_for_settings;
 pub(crate) use providers::{WithholdShape, withhold_shape};
 #[cfg(test)]
-pub(crate) use resolver::{MAX_IN_FLIGHT_PER_TIER, RecoveryHold};
-pub(crate) use resolver::{
-    UpstreamAnswer, UpstreamDns, build_upstream_dns, check_upstream_endpoints,
-};
+pub(crate) use resolver::{MAX_IN_FLIGHT_PER_TIER, RecoveryHold, build_upstream_dns};
+pub(crate) use resolver::{UpstreamAnswer, UpstreamDns, check_upstream_endpoints};
 
 /// The lowercase host of a configured upstream: a URL, a bare host or IP
 /// address, `host:port`, or a bracketed `[IPv6]:port`, each optionally

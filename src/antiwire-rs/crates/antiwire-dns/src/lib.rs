@@ -57,10 +57,9 @@ pub use lifecycle::{
     bootstrap_dns_interceptor, shutdown_dns_interceptor,
 };
 pub use new_domain::{NEW_DOMAIN_MAX_AGE_DAYS, RegistrationDates, is_supported_new_domain_max_age};
-pub use records::{
-    RecordAnswer, RecordLookup, RecordPurpose, RecordSet, find_domain, lookup_records,
-};
+pub use records::{RecordAnswer, RecordInspector, RecordLookup, RecordPurpose, RecordSet};
 pub use settings::{check_upstream_settings, is_known_dns_protocol};
+pub use upstream::UpstreamAddresses;
 
 /// Removes a port-53 divert left behind by a process that did not shut down.
 ///

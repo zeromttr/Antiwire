@@ -159,6 +159,7 @@ dependencies = [
  "hickory-proto",
  "hickory-resolver",
  "ipnet",
+ "lru",
  "moka",
  "netmetrics",
  "parking_lot",

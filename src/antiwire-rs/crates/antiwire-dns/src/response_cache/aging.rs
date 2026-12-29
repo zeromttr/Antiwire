@@ -22,7 +22,7 @@ use crate::answers::{AnswerHint, answered_addresses};
 /// instant.
 pub(crate) struct ServedAnswer {
     pub(crate) cached: CachedAnswer,
-    /// Served past its TTL, which the reply marks EDE 3.
+    /// Served from the cache past its TTL, which the reply marks EDE 3.
     pub(crate) stale: bool,
     /// Whole seconds spent in the cache, which its TTLs are counted down by.
     elapsed_secs: u32,
@@ -41,7 +41,9 @@ impl CachedAnswer {
     #[must_use]
     pub(crate) fn serve_at(self, now: Instant) -> ServedAnswer {
         ServedAnswer {
-            stale: now >= self.fresh_until,
+            // An answer that is not kept was fetched for this serve, however
+            // short its lifetime.
+            stale: self.cacheable && now >= self.fresh_until,
             elapsed_secs: u32::try_from(now.saturating_duration_since(self.cached_at).as_secs())
                 .unwrap_or(u32::MAX),
             cached: self,

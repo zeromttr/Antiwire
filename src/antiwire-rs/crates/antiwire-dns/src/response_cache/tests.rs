@@ -274,6 +274,8 @@ async fn an_answer_with_no_lifetime_is_served_but_not_retained() {
         .expect("the answer is still returned to the client");
         assert_eq!(entry.message().answers, response.answers);
         assert!(matches!(cache.probe(&key), CacheProbe::Miss));
+        let later = entry.cached_at + Duration::from_secs(2);
+        assert!(!entry.serve_at(later).stale, "it never was in the cache");
     }
 }
 

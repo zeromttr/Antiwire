@@ -13,7 +13,11 @@ async fn a_registration_is_saved_only_when_the_setting_is_on() {
     for save_domain_lookups in [false, true] {
         let h = LookupHarness::new(0.0);
         h.configure("", save_domain_lookups);
-        let lookups = DomainLookupService::new(&h.context, &h.clients);
+        let lookups = DomainLookupService::new(
+            &h.context,
+            &h.clients,
+            antiwire_dns::UpstreamAddresses::default(),
+        );
 
         let found = lookups
             .registration("example.com (inferred)")
@@ -38,7 +42,11 @@ async fn a_registration_is_saved_only_when_the_setting_is_on() {
 async fn a_lookup_that_finds_nothing_saves_nothing() {
     let h = LookupHarness::new(0.0);
     h.configure("", true);
-    let lookups = DomainLookupService::new(&h.context, &h.clients);
+    let lookups = DomainLookupService::new(
+        &h.context,
+        &h.clients,
+        antiwire_dns::UpstreamAddresses::default(),
+    );
 
     assert!(matches!(
         lookups.registration("unregistered.example").await,

@@ -207,6 +207,7 @@ impl DnsInterceptor {
                 EngineServices {
                     block_sink: dependencies.block_sink.clone(),
                     registration_dates: dependencies.registration_dates.clone(),
+                    upstream_addresses: dependencies.upstream_addresses.clone(),
                 },
             )
             .inspect_err(|error| {
@@ -743,6 +744,7 @@ mod tests {
             block_sink: None,
             alerts,
             registration_dates: None,
+            upstream_addresses: crate::UpstreamAddresses::default(),
         }
     }
 

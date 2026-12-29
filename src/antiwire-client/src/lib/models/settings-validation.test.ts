@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import {
   isValidOptionalHostname,
   isValidOptionalHttpUrl,
+  isValidOptionalResolverUrl,
   isValidPort,
 } from './settings-validation';
 
@@ -20,6 +21,37 @@ describe('settings validation', () => {
     expect(isValidOptionalHostname('[::1]')).toBe(true);
     expect(isValidOptionalHostname('https://siem.internal')).toBe(false);
     expect(isValidOptionalHostname('host/path')).toBe(false);
+  });
+
+  it('accepts a resolver as a url, a hostname or an address', () => {
+    for (const resolver of [
+      '',
+      'https://dns.nextdns.io/abc123',
+      'https://dns.nextdns.io:8443/abc123',
+      'https://1.1.1.1/dns-query',
+      'https://[2606:4700:4700::1111]/dns-query',
+      'tls://DNS.NextDNS.io',
+      'tls://[2620:fe::fe]:853',
+      'quic://dns.nextdns.io:853',
+      'dns.nextdns.io',
+      'dns.nextdns.io:8853',
+    ]) {
+      expect(isValidOptionalResolverUrl(resolver), resolver).toBe(true);
+    }
+  });
+
+  it('rejects a resolver whose hostname ends with a dot', () => {
+    for (const resolver of [
+      'https://dns.nextdns.io./abc123',
+      'https://dns.nextdns.io.:8443/abc123',
+      'tls://dns.nextdns.io.',
+      'dot://dns.nextdns.io.:853',
+      'quic://dns.nextdns.io.',
+      'dns.nextdns.io.',
+      'dns.nextdns.io.:8853',
+    ]) {
+      expect(isValidOptionalResolverUrl(resolver), resolver).toBe(false);
+    }
   });
 
   it('accepts TCP/UDP ports in the 1-65535 range', () => {
