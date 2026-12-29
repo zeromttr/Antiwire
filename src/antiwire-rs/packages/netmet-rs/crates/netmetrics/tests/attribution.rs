@@ -297,14 +297,22 @@ fn owner_score(truth: &Truth, owner: &Owner) -> Score {
     if named { Score::Partial } else { Score::Wrong }
 }
 
-/// Scores a DNS question by the process it was put down to: Unknown for another helper that
-/// asked the same name, and otherwise as [`owner_score`] scores a flow's owner.
+/// Scores a DNS question by the process it was put down to, as [`owner_score`] scores a flow's
+/// owner. Helpers that asked the same name at once cannot be told apart by it and the time, so
+/// that several asked is then the right answer, and another of them scores Unknown.
 fn dns_score(truth: &Truth, askers: &[u32]) -> Score {
     let Some(owner) = &truth.asker else {
         return Score::Unknown;
     };
-    match owner.pid() {
-        Some(pid) if pid != truth.pid && askers.contains(&pid) => Score::Unknown,
+    let others_asked = askers.iter().any(|pid| *pid != truth.pid);
+    match owner {
+        Owner::Unknown(UnknownCause::SeveralAsked) if others_asked => Score::Correct,
+        _ if owner
+            .pid()
+            .is_some_and(|pid| pid != truth.pid && askers.contains(&pid)) =>
+        {
+            Score::Unknown
+        }
         _ => owner_score(truth, owner),
     }
 }
@@ -1502,17 +1510,21 @@ fn scorer_scores_dns_questions_through_the_index() {
     let name = "h6-n-0-0.gt.invalid";
     let truths = [40, 41].map(|pid| Truth::parse(&format!("{pid} 1 2 3 0 dns {name} - /t/h6")));
     assert_eq!(Truth::parse(&truths[0].to_string()), truths[0]);
-    let score = |asker: Option<Owner>| {
+    let score_among = |truths: &[Truth], asker: Option<Owner>| {
         let asked = Truth {
             asker,
             ..truths[0].clone()
         };
-        Index::new(&[], &truths).score(&asked)
+        Index::new(&[], truths).score(&asked)
     };
+    let score = |asker| score_among(&truths, asker);
     let known = |pid, executable, name, start_ts| owner(pid, executable, name, start_ts).owner;
     assert_eq!(score(None), Score::Unknown);
-    let nobody = Owner::Unknown(UnknownCause::SeveralAsked);
+    let nobody = Owner::Unknown(UnknownCause::NoSource);
     assert_eq!(score(Some(nobody)), Score::Unknown);
+    let several = Some(Owner::Unknown(UnknownCause::SeveralAsked));
+    assert_eq!(score(several.clone()), Score::Correct);
+    assert_eq!(score_among(&truths[..1], several), Score::Unknown);
     assert_eq!(score(Some(Owner::Kernel)), Score::Wrong);
     assert_eq!(score(Some(known(41, "/t/h6", "h6", 1))), Score::Unknown);
     assert_eq!(score(Some(known(40, "/t/h6", "h6", 1))), Score::Correct);
