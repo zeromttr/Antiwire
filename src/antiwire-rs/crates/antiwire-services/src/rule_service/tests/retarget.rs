@@ -1,32 +1,19 @@
 //! Moving an application's rules to a new executable path.
 
-use std::sync::Arc;
+use antiwire_policy::{RuleEngine, Verdict};
 
-use antiwire_policy::{EnforcementOp, RuleEngine, Verdict};
-use parking_lot::RwLock;
-
-use super::{Harness, app, harness, is_add};
+use super::{app, harness, saved_targets};
 use crate::rule_service::RetargetOutcome;
-use crate::rule_service::classify::snapshots;
 
 const V1: &str = r"c:\users\me\app-1.0\app.exe";
 const V2: &str = r"c:\users\me\app-2.0\app.exe";
 const V3: &str = r"c:\users\me\app-3.0\app.exe";
 
-fn saved_targets(h: &Harness) -> Vec<String> {
-    h.store
-        .list_rules()
-        .expect("rules")
-        .into_iter()
-        .map(|rule| rule.target_value)
-        .collect()
-}
-
 #[test]
 fn a_rule_and_its_enforcement_move_to_the_new_path() {
     let h = harness();
     let saved = h.service.add_rule(&app(V1, Verdict::Block)).expect("add");
-    h.firewall.clear();
+    h.firewall.forget_events();
 
     let outcome = h
         .service
@@ -43,15 +30,12 @@ fn a_rule_and_its_enforcement_move_to_the_new_path() {
         Some(Verdict::Block),
         "an older version directory is still the same application family"
     );
-    let applied = h.firewall.applied();
-    assert!(applied.iter().any(|op| matches!(
-        op,
-        EnforcementOp::RemoveAppRule { app_path, .. } if app_path.ends_with(r"app-1.0\app.exe")
-    )));
-    assert!(applied.iter().any(|op| matches!(
-        op,
-        EnforcementOp::AddAppRule { app_path, .. } if app_path.ends_with(r"app-2.0\app.exe")
-    )));
+    assert_eq!(h.enforced(), [V2]);
+    assert_eq!(
+        h.rule_calls(),
+        [format!("set rule {}", saved.id)],
+        "the rule is never out of the firewall"
+    );
 }
 
 #[test]
@@ -101,15 +85,12 @@ fn precedence_matches_a_restart_after_the_move() {
         "both family rules follow the current path"
     );
 
-    let rules = h.store.list_rules().expect("rules");
-    let networks = h.store.list_all_rule_cidrs().expect("networks");
-    let (simple, countries) = snapshots(&rules, &networks);
-    let restarted = Arc::new(RwLock::new(RuleEngine::new()));
-    restarted.write().replace_user_rules(simple, countries);
+    let mut restarted = RuleEngine::new();
+    restarted.replace_user_rules(h.service.saved_rules().expect("rules").rules);
     for path in [V1, V2, V3, r"c:\users\me\app-4.0\app.exe"] {
         assert_eq!(
             h.engine.read().evaluate(path, "", ""),
-            restarted.read().evaluate(path, "", ""),
+            restarted.evaluate(path, "", ""),
             "runtime precedence diverges from a restart for {path}"
         );
     }
@@ -126,7 +107,7 @@ fn an_unverified_move_does_not_carry_allow_rules() {
     // install used to have the application's allow rules moved onto it.
     let h = harness();
     h.service.add_rule(&app(V1, Verdict::Allow)).expect("allow");
-    h.firewall.clear();
+    h.firewall.forget_events();
 
     let outcome = h
         .service
@@ -148,7 +129,7 @@ fn an_unverified_move_does_not_carry_allow_rules() {
         None,
         "the unverified executable inherits nothing"
     );
-    assert_eq!(h.firewall.applied(), []);
+    assert_eq!(h.rule_calls(), [] as [&str; 0]);
 }
 
 #[test]
@@ -180,11 +161,10 @@ fn an_unverified_move_carries_an_effective_block_only() {
 }
 
 #[test]
-fn a_move_that_is_fully_undone_keeps_the_old_path() {
+fn a_move_the_firewall_refuses_keeps_the_old_path() {
     let h = harness();
     h.service.add_rule(&app(V1, Verdict::Block)).expect("add");
-    // Only the install at the new path fails; reinstalling the old one works.
-    h.firewall.fail(1, is_add);
+    h.firewall.fail(1, "set rule");
 
     let outcome = h
         .service
@@ -192,7 +172,8 @@ fn a_move_that_is_fully_undone_keeps_the_old_path() {
         .expect("a fully undone move is not an error");
 
     assert_eq!(outcome.moved, 0);
-    assert_eq!(saved_targets(&h), vec![r"c:\users\me\app-1.0\app.exe"]);
+    assert_eq!(saved_targets(&h), [V1]);
+    assert_eq!(h.enforced(), [V1]);
     assert_eq!(h.engine.read().evaluate(V1, "", ""), Some(Verdict::Block));
 }
 
@@ -200,9 +181,9 @@ fn a_move_that_is_fully_undone_keeps_the_old_path() {
 fn a_move_that_cannot_be_undone_is_reported() {
     let h = harness();
     let saved = h.service.add_rule(&app(V1, Verdict::Block)).expect("add");
-    // The old rule comes out, then both the new install and reinstalling
-    // the old one fail.
-    h.firewall.fail(2, is_add);
+    // The row moves, the firewall refuses the move, and the row cannot be put back.
+    h.refuse("UPDATE", &format!("NEW.target_value = '{V1}'"));
+    h.firewall.fail(1, "set rule");
 
     let error = h
         .service
@@ -211,16 +192,20 @@ fn a_move_that_cannot_be_undone_is_reported() {
 
     assert!(error.is_inconsistent(), "{error}");
     assert!(
-        error.to_string().contains(&format!(
-            "the firewall rule for rule {} was not restored",
-            saved.id
-        )),
+        error
+            .to_string()
+            .contains(&format!("rule {} was not saved back", saved.id)),
         "{error}"
     );
-    assert_eq!(
-        saved_targets(&h),
-        vec![r"c:\users\me\app-1.0\app.exe"],
-        "the saved row is put back even though the firewall could not be"
+    assert_eq!(saved_targets(&h), [V2]);
+    assert_eq!(h.enforced(), [V1]);
+    assert_eq!(h.engine.read().evaluate(V1, "", ""), Some(Verdict::Block));
+    assert!(
+        h.service
+            .list()
+            .expect("list")
+            .enforcement_warning
+            .contains("Restart")
     );
 }
 
@@ -232,19 +217,12 @@ fn moving_a_rejected_app_restores_only_the_rule_that_was_installed() {
         .service
         .add_rule(&app(r"c:\other.exe", Verdict::Block))
         .unwrap();
-    h.firewall.fail(2, is_add);
+    h.firewall.fail(2, "set rule");
     h.service.install_saved_rules().unwrap();
     h.service.retarget_app_rules(V1, V2, true).unwrap();
     assert!(h.engine.read().rule(moved.id).is_some());
     assert!(h.engine.read().rule(other.id).is_none());
-    h.firewall.clear();
-    h.service.check_enforcement(None);
-    assert_eq!(
-        h.firewall
-            .applied()
-            .iter()
-            .map(EnforcementOp::rule_id)
-            .collect::<Vec<_>>(),
-        [Some(other.id)]
-    );
+    h.firewall.forget_events();
+    h.service.check_enforcement();
+    assert_eq!(h.rule_calls(), [format!("set rule {}", other.id)]);
 }

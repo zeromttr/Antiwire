@@ -1,12 +1,12 @@
 //! Rules on one application, address, or domain.
 
 use antiwire_policy::{
-    DomainBlockSource, EnforcementOp, FIREWALL_RULE_LABEL, RuleTargetKind, TargetType, Verdict,
+    DomainBlockSource, FIREWALL_RULE_LABEL, RuleTargetKind, TargetType, Verdict,
 };
 use antiwire_store::FirewallRule;
 use time::OffsetDateTime;
 
-use super::{harness, is_add, rule};
+use super::{harness, rule};
 use crate::rule_service::{RuleSelector, RuleServiceError};
 
 #[test]
@@ -20,7 +20,7 @@ fn invalid_targets_are_refused_before_anything_is_saved() {
 
     assert!(matches!(error, RuleServiceError::Invalid(_)));
     assert_eq!(h.store.list_rules().expect("rules"), []);
-    assert_eq!(h.firewall.applied(), []);
+    assert_eq!(h.rule_calls(), [] as [&str; 0]);
 }
 
 #[test]
@@ -39,16 +39,13 @@ fn a_rule_is_saved_normalized_and_enforced() {
         h.engine.read().evaluate("", "203.0.113.1", ""),
         Some(Verdict::Block)
     );
-    assert!(matches!(
-        h.firewall.applied().as_slice(),
-        [EnforcementOp::AddIpRule { ip, .. }] if ip == "203.0.113.1/32"
-    ));
+    assert_eq!(h.enforced(), ["203.0.113.1/32"]);
 }
 
 #[test]
 fn a_failed_install_undoes_the_saved_row_and_the_engine() {
     let h = harness();
-    h.firewall.fail(1, is_add);
+    h.firewall.fail(1, "set rule");
 
     let error = h
         .service
@@ -78,9 +75,10 @@ fn a_domain_rule_stays_in_the_engine_and_never_reaches_the_firewall() {
             .remove_rule(&RuleSelector::Id(saved.id))
             .expect("remove")
     );
-    assert!(
-        h.firewall.applied().is_empty(),
-        "domain rules must not become native firewall ops"
+    assert_eq!(
+        h.rule_calls(),
+        [] as [&str; 0],
+        "a domain rule must not become a firewall rule"
     );
     assert_eq!(h.engine.read().evaluate_domain("blocked.test"), None);
 }
@@ -177,20 +175,20 @@ fn removing_a_missing_rule_reports_false() {
 }
 
 #[test]
-fn a_failed_removal_restores_the_rule_everywhere() {
+fn a_failed_removal_leaves_the_rule_in_effect() {
     let h = harness();
     let saved = h
         .service
         .add_rule(&rule(TargetType::Ip, "203.0.113.1", Verdict::Block))
         .expect("add");
-    h.firewall
-        .fail(1, |op| matches!(op, EnforcementOp::RemoveIpRule { .. }));
+    h.firewall.fail(1, "clear rule");
 
     h.service
         .remove_rule(&RuleSelector::Id(saved.id))
         .expect_err("removal fails");
 
     assert_eq!(h.store.list_rules().expect("rules").len(), 1);
+    assert_eq!(h.enforced(), ["203.0.113.1/32"]);
     assert_eq!(
         h.engine.read().evaluate("", "203.0.113.1", ""),
         Some(Verdict::Block)

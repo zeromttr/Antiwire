@@ -1,66 +1,119 @@
-//! Scriptable firewall for worker and service tests.
-use crate::{EnforceError, FirewallFilter};
-use antiwire_policy::EnforcementOp;
-use std::sync::{Arc, Mutex};
-/// What a test sees of the native firewall, and how it scripts failures.
+//! Scriptable firewall for worker, service and runtime tests.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use antiwire_policy::UserRule;
+#[cfg(test)]
+use antiwire_policy::{CountrySnapshot, RuleDirection, RuleSnapshot, TargetType, Verdict};
+
+use crate::{DohBlock, EnforceError, FirewallFilter, Result};
+
+/// A firewall that holds its rules in memory. A test keeps a clone to see what is enforced
+/// and to script failures.
 #[derive(Clone, Default)]
 pub struct FakeFirewall {
     state: Arc<Mutex<FirewallState>>,
 }
 
+type Script = Box<dyn FnMut() -> Result<()> + Send>;
+
 #[derive(Default)]
 struct FirewallState {
     started: bool,
-    start_required: Option<fn(&EnforcementOp) -> bool>,
-    stop: Option<Box<dyn FnMut() -> crate::Result<()> + Send>>,
+    on_start: Option<Script>,
+    on_stop: Option<Script>,
     fail_cleanup: bool,
     ipv4_only: bool,
     repairs: usize,
-    /// Ops the firewall accepted, in order. A failed op is not here.
-    applied: Vec<EnforcementOp>,
-    /// Lifecycle calls and applies, in order.
-    events: Vec<&'static str>,
+    rules: BTreeMap<i32, UserRule>,
+    doh: Option<DohBlock>,
+    /// Every call that changes something, in order, whether or not it succeeded.
+    events: Vec<String>,
     failures: Vec<ScriptedFailure>,
     drift: Vec<String>,
 }
 
 struct ScriptedFailure {
-    matches: Box<dyn Fn(&EnforcementOp) -> bool + Send>,
+    event: &'static str,
     remaining: usize,
 }
 
+impl FirewallState {
+    /// Records `event` and fails it if a test asked for that.
+    fn note(&mut self, event: String) -> Result<()> {
+        let failure = self
+            .failures
+            .iter_mut()
+            .find(|failure| failure.remaining > 0 && event.starts_with(failure.event));
+        let failed = failure.map(|failure| failure.remaining -= 1).is_some();
+        self.events.push(event);
+        if failed {
+            return Err(EnforceError::InvalidOp("scripted failure".to_owned()));
+        }
+        Ok(())
+    }
+
+    fn require_started(&self) -> Result<()> {
+        if self.started {
+            Ok(())
+        } else {
+            Err(EnforceError::NotStarted)
+        }
+    }
+
+    /// Forgets every rule, as a stopped or cleared firewall does.
+    fn remove_everything(&mut self) {
+        self.rules.clear();
+        self.doh = None;
+    }
+}
+
 impl FakeFirewall {
-    fn lock(&self) -> std::sync::MutexGuard<'_, FirewallState> {
-        // The worker tests deliberately panic inside a scripted operation.
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, FirewallState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    pub fn requiring_start(required: fn(&EnforcementOp) -> bool) -> Self {
-        let filter = Self::default();
-        filter.lock().start_required = Some(required);
-        filter
+
+    /// Runs `start` whenever the firewall is started, which fails when it does.
+    pub fn on_start(start: impl FnMut() -> Result<()> + Send + 'static) -> Self {
+        let firewall = Self::default();
+        firewall.lock().on_start = Some(Box::new(start));
+        firewall
     }
-    #[cfg(test)]
-    pub(crate) fn on_stop(stop: impl FnMut() -> crate::Result<()> + Send + 'static) -> Self {
-        let filter = Self::requiring_start(|_| true);
-        filter.lock().stop = Some(Box::new(stop));
-        filter
+
+    /// Runs `stop` whenever the firewall is stopped, which fails when it does.
+    pub fn on_stop(stop: impl FnMut() -> Result<()> + Send + 'static) -> Self {
+        let firewall = Self::default();
+        firewall.lock().on_stop = Some(Box::new(stop));
+        firewall
     }
+
+    /// Runs a script without the lock, so a test can look at a firewall it holds up.
+    fn run(&self, script: fn(&mut FirewallState) -> &mut Option<Script>) -> Result<()> {
+        let Some(mut run) = script(&mut self.lock()).take() else {
+            return Ok(());
+        };
+        let result = run();
+        *script(&mut self.lock()) = Some(run);
+        result
+    }
+
     pub fn fail_cleanup(&self) {
         self.lock().fail_cleanup = true;
     }
+
     pub fn set_repairs(&self, count: usize) {
         self.lock().repairs = count;
     }
+
     pub fn set_ipv4_only(&self, enabled: bool) {
         self.lock().ipv4_only = enabled;
     }
 
-    /// Fails the next `count` ops that `matches`.
-    pub fn fail(&self, count: usize, matches: impl Fn(&EnforcementOp) -> bool + Send + 'static) {
+    /// Fails the next `count` calls whose [event](Self::events) starts with `event`.
+    pub fn fail(&self, count: usize, event: &'static str) {
         self.lock().failures.push(ScriptedFailure {
-            matches: Box::new(matches),
+            event,
             remaining: count,
         });
     }
@@ -72,48 +125,53 @@ impl FakeFirewall {
             .extend(names.iter().map(|name| (*name).to_owned()));
     }
 
-    pub fn applied(&self) -> Vec<EnforcementOp> {
-        self.lock().applied.clone()
+    /// The rules it enforces now, by id.
+    pub fn rules(&self) -> Vec<UserRule> {
+        self.lock().rules.values().cloned().collect()
     }
 
-    pub fn events(&self) -> Vec<&'static str> {
+    /// The `DoH` block it enforces now.
+    pub fn doh_block(&self) -> Option<DohBlock> {
+        self.lock().doh.clone()
+    }
+
+    /// What was asked of it: `start`, `start keeping rules`, `stop`, `keep`,
+    /// `remove all`, `set rule 7`, `clear rule 7`, `set DoH block`, `clear DoH block`.
+    pub fn events(&self) -> Vec<String> {
         self.lock().events.clone()
     }
 
-    pub fn clear(&self) {
-        let mut state = self.lock();
-        state.applied.clear();
-        state.events.clear();
+    pub fn forget_events(&self) {
+        self.lock().events.clear();
     }
 }
 
 impl FirewallFilter for FakeFirewall {
-    fn start(&mut self) -> crate::Result<()> {
+    fn start(&mut self) -> Result<()> {
         self.start_with_persistence(false)
     }
-    fn start_with_persistence(&mut self, keep: bool) -> crate::Result<()> {
-        let mut state = self.lock();
-        state.started = true;
-        state
-            .events
-            .push(if keep { "start keeping rules" } else { "start" });
+
+    fn start_with_persistence(&mut self, keep: bool) -> Result<()> {
+        let event = if keep { "start keeping rules" } else { "start" };
+        self.lock().note(event.to_owned())?;
+        self.run(|state| &mut state.on_start)?;
+        self.lock().started = true;
         Ok(())
     }
 
-    fn stop(&mut self) -> crate::Result<()> {
+    fn stop(&mut self) -> Result<()> {
+        self.lock().note("stop".to_owned())?;
+        self.run(|state| &mut state.on_stop)?;
         let mut state = self.lock();
-        if let Some(stop) = &mut state.stop {
-            stop()?;
-        }
         state.started = false;
-        state.events.push("stop");
+        state.remove_everything();
         Ok(())
     }
 
-    fn stop_keeping_rules(&mut self) -> crate::Result<()> {
+    fn stop_keeping_rules(&mut self) -> Result<()> {
         let mut state = self.lock();
+        state.note("keep".to_owned())?;
         state.started = false;
-        state.events.push("keep");
         Ok(())
     }
 
@@ -121,43 +179,86 @@ impl FirewallFilter for FakeFirewall {
         self.lock().started
     }
 
-    fn apply(&mut self, op: &EnforcementOp) -> crate::Result<()> {
+    fn set_rule(&mut self, rule: &UserRule) -> Result<()> {
         let mut state = self.lock();
-        if !state.started && state.start_required.is_some_and(|required| required(op)) {
-            return Err(EnforceError::NotStarted);
-        }
-        state.events.push("apply");
-        if let Some(failure) = state
-            .failures
-            .iter_mut()
-            .find(|failure| failure.remaining > 0 && (failure.matches)(op))
-        {
-            failure.remaining -= 1;
-            return Err(EnforceError::InvalidOp("scripted failure".to_owned()));
-        }
-        state.applied.push(op.clone());
+        state.note(format!("set rule {}", rule.id()))?;
+        state.require_started()?;
+        state.rules.insert(rule.id(), rule.clone());
         Ok(())
     }
 
-    fn remove_all_managed(&mut self) -> crate::Result<()> {
+    fn clear_rule(&mut self, id: i32) -> Result<()> {
         let mut state = self.lock();
-        state.events.push("remove_all_managed");
+        state.note(format!("clear rule {id}"))?;
+        state.rules.remove(&id);
+        Ok(())
+    }
+
+    fn set_doh_block(&mut self, block: Option<&DohBlock>) -> Result<()> {
+        let mut state = self.lock();
+        let verb = if block.is_some() { "set" } else { "clear" };
+        state.note(format!("{verb} DoH block"))?;
+        if block.is_some() {
+            state.require_started()?;
+        }
+        state.doh = block.cloned();
+        Ok(())
+    }
+
+    fn remove_all_managed(&mut self) -> Result<()> {
+        let mut state = self.lock();
+        state.note("remove all".to_owned())?;
         if state.fail_cleanup {
             return Err(EnforceError::InvalidOp("cleanup failed".into()));
         }
+        state.remove_everything();
         Ok(())
     }
 
     fn supports_ipv6(&self) -> bool {
         !self.lock().ipv4_only
     }
-    fn check_rules(&mut self) -> crate::Result<usize> {
+
+    fn check_rules(&mut self) -> Result<usize> {
         Ok(std::mem::take(&mut self.lock().repairs))
     }
 
-    fn take_drift(&mut self) -> crate::Result<Vec<String>> {
+    fn take_drift(&mut self) -> Result<Vec<String>> {
         Ok(std::mem::take(&mut self.lock().drift))
     }
+}
+
+#[cfg(test)]
+fn outbound_block(id: i32, target_type: TargetType, target: &str) -> RuleSnapshot {
+    RuleSnapshot {
+        id,
+        target_type,
+        target: target.to_owned(),
+        verdict: Verdict::Block,
+        direction: RuleDirection::Outbound,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn blocked_ip(id: i32, ip: &str) -> RuleSnapshot {
+    outbound_block(id, TargetType::Ip, ip)
+}
+
+#[cfg(test)]
+pub(crate) fn blocked_app(id: i32, path: &str) -> RuleSnapshot {
+    outbound_block(id, TargetType::App, path)
+}
+
+/// A block in both directions, as the client asks for on a country.
+#[cfg(test)]
+pub(crate) fn blocked_country(id: i32, code: &str, networks: Vec<ipnet::IpNet>) -> CountrySnapshot {
+    CountrySnapshot::new(
+        id,
+        code,
+        networks.into(),
+        Verdict::Block,
+        RuleDirection::Both,
+    )
 }
 
 #[cfg(test)]

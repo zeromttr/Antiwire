@@ -1,65 +1,61 @@
-use std::sync::Arc;
-
 use crate::blocklist::PreparedBlocklist;
-use crate::eviction::EnforcementOp;
 use crate::hash::reverse_hash_pair;
 use crate::normalize::parse_ip_net;
-use crate::rule::{CountrySnapshot, RuleSnapshot, TargetType, Verdict};
+use crate::rule::{CountrySnapshot, RuleSnapshot, TargetType, UserRule, Verdict};
 use crate::rule_index::{
-    IpRuleEntry, remove_ip_entry, remove_keyed_rule, upsert_ip_entry, upsert_keyed_rule,
+    IpRuleEntry, IpRules, remove_ip_entry, remove_keyed_rule, upsert_ip_entry, upsert_keyed_rule,
 };
 
 use super::RuleEngine;
 
 impl RuleEngine {
-    /// Inserts or replaces a normalized rule and returns its enforcement delta.
+    /// Adds a normalized rule, in place of any rule with its id.
+    ///
+    /// Adding a country again is idempotent.
     ///
     /// IP snapshots must have been constructed through [`crate::normalize_rule`].
     ///
     /// # Panics
     ///
     /// Panics when an IP snapshot bypasses validation and contains an invalid network.
-    #[must_use]
-    pub fn upsert_rule(&mut self, rule: RuleSnapshot) -> Vec<EnforcementOp> {
-        let changes_dns = rule.target_type == TargetType::Dns
-            || self
-                .rule(rule.id)
-                .is_some_and(|previous| previous.target_type == TargetType::Dns);
-        let ops = self.upsert_rule_inner(rule);
+    pub fn upsert_rule(&mut self, rule: impl Into<UserRule>) {
+        let rule = rule.into();
+        let changes_dns = self.forget_rule(rule.id()) || rule.is_on_domain();
+        self.index_rule(rule);
         if changes_dns {
             self.republish_dns_view();
         }
-        ops
     }
 
     /// Replaces every user rule and publishes one DNS view for the complete set.
     ///
     /// The previously published snapshot stays visible until this method
     /// finishes, so DNS readers never observe a cleared or prefix-built ruleset.
-    pub fn replace_user_rules(
-        &mut self,
-        snapshots: impl IntoIterator<Item = RuleSnapshot>,
-        countries: impl IntoIterator<Item = CountrySnapshot>,
-    ) {
+    pub fn replace_user_rules<T: Into<UserRule>>(&mut self, rules: impl IntoIterator<Item = T>) {
         self.clear_user_indexes();
-        for snapshot in snapshots {
-            let _ = self.upsert_rule_inner(snapshot);
-        }
-        for country in countries {
-            let _ = self.upsert_country_rule(&country);
+        for rule in rules {
+            let rule = rule.into();
+            self.forget_rule(rule.id());
+            self.index_rule(rule);
         }
         self.republish_dns_view();
     }
 
-    fn upsert_rule_inner(&mut self, rule: RuleSnapshot) -> Vec<EnforcementOp> {
-        let mut ops = Vec::with_capacity(2);
-        if let Some(previous) = self.rules_by_id.remove(&rule.id) {
-            self.remove_rule_from_index(&previous);
-            if let Some(op) = EnforcementOp::native_remove(&previous) {
-                ops.push(op);
-            }
+    /// Takes the rule with `id` out, if there is one.
+    pub fn remove_rule(&mut self, id: i32) {
+        if self.forget_rule(id) {
+            self.republish_dns_view();
         }
+    }
 
+    fn index_rule(&mut self, rule: UserRule) {
+        match rule {
+            UserRule::Simple(rule) => self.index_simple_rule(rule),
+            UserRule::Country(country) => self.index_country(country),
+        }
+    }
+
+    fn index_simple_rule(&mut self, rule: RuleSnapshot) {
         match rule.target_type {
             TargetType::App => {
                 upsert_keyed_rule(
@@ -91,22 +87,33 @@ impl RuleEngine {
                 );
             }
         }
-        if let Some(add_op) = EnforcementOp::native_add(&rule) {
-            ops.push(add_op);
-        }
         self.rules_by_id.insert(rule.id, rule);
-        ops
     }
 
-    pub fn remove_rule(&mut self, rule: &RuleSnapshot) -> Vec<EnforcementOp> {
-        let Some(stored) = self.rules_by_id.remove(&rule.id) else {
-            return Vec::new();
-        };
-        self.remove_rule_from_index(&stored);
-        if stored.target_type == TargetType::Dns {
-            self.republish_dns_view();
+    fn index_country(&mut self, country: CountrySnapshot) {
+        for network in country.networks.iter() {
+            upsert_ip_entry(
+                &mut self.country_ip_rules,
+                *network,
+                IpRuleEntry {
+                    id: country.id,
+                    verdict: country.verdict,
+                    direction: country.direction,
+                },
+            );
         }
-        EnforcementOp::native_remove(&stored).into_iter().collect()
+        self.country_rules.insert(country.id, country);
+    }
+
+    /// Takes the rule with `id` out of every index. Returns whether it was on a
+    /// domain, which leaves the published DNS view out of date.
+    fn forget_rule(&mut self, id: i32) -> bool {
+        self.forget_country(id);
+        let Some(rule) = self.rules_by_id.remove(&id) else {
+            return false;
+        };
+        self.remove_rule_from_index(&rule);
+        rule.target_type == TargetType::Dns
     }
 
     fn remove_rule_from_index(&mut self, rule: &RuleSnapshot) {
@@ -135,59 +142,19 @@ impl RuleEngine {
         }
     }
 
-    /// Inserts a country rule and returns the op that installs it natively.
-    ///
-    /// Replaces any existing rule with the same id, so re-applying a country is
-    /// idempotent.
-    pub fn upsert_country_rule(&mut self, country: &CountrySnapshot) -> EnforcementOp {
-        // Drop the previous generation's networks first so a shrinking list
-        // does not leave stale prefixes behind.
-        self.forget_country_networks(country.id);
-
-        for network in country.networks.iter() {
-            upsert_ip_entry(
-                &mut self.country_ip_rules,
-                *network,
-                IpRuleEntry {
-                    id: country.id,
-                    verdict: country.verdict,
-                    direction: country.direction,
-                },
-            );
-        }
-        self.country_rules.insert(country.id, country.clone());
-
-        EnforcementOp::country_add(country)
-    }
-
-    /// Removes a country rule and returns the ops that tear it down.
-    pub fn remove_country_rule(&mut self, id: i32) -> Vec<EnforcementOp> {
-        // Drop the trie entries first: `forget_country_networks` reads the
-        // rule's network list out of `country_rules`, so removing the entry
-        // beforehand would leave every prefix installed.
-        self.forget_country_networks(id);
-        let Some(country) = self.country_rules.remove(&id) else {
-            return Vec::new();
-        };
-        if self.country_rules.is_empty() {
-            self.country_ip_rules = crate::rule_index::IpRules::new();
-        }
-        vec![EnforcementOp::RemoveCountryBlock {
-            rule_id: id,
-            code: country.code,
-        }]
-    }
-
-    /// Drops trie entries still owned by country `id`.
+    /// Takes a country's networks out of the trie.
     ///
     /// Only entries this country still owns are removed: a user IP rule added
     /// later for the same network must survive the country going away.
-    fn forget_country_networks(&mut self, id: i32) {
-        let Some(existing) = self.country_rules.get(&id) else {
+    fn forget_country(&mut self, id: i32) {
+        let Some(country) = self.country_rules.remove(&id) else {
             return;
         };
-        let networks = Arc::clone(&existing.networks);
-        for network in networks.iter() {
+        if self.country_rules.is_empty() {
+            self.country_ip_rules = IpRules::new();
+            return;
+        }
+        for network in country.networks.iter() {
             remove_ip_entry(&mut self.country_ip_rules, network, id);
         }
     }
@@ -197,16 +164,11 @@ impl RuleEngine {
         self.republish_dns_view();
     }
 
-    /// The simple rule with `id`, as the engine holds it.
+    /// The rule with `id`, as the engine holds it.
     #[must_use]
-    pub fn rule(&self, id: i32) -> Option<&RuleSnapshot> {
-        self.rules_by_id.get(&id)
-    }
-
-    /// The country rule with `id`, as the engine holds it.
-    #[must_use]
-    pub fn country_rule(&self, id: i32) -> Option<&CountrySnapshot> {
-        self.country_rules.get(&id)
+    pub fn rule(&self, id: i32) -> Option<UserRule> {
+        let simple = self.rules_by_id.get(&id).cloned().map(UserRule::Simple);
+        simple.or_else(|| self.country_rules.get(&id).cloned().map(UserRule::Country))
     }
 
     /// Number of unique domains in the live blocklist snapshot.

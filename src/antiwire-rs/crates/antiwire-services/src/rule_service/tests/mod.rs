@@ -2,6 +2,7 @@
 
 mod concurrency;
 mod country;
+mod doh;
 mod drift;
 mod load;
 mod private_relay;
@@ -13,13 +14,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use antiwire_enforce::EnforcementClient;
 use antiwire_events::{AlertPublisher, NotificationHub, NotificationSubscription};
-use antiwire_policy::{EnforcementOp, RuleDirection, RuleEngine, TargetType, Verdict};
+use antiwire_policy::{RuleDirection, RuleEngine, TargetType, UserRule, Verdict};
 use antiwire_store::Store;
 use parking_lot::RwLock;
 
 use super::{NewCountryBlock, NewRule, RuleService};
 
 use antiwire_enforce::test_support::FakeFirewall;
+
 /// A rule service over a temporary store and a started fake firewall.
 struct Harness {
     _file: tempfile::NamedTempFile,
@@ -36,7 +38,7 @@ fn harness() -> Harness {
     let file = tempfile::NamedTempFile::new().expect("temp");
     let store = Arc::new(Store::open(file.path()).expect("open"));
     let engine = Arc::new(RwLock::new(RuleEngine::new()));
-    let firewall = FakeFirewall::requiring_start(is_add);
+    let firewall = FakeFirewall::default();
     let enforce = EnforcementClient::with_filter(firewall.clone()).expect("enforcement worker");
     enforce.start().expect("start");
     let publisher = AlertPublisher::unsaved(NotificationHub::with_capacity(16), None);
@@ -47,7 +49,7 @@ fn harness() -> Harness {
         .on_domain_rule_change(move || {
             counted.fetch_add(1, Ordering::SeqCst);
         });
-    firewall.clear();
+    firewall.forget_events();
     Harness {
         _file: file,
         store,
@@ -68,6 +70,42 @@ impl Harness {
         self.store.update_settings(&settings).expect("save");
         self.service.install_saved_rules().expect("install");
     }
+
+    /// Has the database refuse every later `change` to a saved rule, such as `DELETE`.
+    fn refuse(&self, change: &str, when: &str) {
+        let fault = rusqlite::Connection::open(self.store.path()).expect("second connection");
+        fault
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse BEFORE {change} ON firewall_rules WHEN {when}
+                 BEGIN SELECT RAISE(ABORT, 'scripted failure'); END;",
+            ))
+            .expect("install fault");
+    }
+
+    /// What the firewall enforces now: each rule's application path, network or country.
+    fn enforced(&self) -> Vec<String> {
+        let target = |rule| match rule {
+            UserRule::Simple(rule) => rule.target,
+            UserRule::Country(country) => country.code,
+        };
+        self.firewall.rules().into_iter().map(target).collect()
+    }
+
+    /// Each call that set or cleared a rule in the firewall.
+    fn rule_calls(&self) -> Vec<String> {
+        let mut calls = self.firewall.events();
+        calls.retain(|call| call.contains(" rule "));
+        calls
+    }
+}
+
+fn saved_targets(h: &Harness) -> Vec<String> {
+    h.store
+        .list_rules()
+        .expect("rules")
+        .into_iter()
+        .map(|rule| rule.target_value)
+        .collect()
 }
 
 fn rule(target_type: TargetType, target: &str, verdict: Verdict) -> NewRule {
@@ -93,20 +131,4 @@ fn country(code: &str, networks: &[&str]) -> NewCountryBlock {
         verdict: Verdict::Block,
         direction: RuleDirection::Both,
     }
-}
-
-fn is_add(op: &EnforcementOp) -> bool {
-    matches!(
-        op,
-        EnforcementOp::AddAppRule { .. }
-            | EnforcementOp::AddIpRule { .. }
-            | EnforcementOp::AddCountryBlock { .. }
-    )
-}
-
-fn is_country(op: &EnforcementOp) -> bool {
-    matches!(
-        op,
-        EnforcementOp::AddCountryBlock { .. } | EnforcementOp::RemoveCountryBlock { .. }
-    )
 }

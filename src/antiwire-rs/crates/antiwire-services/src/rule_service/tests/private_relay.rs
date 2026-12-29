@@ -1,8 +1,8 @@
 //! Private Relay compatibility: no rule is loaded into the host's packet filter.
 
-use antiwire_policy::{EnforcementOp, TargetType, Verdict};
+use antiwire_policy::{TargetType, Verdict};
 
-use super::{Harness, app, country, harness, is_add, rule};
+use super::{Harness, app, country, harness, rule, saved_targets};
 use crate::rule_service::{CountrySelector, RuleSelector, RuleServiceError};
 
 const APP: &str = r"C:\Users\me\app-1.0\app.exe";
@@ -27,7 +27,7 @@ fn one_rule_of_each_kind(h: &Harness) {
 fn turning_it_on_stops_the_firewall_and_leaves_only_domain_rules_in_effect() {
     let h = harness();
     one_rule_of_each_kind(&h);
-    h.firewall.clear();
+    h.firewall.forget_events();
 
     h.set_private_relay_compatibility(true);
 
@@ -55,7 +55,7 @@ fn a_restart_with_it_on_never_starts_the_firewall() {
     one_rule_of_each_kind(&h);
     h.set_private_relay_compatibility(true);
     h.engine.write().clear_user_rules();
-    h.firewall.clear();
+    h.firewall.forget_events();
 
     h.service.install_saved_rules().expect("install");
 
@@ -71,7 +71,7 @@ fn a_restart_with_it_on_never_starts_the_firewall() {
 fn a_new_rule_the_firewall_would_enforce_is_refused_and_not_saved() {
     let h = harness();
     h.set_private_relay_compatibility(true);
-    h.firewall.clear();
+    h.firewall.forget_events();
 
     for new in [
         rule(TargetType::Ip, "203.0.113.7", Verdict::Block),
@@ -130,7 +130,7 @@ fn rules_saved_before_can_still_be_deleted() {
     let h = harness();
     one_rule_of_each_kind(&h);
     h.set_private_relay_compatibility(true);
-    h.firewall.clear();
+    h.firewall.forget_events();
 
     for saved in h.store.list_rules().expect("rules") {
         let removed = if saved.target_value == "KP" {
@@ -143,7 +143,7 @@ fn rules_saved_before_can_still_be_deleted() {
     }
 
     assert_eq!(h.store.list_rules().expect("rules"), []);
-    assert!(!h.firewall.applied().iter().any(is_add));
+    assert_eq!(h.firewall.rules(), []);
 }
 
 #[test]
@@ -151,27 +151,17 @@ fn turning_it_off_starts_the_firewall_and_installs_every_saved_rule() {
     let h = harness();
     one_rule_of_each_kind(&h);
     h.set_private_relay_compatibility(true);
-    h.firewall.clear();
+    h.firewall.forget_events();
 
     h.set_private_relay_compatibility(false);
 
-    assert_eq!(h.firewall.events().first(), Some(&"start"));
-    let applied = h.firewall.applied();
-    assert!(
-        applied
-            .iter()
-            .any(|op| matches!(op, EnforcementOp::AddIpRule { .. }))
-    );
-    assert!(
-        applied
-            .iter()
-            .any(|op| matches!(op, EnforcementOp::AddAppRule { .. }))
-    );
-    assert!(
-        applied
-            .iter()
-            .any(|op| matches!(op, EnforcementOp::AddCountryBlock { .. }))
-    );
+    assert_eq!(h.firewall.events()[0], "start");
+    let app = if cfg!(windows) {
+        APP.to_ascii_lowercase()
+    } else {
+        APP.to_owned()
+    };
+    assert_eq!(h.enforced(), ["203.0.113.7/32", &app, "KP"]);
     let engine = h.engine.read();
     assert_eq!(engine.rule_count(), 4);
     assert_eq!(engine.evaluate("", "203.0.113.7", ""), Some(Verdict::Block));
@@ -185,7 +175,7 @@ fn an_application_rule_follows_its_executable_and_is_installed_there_later() {
     let h = harness();
     h.service.add_rule(&app(APP, Verdict::Block)).expect("add");
     h.set_private_relay_compatibility(true);
-    h.firewall.clear();
+    h.firewall.forget_events();
 
     let outcome = h
         .service
@@ -205,8 +195,5 @@ fn an_application_rule_follows_its_executable_and_is_installed_there_later() {
     assert_eq!(h.engine.read().rule_count(), 0);
 
     h.set_private_relay_compatibility(false);
-    assert!(h.firewall.applied().iter().any(|op| matches!(
-        op,
-        EnforcementOp::AddAppRule { app_path, .. } if app_path.ends_with(r"app-2.0\app.exe")
-    )));
+    assert_eq!(h.enforced(), saved_targets(&h));
 }

@@ -151,7 +151,6 @@ pub(crate) fn assemble_daemon_context(
         },
         rules: rule_service,
         engine: rule_engine,
-        enforce: enforce.clone(),
         geo,
         dns_interceptor: Arc::clone(&dns_interceptor),
         dns_block_sink: Some(Arc::clone(&dns_block_recorder) as Arc<dyn antiwire_dns::DnsBlockSink>),

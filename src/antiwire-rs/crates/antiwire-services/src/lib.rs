@@ -10,7 +10,6 @@ mod ai_decisions;
 mod assemble;
 mod background;
 mod context;
-mod doh;
 mod domain_lookup;
 mod geo_database;
 mod hosts_blocklist;
@@ -26,7 +25,6 @@ mod sync_runner;
 pub use ai_decisions::{AiDecisionError, AiDecisionService, Scan};
 pub use assemble::{DomainServices, DomainServicesParts};
 pub use context::ServiceContext;
-pub use doh::{DohBlockError, DohBlocker};
 pub use domain_lookup::{
     CertificateLookup, DomainLookupError, DomainLookupService, RegistrationLookup,
     SEEN_SUBDOMAIN_LIMIT, SeenSubdomains,

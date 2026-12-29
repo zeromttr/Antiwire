@@ -1,16 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use antiwire_policy::EnforcementOp;
+use antiwire_policy::UserRule;
 use firew_rs::{
     BulkExecution, BulkOperation, BulkOutcome, BulkRequest, BulkUpdate, ErrorKind, Firewall,
     ReconcileStatus, Rule, RuleKey,
 };
 
 use crate::country::BackendCaps;
-use crate::filter::FirewallFilter;
-use crate::mapping::DOH_KEY_PREFIX;
-use crate::mapping::{apply_country_op, apply_op, removal_key};
+use crate::filter::{DohBlock, FirewallFilter};
+use crate::mapping::{DOH_KEY_PREFIX, native_rules};
 use crate::packet_filter::{self, PacketFilter};
 use crate::{EnforceError, MANAGER_PREFIX, Result};
 
@@ -27,12 +26,8 @@ pub(crate) struct FirewFilter {
     doh: Option<netmetrics::dns_divert::DohBlock>,
     #[cfg(not(windows))]
     doh_rule_keys: Vec<String>,
-    /// Keys installed for each country rule id.
-    ///
-    /// Tracked rather than recomputed because the chunk count depends on the
-    /// backend's capabilities, which can differ across a restart — recomputing
-    /// could then miss rules that are still installed.
-    country_rule_keys: HashMap<i32, Vec<String>>,
+    /// Keys installed for each rule id.
+    rule_keys: HashMap<i32, Vec<String>>,
     caps: BackendCaps,
     /// The open backend's rules go when this process ends, so it cannot
     /// leave them installed on a stop. See [`open_backend`].
@@ -52,63 +47,10 @@ impl FirewFilter {
             doh: None,
             #[cfg(not(windows))]
             doh_rule_keys: Vec::new(),
-            country_rule_keys: HashMap::new(),
+            rule_keys: HashMap::new(),
             caps: BackendCaps::default(),
             rules_end_with_process: false,
         }
-    }
-
-    /// Installs (or replaces) every rule backing one country block.
-    ///
-    /// Always uses the bulk path: pf rebuilds its whole anchor per add and
-    /// nftables applies one batch per call, so a native transaction turns N
-    /// round trips into one.
-    ///
-    /// A replacement installs the new generation before retiring the old one, so
-    /// a failed replacement leaves the previous block enforcing rather than none.
-    /// Chunk keys depend only on the country and chunk index, so a key both
-    /// generations share is updated in place, and only old chunks the new
-    /// generation no longer uses are removed afterwards.
-    fn install_country_block(
-        &mut self,
-        rule_id: i32,
-        code: &str,
-        networks: &[ipnet::IpNet],
-        verdict: antiwire_policy::Verdict,
-        direction: antiwire_policy::RuleDirection,
-    ) -> Result<()> {
-        let networks = self
-            .caps
-            .enforceable(code, networks, |network| network.addr().is_ipv6());
-        let rules = apply_country_op(code, &networks, verdict, direction, self.caps)?;
-        if rules.is_empty() {
-            return Err(EnforceError::InvalidOp(format!(
-                "country {code} has no networks to install"
-            )));
-        }
-
-        // Another rule id holding these keys is a second block for the same
-        // country. Updating them would silently take over its rules.
-        let proposed: HashSet<&str> = rules.iter().map(|(key, _)| key.as_str()).collect();
-        let owned_elsewhere = self
-            .country_rule_keys
-            .iter()
-            .filter(|(id, _)| **id != rule_id)
-            .any(|(_, keys)| keys.iter().any(|key| proposed.contains(key.as_str())));
-        if owned_elsewhere {
-            return Err(EnforceError::InvalidOp(format!(
-                "country {code} already has a firewall block"
-            )));
-        }
-
-        let old = self
-            .country_rule_keys
-            .get(&rule_id)
-            .cloned()
-            .unwrap_or_default();
-        let keys = self.replace(&old, rules)?;
-        self.country_rule_keys.insert(rule_id, keys);
-        Ok(())
     }
 
     /// Make additions before retiring old chunks. Publish tracking only after both
@@ -218,6 +160,31 @@ impl FirewFilter {
         self.doh_rule_keys.clear();
     }
 
+    /// The first of `rules` that is installed for another rule than the one that has the
+    /// keys `own`.
+    ///
+    /// A country's keys name the country, so a second block on it has the keys of the
+    /// first. Updating them would silently take over its rules.
+    fn key_owned_elsewhere<'a>(
+        &self,
+        own: &[String],
+        rules: &'a [(String, Rule)],
+    ) -> Option<&'a str> {
+        rules
+            .iter()
+            .map(|(key, _)| key)
+            .find(|key| self.installed.contains_key(*key) && !own.contains(key))
+            .map(String::as_str)
+    }
+
+    /// Finishes a rollback that failed, before anything else is changed.
+    fn repair_if_needed(&mut self) -> Result<()> {
+        if self.needs_repair {
+            self.repair()?;
+        }
+        Ok(())
+    }
+
     fn repair(&mut self) -> Result<usize> {
         // A freshly opened persistent backend can still contain another run's
         // rules. Only the explicit namespace reset authorizes full reconciliation.
@@ -264,7 +231,7 @@ impl FirewFilter {
         self.needs_repair = false;
         self.installed.clear();
         self.clear_doh();
-        self.country_rule_keys.clear();
+        self.rule_keys.clear();
 
         if let Some(mut firewall) = firewall {
             let removed = cleanup(&mut firewall);
@@ -412,83 +379,84 @@ impl FirewallFilter for FirewFilter {
         self.firewall.is_some()
     }
 
-    fn apply(&mut self, op: &EnforcementOp) -> Result<()> {
-        if self.needs_repair {
-            self.repair()?;
-        }
-        if let Some(key) = removal_key(op)? {
-            if self.is_enforcing() {
-                self.replace(&[key], Vec::new())?;
-            }
-            return Ok(());
-        }
-        match op {
-            EnforcementOp::RemoveDohBlocks => {
-                #[cfg(not(windows))]
-                if !self.doh_rule_keys.is_empty() {
-                    self.replace(&self.doh_rule_keys.clone(), Vec::new())?;
-                }
-                self.clear_doh();
-                return Ok(());
-            }
-            EnforcementOp::RemoveCountryBlock { rule_id, .. } => {
-                if let Some(keys) = self.country_rule_keys.get(rule_id).cloned() {
-                    self.replace(&keys, Vec::new())?;
-                    self.country_rule_keys.remove(rule_id);
-                }
-                return Ok(());
-            }
-            _ => {}
-        }
+    /// Always uses the bulk path: pf rebuilds its whole anchor per add and nftables
+    /// applies one batch per call, so a native transaction turns a country's many
+    /// round trips into one.
+    ///
+    /// The new generation is installed before the old one is retired, so a failed
+    /// replacement leaves the previous rule enforcing rather than none. A key both
+    /// generations share is updated in place, and only the old keys the new one no
+    /// longer uses are removed afterwards.
+    fn set_rule(&mut self, rule: &UserRule) -> Result<()> {
+        self.repair_if_needed()?;
         if !self.is_enforcing() {
             return Err(EnforceError::NotStarted);
         }
-
-        if let EnforcementOp::AddDohBlock { doh_ips, port } = op {
-            #[cfg(windows)]
-            {
-                // A separate WFP sublayer keeps this permit out of user policy.
-                let addresses = doh_ips
-                    .iter()
-                    .map(|ip| {
-                        ip.parse().map_err(|_| {
-                            EnforceError::InvalidOp(format!("invalid DoH address: {ip}"))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                return netmetrics::dns_divert::DohBlock::replace(&mut self.doh, addresses, *port)
-                    .map_err(EnforceError::InvalidOp);
-            }
-            #[cfg(not(windows))]
-            {
-                let addresses = self
-                    .caps
-                    .enforceable("DNS-over-HTTPS", doh_ips, |ip| ip.contains(':'));
-                let rules = crate::mapping::doh_rules(
-                    &addresses,
-                    *port,
-                    #[cfg(target_os = "linux")]
-                    self.firewall
-                        .as_ref()
-                        .ok_or(EnforceError::NotStarted)?
-                        .backend_name(),
-                )?;
-                self.doh_rule_keys = self.replace(&self.doh_rule_keys.clone(), rules)?;
-                return Ok(());
-            }
+        let rules = native_rules(rule, self.caps)?;
+        let old = self.rule_keys.get(&rule.id()).cloned().unwrap_or_default();
+        if let Some(key) = self.key_owned_elsewhere(&old, &rules) {
+            return Err(EnforceError::InvalidOp(format!(
+                "another rule already has the firewall rule {key}"
+            )));
         }
-        if let EnforcementOp::AddCountryBlock {
-            rule_id,
-            code,
-            networks,
-            verdict,
-            direction,
-        } = op
-        {
-            return self.install_country_block(*rule_id, code, networks, *verdict, *direction);
-        }
-        self.replace(&[], apply_op(op, self.caps)?)?;
+        let keys = self.replace(&old, rules)?;
+        self.rule_keys.insert(rule.id(), keys);
         Ok(())
+    }
+
+    fn clear_rule(&mut self, id: i32) -> Result<()> {
+        self.repair_if_needed()?;
+        if let Some(keys) = self.rule_keys.get(&id).cloned() {
+            self.replace(&keys, Vec::new())?;
+            self.rule_keys.remove(&id);
+        }
+        Ok(())
+    }
+
+    fn set_doh_block(&mut self, block: Option<&DohBlock>) -> Result<()> {
+        self.repair_if_needed()?;
+        let Some(block) = block else {
+            #[cfg(not(windows))]
+            if !self.doh_rule_keys.is_empty() {
+                self.replace(&self.doh_rule_keys.clone(), Vec::new())?;
+            }
+            self.clear_doh();
+            return Ok(());
+        };
+        if !self.is_enforcing() {
+            return Err(EnforceError::NotStarted);
+        }
+        #[cfg(windows)]
+        {
+            // A separate WFP sublayer keeps this permit out of user policy.
+            let addresses = block
+                .addresses
+                .iter()
+                .map(|ip| {
+                    ip.parse()
+                        .map_err(|_| EnforceError::InvalidOp(format!("invalid DoH address: {ip}")))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            netmetrics::dns_divert::DohBlock::replace(&mut self.doh, addresses, block.port)
+                .map_err(EnforceError::InvalidOp)
+        }
+        #[cfg(not(windows))]
+        {
+            let addresses = self
+                .caps
+                .enforceable("DNS-over-HTTPS", &block.addresses, |ip| ip.contains(':'));
+            let rules = crate::mapping::doh_rules(
+                &addresses,
+                block.port,
+                #[cfg(target_os = "linux")]
+                self.firewall
+                    .as_ref()
+                    .ok_or(EnforceError::NotStarted)?
+                    .backend_name(),
+            )?;
+            self.doh_rule_keys = self.replace(&self.doh_rule_keys.clone(), rules)?;
+            Ok(())
+        }
     }
 
     fn remove_all_managed(&mut self) -> Result<()> {
@@ -499,7 +467,7 @@ impl FirewallFilter for FirewFilter {
         self.needs_repair = false;
         self.installed.clear();
         self.clear_doh();
-        self.country_rule_keys.clear();
+        self.rule_keys.clear();
         result.map_err(Into::into)
     }
 
@@ -597,7 +565,7 @@ mod tests {
     #[cfg(not(windows))]
     use super::shutdown_tests::NativeRules;
     use super::*;
-    use antiwire_policy::{RuleDirection, Verdict};
+    use crate::test_support::{blocked_app, blocked_country, blocked_ip};
     use firew_rs::{Action, Direction};
     use std::sync::{Arc, Mutex};
 
@@ -656,14 +624,12 @@ mod tests {
     #[test]
     fn partial_country_deletes_restore_the_committed_set_or_report_failed_recovery() {
         use firew_rs::{BulkItemResult, ExecutionAtomicity};
-        let rules = apply_country_op(
-            "US",
-            &[
-                "192.0.2.0/24".parse().unwrap(),
-                "198.51.100.0/24".parse().unwrap(),
-            ],
-            Verdict::Block,
-            RuleDirection::Both,
+        let networks = vec![
+            "192.0.2.0/24".parse().unwrap(),
+            "198.51.100.0/24".parse().unwrap(),
+        ];
+        let rules = native_rules(
+            &UserRule::Country(blocked_country(1, "US", networks)),
             BackendCaps {
                 max_address_set_entries: Some(1),
                 ipv4_only: false,
@@ -749,24 +715,28 @@ mod tests {
     #[ignore = "requires administrator and native firewall access"]
     #[cfg(not(windows))]
     fn live_reapplied_doh_block_keeps_what_is_installed_and_changes_the_rest() {
-        let doh = |ips: &[&str]| EnforcementOp::AddDohBlock {
-            doh_ips: ips.iter().map(|&ip| ip.to_owned()).collect(),
+        let doh = |ips: &[&str]| DohBlock {
+            addresses: ips.iter().map(|&ip| ip.to_owned()).collect(),
             port: 443,
         };
         let (rules, mut filter) = NativeRules::seed();
         let seeded = rules.keys();
         let per_address = filter.doh_rule_keys.len();
 
-        filter.apply(&doh(&["192.0.2.2"])).expect("same block");
+        filter
+            .set_doh_block(Some(&doh(&["192.0.2.2"])))
+            .expect("same block");
         assert_eq!(rules.keys(), seeded);
 
         filter
-            .apply(&doh(&["192.0.2.2", "192.0.2.3"]))
+            .set_doh_block(Some(&doh(&["192.0.2.2", "192.0.2.3"])))
             .expect("wider block");
         assert_eq!(rules.keys().len(), seeded.len() + per_address);
         assert_eq!(filter.doh_rule_keys.len(), 2 * per_address);
 
-        filter.apply(&doh(&["192.0.2.3"])).expect("moved block");
+        filter
+            .set_doh_block(Some(&doh(&["192.0.2.3"])))
+            .expect("moved block");
         assert_eq!(rules.keys().len(), seeded.len());
         assert_ne!(rules.keys(), seeded);
         assert!(
@@ -776,23 +746,21 @@ mod tests {
                 .all(|key| filter.installed.contains_key(key))
         );
 
-        filter
-            .apply(&EnforcementOp::RemoveDohBlocks)
-            .expect("remove");
+        filter.set_doh_block(None).expect("remove");
         assert_eq!(rules.keys().len(), seeded.len() - per_address);
 
         // Fifty addresses, as the daemon installs: the second apply must not
         // write them again.
         let addresses: Vec<String> = (1..=50).map(|host| format!("198.51.100.{host}")).collect();
-        let hundred = EnforcementOp::AddDohBlock {
-            doh_ips: addresses,
+        let fifty = DohBlock {
+            addresses,
             port: 443,
         };
         let started = std::time::Instant::now();
-        filter.apply(&hundred).expect("first apply");
+        filter.set_doh_block(Some(&fifty)).expect("first apply");
         let first = started.elapsed();
         let started = std::time::Instant::now();
-        filter.apply(&hundred).expect("second apply");
+        filter.set_doh_block(Some(&fifty)).expect("second apply");
         let second = started.elapsed();
         println!("50 DoH addresses: first apply {first:?}, same again {second:?}");
         assert_eq!(rules.keys().len(), 1 + per_address * 50);
@@ -810,28 +778,39 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Two rows for one country would otherwise share its firewall rules, and removing
+    /// either would unblock it.
+    #[test]
+    fn a_second_block_on_a_country_does_not_take_over_the_first() {
+        let country = |id| {
+            let networks = vec!["192.0.2.0/24".parse().expect("net")];
+            UserRule::Country(blocked_country(id, "US", networks))
+        };
+        let mut filter = unopened_filter();
+        let first = native_rules(&country(1), filter.caps).expect("rules");
+        let first_keys: Vec<String> = first.iter().map(|(key, _)| key.clone()).collect();
+        filter.installed.extend(first);
+
+        let second = native_rules(&country(2), filter.caps).expect("rules");
+        assert_eq!(
+            filter.key_owned_elsewhere(&[], &second),
+            Some(first_keys[0].as_str())
+        );
+        assert_eq!(
+            filter.key_owned_elsewhere(&first_keys, &second),
+            None,
+            "a rule may be set again"
+        );
+    }
+
     #[test]
     fn a_removal_from_a_firewall_that_is_not_started_has_nothing_to_do() {
         let mut filter = unopened_filter();
-        for op in [
-            EnforcementOp::RemoveIpRule {
-                rule_id: 4,
-                ip: "203.0.113.4".to_owned(),
-            },
-            EnforcementOp::RemoveDohBlocks,
-        ] {
-            filter
-                .apply(&op)
-                .unwrap_or_else(|error| panic!("{op:?}: {error}"));
-        }
+        filter.clear_rule(4).expect("no such rule");
+        filter.set_doh_block(None).expect("no block");
         // Installing still needs the firewall.
         assert!(matches!(
-            filter.apply(&EnforcementOp::AddIpRule {
-                rule_id: 5,
-                ip: "203.0.113.5".to_owned(),
-                verdict: Verdict::Block,
-                direction: RuleDirection::Outbound,
-            }),
+            filter.set_rule(&blocked_ip(5, "203.0.113.5").into()),
             Err(EnforceError::NotStarted)
         ));
     }
@@ -862,15 +841,8 @@ mod tests {
             return;
         }
 
-        if filter
-            .apply(&EnforcementOp::AddAppRule {
-                rule_id: 5,
-                app_path: r"C:\Windows\System32\notepad.exe".to_owned(),
-                verdict: Verdict::Block,
-                direction: RuleDirection::Outbound,
-            })
-            .is_err()
-        {
+        let rule = blocked_app(5, r"C:\Windows\System32\notepad.exe");
+        if filter.set_rule(&rule.into()).is_err() {
             return;
         }
 

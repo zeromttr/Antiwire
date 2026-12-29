@@ -1,6 +1,6 @@
 //! Startup: installing the saved rules.
 
-use antiwire_policy::{EnforcementOp, RuleDirection, RuleTargetKind, TargetType, Verdict};
+use antiwire_policy::{RuleDirection, RuleTargetKind, TargetType, Verdict};
 use antiwire_store::FirewallRule;
 use time::OffsetDateTime;
 
@@ -27,7 +27,7 @@ fn a_restart_rebuilds_every_rule_from_the_store_alone() {
         .add_country_rule(&country("KP", &["175.45.176.0/22"]))
         .expect("country");
     h.engine.write().clear_user_rules();
-    h.firewall.clear();
+    h.firewall.forget_events();
 
     h.service.install_saved_rules().expect("install");
 
@@ -38,12 +38,10 @@ fn a_restart_rebuilds_every_rule_from_the_store_alone() {
         engine.evaluate("app.exe", "175.45.176.5", ""),
         Some(Verdict::Block)
     );
-    assert!(
-        h.firewall
-            .applied()
-            .iter()
-            .all(|op| matches!(op, EnforcementOp::AddCountryBlock { .. })),
-        "the domain rule is never installed natively"
+    assert_eq!(
+        h.enforced(),
+        ["KP"],
+        "the domain rule never reaches the firewall"
     );
 }
 
@@ -79,10 +77,7 @@ fn a_rule_the_firewall_rejects_is_not_evaluated_as_enforced() {
             .insert_rule(&saved_rule(RuleTargetKind::Ip, ip))
             .expect("rule row");
     }
-    h.firewall.fail(
-        1,
-        |op| matches!(op, EnforcementOp::AddIpRule { ip, .. } if ip == "203.0.113.1/32"),
-    );
+    h.firewall.fail(1, "set rule");
 
     h.service
         .install_saved_rules()
@@ -91,12 +86,7 @@ fn a_rule_the_firewall_rejects_is_not_evaluated_as_enforced() {
     let engine = h.engine.read();
     assert_eq!(engine.evaluate("", "203.0.113.1", ""), None);
     assert_eq!(engine.evaluate("", "203.0.113.2", ""), Some(Verdict::Block));
-    assert!(
-        h.firewall
-            .applied()
-            .iter()
-            .any(|op| matches!(op, EnforcementOp::AddIpRule { ip, .. } if ip == "203.0.113.2/32"))
-    );
+    assert_eq!(h.enforced(), ["203.0.113.2/32"]);
 }
 
 #[test]
@@ -108,20 +98,20 @@ fn rules_a_previous_run_left_behind_are_cleared_before_installing() {
     h.service
         .add_rule(&rule(TargetType::Ip, "203.0.113.1", Verdict::Block))
         .expect("ip rule");
-    h.firewall.clear();
+    h.firewall.forget_events();
 
     h.service.install_saved_rules().expect("install");
 
     let events = h.firewall.events();
     let clear = events
         .iter()
-        .position(|event| *event == "remove_all_managed")
+        .position(|event| event == "remove all")
         .expect("startup clears the managed namespace");
-    let first_apply = events
+    let first_rule = events
         .iter()
-        .position(|event| *event == "apply")
+        .position(|event| event.starts_with("set rule"))
         .expect("startup installs the saved rules");
-    assert!(clear < first_apply, "{events:?}");
+    assert!(clear < first_rule, "{events:?}");
 }
 
 #[tokio::test]
@@ -133,22 +123,22 @@ async fn startup_reports_cleanup_and_rejection_then_retries_only_missing_rules()
             .unwrap();
     }
     h.firewall.fail_cleanup();
-    h.firewall.fail(1, super::is_add);
+    h.firewall.fail(1, "set rule");
     h.service.install_saved_rules().unwrap();
     let alert = h.alerts.recv().await.unwrap();
     assert!(alert.message.contains("cleanup failed"));
     assert!(alert.message.contains("not enforced"));
     assert_eq!(h.service.list().unwrap().enforcement_warning, alert.message);
     assert_eq!(h.engine.read().rule_count(), 1);
-    h.firewall.clear();
-    h.service.check_enforcement(None);
-    assert_eq!(h.firewall.applied().len(), 1);
+    h.firewall.forget_events();
+    h.service.check_enforcement();
+    assert_eq!(h.rule_calls().len(), 1, "only the rejected rule is retried");
     assert_eq!(h.engine.read().rule_count(), 2);
     assert_eq!(h.service.list().unwrap().enforcement_warning, "");
     assert!(h.alerts.recv().await.unwrap().title.contains("restored"));
-    h.firewall.clear();
-    h.service.check_enforcement(None);
-    assert_eq!(h.firewall.applied(), Vec::<EnforcementOp>::new());
+    h.firewall.forget_events();
+    h.service.check_enforcement();
+    assert_eq!(h.rule_calls(), [] as [&str; 0]);
 }
 
 #[test]
@@ -158,14 +148,14 @@ fn deleting_a_rejected_rule_cancels_its_retry() {
         .service
         .add_rule(&rule(TargetType::Ip, "192.0.2.4", Verdict::Block))
         .unwrap();
-    h.firewall.fail(1, super::is_add);
+    h.firewall.fail(1, "set rule");
     h.service.install_saved_rules().unwrap();
     h.service
         .remove_rule(&crate::rule_service::RuleSelector::Id(saved.id))
         .unwrap();
-    h.firewall.clear();
-    h.service.check_enforcement(None);
-    assert_eq!(h.firewall.applied(), Vec::<EnforcementOp>::new());
+    h.firewall.forget_events();
+    h.service.check_enforcement();
+    assert_eq!(h.rule_calls(), [] as [&str; 0]);
     assert_eq!(h.engine.read().rule_count(), 0);
 }
 
@@ -173,7 +163,7 @@ fn deleting_a_rejected_rule_cancels_its_retry() {
 async fn idle_repair_reports_native_changes() {
     let mut h = harness();
     h.firewall.set_repairs(2);
-    h.service.check_enforcement(None);
+    h.service.check_enforcement();
     let alert = h.alerts.recv().await.unwrap();
     assert!(alert.message.contains("2 managed"));
 }

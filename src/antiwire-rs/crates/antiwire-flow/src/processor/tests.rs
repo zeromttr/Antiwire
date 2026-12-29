@@ -729,7 +729,7 @@ async fn a_connection_an_outbound_rule_blocks_is_recorded_and_reported_as_blocke
         let (_dir, store) = test_support::fixture();
         let mut engine = RuleEngine::new();
         let rule = normalize_rule(target_type, target, Verdict::Block, direction).expect("rule");
-        let _ = engine.upsert_rule(RuleSnapshot { id: 1, ..rule });
+        engine.upsert_rule(RuleSnapshot { id: 1, ..rule });
         let (processor, alerts, _) =
             test_support::build_processor(store, TrafficStreamingHub::with_capacity(4), engine, 8);
         let mut events = alerts.subscribe();

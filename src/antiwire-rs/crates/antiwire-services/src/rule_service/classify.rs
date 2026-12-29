@@ -1,21 +1,15 @@
 //! Saved rule rows as policy snapshots.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use antiwire_policy::{
-    CountrySnapshot, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType, Verdict,
+    CountrySnapshot, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType, UserRule, Verdict,
     normalize_rule,
 };
 use antiwire_store::FirewallRule;
 
 use super::country::{normalize_country_code, normalize_country_networks};
 use super::error::{Result, RuleServiceError};
-
-/// A saved rule as the engine holds it.
-pub(super) enum StoredRule {
-    Simple(RuleSnapshot),
-    Country(CountrySnapshot),
-}
 
 /// A simple rule's normalized snapshot.
 ///
@@ -50,10 +44,7 @@ fn invalid_target(target_type: TargetType, target: &str) -> RuleServiceError {
 }
 
 /// A country row's snapshot, from the networks saved with it.
-pub(super) fn country_snapshot(
-    rule: &FirewallRule,
-    networks: &[String],
-) -> Result<CountrySnapshot> {
+fn country_snapshot(rule: &FirewallRule, networks: &[String]) -> Result<CountrySnapshot> {
     let code = normalize_country_code(&rule.target_value)?;
     let networks = normalize_country_networks(networks)?;
     Ok(CountrySnapshot::new(
@@ -65,38 +56,46 @@ pub(super) fn country_snapshot(
     ))
 }
 
-pub(super) fn stored_rule(rule: &FirewallRule, networks: &[String]) -> Result<StoredRule> {
+fn user_rule(rule: &FirewallRule, networks: &[String]) -> Result<UserRule> {
     match rule.target_type {
-        RuleTargetKind::Country => country_snapshot(rule, networks).map(StoredRule::Country),
+        RuleTargetKind::Country => country_snapshot(rule, networks).map(Into::into),
         RuleTargetKind::Application | RuleTargetKind::Dns | RuleTargetKind::Ip => {
-            rule_snapshot(rule).map(StoredRule::Simple)
+            rule_snapshot(rule).map(Into::into)
         }
     }
 }
 
-/// Every saved rule as engine snapshots.
-///
-/// A row that will not parse is logged and skipped rather than failing the
-/// whole set: one bad row would otherwise take every other rule down with it,
-/// and leave the user no way to delete it.
-pub(super) fn snapshots(
-    rules: &[FirewallRule],
-    networks: &HashMap<i32, Vec<String>>,
-) -> (Vec<RuleSnapshot>, Vec<CountrySnapshot>) {
-    let mut simple = Vec::new();
-    let mut countries = Vec::new();
-    for rule in rules {
-        let rule_networks = networks.get(&rule.id).map_or(&[][..], Vec::as_slice);
-        match stored_rule(rule, rule_networks) {
-            Ok(StoredRule::Simple(snapshot)) => simple.push(snapshot),
-            Ok(StoredRule::Country(country)) => countries.push(country),
-            Err(error) => tracing::warn!(
-                rule_id = rule.id,
-                target_type = %rule.target_type,
-                %error,
-                "skipping unloadable firewall rule"
-            ),
+/// Saved rules as the engine and the firewall take them.
+pub(super) struct SavedRules {
+    pub(super) rules: Vec<UserRule>,
+    /// Rows that will not parse, and so are not in effect.
+    pub(super) unloadable: BTreeSet<i32>,
+}
+
+impl SavedRules {
+    /// A row that will not parse is logged and left out rather than failing the
+    /// whole set: one bad row would otherwise take every other rule down with it,
+    /// and leave the user no way to delete it.
+    pub(super) fn parse(rows: &[FirewallRule], networks: &HashMap<i32, Vec<String>>) -> Self {
+        let mut saved = Self {
+            rules: Vec::with_capacity(rows.len()),
+            unloadable: BTreeSet::new(),
+        };
+        for row in rows {
+            let networks = networks.get(&row.id).map_or(&[][..], Vec::as_slice);
+            match user_rule(row, networks) {
+                Ok(rule) => saved.rules.push(rule),
+                Err(error) => {
+                    tracing::warn!(
+                        rule_id = row.id,
+                        target_type = %row.target_type,
+                        %error,
+                        "skipping unloadable firewall rule"
+                    );
+                    saved.unloadable.insert(row.id);
+                }
+            }
         }
+        saved
     }
-    (simple, countries)
 }

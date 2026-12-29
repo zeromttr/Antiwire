@@ -1,7 +1,9 @@
 //! Live firewall integration tests (elevated privileges required).
 
-use antiwire_enforce::EnforcementClient;
-use antiwire_policy::{EnforcementOp, RuleDirection, Verdict};
+use antiwire_enforce::{DohBlock, EnforcementClient};
+use antiwire_policy::{
+    CountrySnapshot, RuleDirection, RuleSnapshot, TargetType, UserRule, Verdict,
+};
 
 /// Shrinks the address-set ceiling the enforcement client reads at start, so a
 /// few networks exercise the multi-part path.
@@ -26,6 +28,28 @@ fn started_client() -> (tempfile::TempDir, EnforcementClient) {
     let client = EnforcementClient::try_new(data_dir.path()).expect("firewall worker");
     client.start().expect("start");
     (data_dir, client)
+}
+
+fn doh_block(address: &str) -> DohBlock {
+    DohBlock {
+        addresses: vec![address.to_owned()],
+        port: 443,
+    }
+}
+
+/// A block on `count` addresses, saved as rule `id`.
+fn country(id: i32, code: &str, count: u32) -> UserRule {
+    let networks = (0..count)
+        .map(|index| {
+            let octets = index.to_be_bytes();
+            ipnet::IpNet::new(
+                std::net::Ipv4Addr::new(240, octets[1], octets[2], octets[3]).into(),
+                32,
+            )
+            .expect("net")
+        })
+        .collect();
+    CountrySnapshot::new(id, code, networks, Verdict::Block, RuleDirection::Both).into()
 }
 
 #[cfg(target_os = "macos")]
@@ -76,14 +100,9 @@ fn live_pf_runs_for_as_long_as_rules_may_be_installed() {
 fn live_doh_block_rules() {
     let (_data_dir, client) = started_client();
     client
-        .apply(EnforcementOp::AddDohBlock {
-            doh_ips: vec!["1.1.1.1".to_owned()],
-            port: 443,
-        })
+        .set_doh_block(Some(doh_block("1.1.1.1")))
         .expect("doh block");
-    client
-        .apply(EnforcementOp::RemoveDohBlocks)
-        .expect("remove");
+    client.set_doh_block(None).expect("remove");
     client.stop().expect("stop");
 }
 
@@ -138,10 +157,7 @@ fn live_doh_block_leaves_the_daemon_alone() {
     let host = test_host();
     let (_data_dir, client) = started_client();
     client
-        .apply(EnforcementOp::AddDohBlock {
-            doh_ips: vec![host.clone()],
-            port: 443,
-        })
+        .set_doh_block(Some(doh_block(&host)))
         .expect("doh block");
     assert!(
         !daemon_is_kept_from(&host),
@@ -149,12 +165,13 @@ fn live_doh_block_leaves_the_daemon_alone() {
     );
 
     client
-        .apply(EnforcementOp::AddIpRule {
-            rule_id: 1,
-            ip: host.clone(),
+        .set_rule(UserRule::Simple(RuleSnapshot {
+            id: 1,
+            target_type: TargetType::Ip,
+            target: host.clone(),
             verdict: Verdict::Block,
             direction: RuleDirection::Outbound,
-        })
+        }))
         .expect("ip rule");
     assert!(
         daemon_is_kept_from(&host),
@@ -168,30 +185,11 @@ fn live_doh_block_leaves_the_daemon_alone() {
 #[test]
 #[ignore = "requires administrator and native firewall access"]
 fn live_country_block_names_are_readable() {
-    use std::sync::Arc;
-
     // Shrink the ceiling to exercise the multi-part path without generating
     // tens of thousands of networks.
-    let networks: Arc<[ipnet::IpNet]> = (0..7u32)
-        .map(|index| {
-            let octets = index.to_be_bytes();
-            ipnet::IpNet::new(
-                std::net::Ipv4Addr::new(240, octets[1], octets[2], octets[3]).into(),
-                32,
-            )
-            .expect("net")
-        })
-        .collect();
-
     cap_address_sets_at_three();
     let (_data_dir, client) = started_client();
-    let installed = client.apply(EnforcementOp::AddCountryBlock {
-        rule_id: 1,
-        code: "US".to_owned(),
-        networks: Arc::clone(&networks),
-        verdict: Verdict::Block,
-        direction: RuleDirection::Both,
-    });
+    let installed = client.set_rule(country(1, "US", 7));
     println!("install result: {installed:?}");
 
     // Optionally hold the rules so the OS view can be inspected before cleanup.
@@ -200,10 +198,7 @@ fn live_country_block_names_are_readable() {
         std::thread::sleep(std::time::Duration::from_secs(20));
     }
 
-    let _ = client.apply(EnforcementOp::RemoveCountryBlock {
-        rule_id: 1,
-        code: "US".to_owned(),
-    });
+    let _ = client.clear_rule(1);
     let _ = client.stop();
 }
 
@@ -212,43 +207,20 @@ fn live_country_block_names_are_readable() {
 #[test]
 #[ignore = "requires administrator and native firewall access"]
 fn live_country_block_replace_then_remove_leaves_nothing() {
-    use std::sync::Arc;
-
-    let networks = |count: u32| -> Arc<[ipnet::IpNet]> {
-        (0..count)
-            .map(|index| {
-                let octets = index.to_be_bytes();
-                ipnet::IpNet::new(
-                    std::net::Ipv4Addr::new(240, octets[1], octets[2], octets[3]).into(),
-                    32,
-                )
-                .expect("net")
-            })
-            .collect()
-    };
-    let add = |count: u32| EnforcementOp::AddCountryBlock {
-        rule_id: 7,
-        code: "ZZ".to_owned(),
-        networks: networks(count),
-        verdict: Verdict::Block,
-        direction: RuleDirection::Both,
-    };
-    let remove = EnforcementOp::RemoveCountryBlock {
-        rule_id: 7,
-        code: "ZZ".to_owned(),
-    };
-
     cap_address_sets_at_three();
     let (_data_dir, client) = started_client();
+    let zz = |count| country(7, "ZZ", count);
 
     // Three parts, then two: one part is updated in place, one is retired.
-    client.apply(add(7)).expect("install three parts");
-    client.apply(add(5)).expect("replace with two parts");
+    client.set_rule(zz(7)).expect("install three parts");
+    client.set_rule(zz(5)).expect("replace with two parts");
     // And back up to three: an existing part is updated, a new one created.
-    client.apply(add(8)).expect("replace with three parts");
+    client.set_rule(zz(8)).expect("replace with three parts");
 
-    client.apply(remove.clone()).expect("remove");
-    client.apply(add(7)).expect("re-add after a clean removal");
-    client.apply(remove).expect("final remove");
+    client.clear_rule(7).expect("remove");
+    client
+        .set_rule(zz(7))
+        .expect("re-add after a clean removal");
+    client.clear_rule(7).expect("final remove");
     client.stop().expect("stop");
 }

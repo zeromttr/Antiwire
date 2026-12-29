@@ -2,9 +2,7 @@
 
 use std::sync::{Arc, Barrier};
 
-use antiwire_policy::EnforcementOp;
-
-use super::{country, harness, is_country};
+use super::{country, harness};
 use crate::rule_service::CountrySelector;
 
 /// Runs `work` on `threads` threads released at once, returning each result.
@@ -62,9 +60,5 @@ fn concurrent_removals_of_one_country_leave_nothing_enforced() {
     assert_eq!(removed.iter().filter(|removed| **removed).count(), 1);
     assert_eq!(h.store.list_rules().expect("rules"), []);
     assert_eq!(h.engine.read().rule_count(), 0);
-    let last = h.firewall.applied().into_iter().rev().find(is_country);
-    assert!(
-        matches!(last, Some(EnforcementOp::RemoveCountryBlock { .. })),
-        "the block must end removed, got {last:?}"
-    );
+    assert_eq!(h.firewall.rules(), []);
 }

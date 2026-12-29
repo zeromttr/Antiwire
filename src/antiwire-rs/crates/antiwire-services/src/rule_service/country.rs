@@ -8,7 +8,6 @@ use antiwire_store::{FirewallRule, Store};
 use ipnet::IpNet;
 use time::OffsetDateTime;
 
-use super::change::RuleChange;
 use super::error::{Result, RuleServiceError};
 use super::request::{CountryRuleSummary, CountrySelector, NewCountryBlock};
 use super::service::RuleService;
@@ -121,23 +120,20 @@ impl RuleService {
         };
         let saved: Vec<String> = networks.iter().map(ToString::to_string).collect();
         let networks = self.effective_networks(networks)?;
-        let network_count = u32::try_from(saved.len()).unwrap_or(u32::MAX);
-        RuleChange::run(&guard, |change| {
-            let id = change.insert_country_row(&stored, &saved)?;
-            change.upsert_country(&CountrySnapshot::new(
-                id,
-                code.clone(),
-                networks,
-                block.verdict,
-                block.direction,
-            ))?;
-            Ok(CountryRuleSummary {
-                id,
-                code,
-                verdict: block.verdict,
-                direction: block.direction,
-                network_count,
-            })
+        let id = self.store.insert_rule_with_cidrs(&stored, &saved)?;
+        guard.put_saved_in_effect(CountrySnapshot::new(
+            id,
+            code.clone(),
+            networks,
+            block.verdict,
+            block.direction,
+        ))?;
+        Ok(CountryRuleSummary {
+            id,
+            code,
+            verdict: block.verdict,
+            direction: block.direction,
+            network_count: u32::try_from(saved.len()).unwrap_or(u32::MAX),
         })
     }
 
@@ -165,10 +161,7 @@ impl RuleService {
                 stored.id
             )));
         }
-        RuleChange::run(&guard, |change| {
-            change.remove_country(stored.id)?;
-            change.delete_row(stored.id)?;
-            Ok(true)
-        })
+        guard.remove(stored.id)?;
+        Ok(true)
     }
 }

@@ -1,4 +1,4 @@
-//! Pure policy evaluation: firewall rules, blocklists, hosts parsing, and enforcement intents.
+//! Pure policy evaluation: firewall rules, blocklists, and hosts parsing.
 
 mod app_identity;
 mod blocklist;
@@ -7,7 +7,6 @@ mod blocklist_display;
 mod blocklist_line;
 mod blocklist_sync_frequency;
 mod display;
-mod eviction;
 mod hash;
 mod hosts;
 mod normalize;
@@ -24,11 +23,12 @@ pub use blocklist_catalog::{
 };
 pub use blocklist_sync_frequency::blocklist_sync_interval_hours;
 pub use display::display_text;
-pub use eviction::EnforcementOp;
 pub use hosts::{HostsParser, HostsParserMode};
 pub use normalize::{normalize_rule, parse_ip_net};
 pub use recent::RecentLru;
-pub use rule::{CountrySnapshot, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType, Verdict};
+pub use rule::{
+    CountrySnapshot, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType, UserRule, Verdict,
+};
 pub use rule_engine::{
     AI_BLOCK_LABEL, DnsPolicyView, DomainBlockSource, DomainDecision, FIREWALL_RULE_LABEL,
     LOADING_BLOCKLISTS_LABEL, PolicyEngine, PublishedDnsPolicyHandle, RuleEngine,

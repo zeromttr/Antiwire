@@ -99,7 +99,7 @@ impl TestParts {
         let rules = Arc::new(RuleService::new(
             Arc::clone(&store),
             Arc::clone(&engine),
-            enforce.clone(),
+            enforce,
             alerts.clone(),
         ));
         let services = DomainServices::assemble(DomainServicesParts {
@@ -112,7 +112,6 @@ impl TestParts {
             },
             rules,
             engine,
-            enforce,
             geo: Arc::new(ArcSwap::from_pointee(GeoIpLookup::new())),
             dns_interceptor: Arc::new(antiwire_dns::DnsInterceptorSlot::new()),
             dns_block_sink: None,

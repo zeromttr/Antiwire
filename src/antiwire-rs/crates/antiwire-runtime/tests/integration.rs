@@ -1,65 +1,14 @@
-use antiwire_enforce::{EnforceError, EnforcementClient, FirewallFilter};
+use antiwire_enforce::test_support::FakeFirewall;
+use antiwire_enforce::{EnforceError, EnforcementClient};
 use antiwire_ipc::{GrpcServer, IpcEndpoint, IpcPaths};
-use antiwire_policy::EnforcementOp;
 use antiwire_runtime::AntiwireRuntime;
 use std::time::Duration;
 use tempfile::tempdir;
 
 // Offline CI has neither PF root access nor Linux NET_ADMIN capability.
-#[derive(Default)]
-struct TestFirewall {
-    started: bool,
-}
-
-impl FirewallFilter for TestFirewall {
-    fn start(&mut self) -> antiwire_enforce::Result<()> {
-        self.started = true;
-        Ok(())
-    }
-
-    fn stop(&mut self) -> antiwire_enforce::Result<()> {
-        self.started = false;
-        Ok(())
-    }
-
-    fn is_enforcing(&self) -> bool {
-        self.started
-    }
-
-    fn apply(&mut self, _op: &EnforcementOp) -> antiwire_enforce::Result<()> {
-        if self.started {
-            Ok(())
-        } else {
-            Err(EnforceError::NotStarted)
-        }
-    }
-}
-
-struct FailingStartFirewall;
-
-impl FirewallFilter for FailingStartFirewall {
-    fn start(&mut self) -> antiwire_enforce::Result<()> {
-        Err(EnforceError::InvalidOp(
-            "injected firewall start failure".into(),
-        ))
-    }
-
-    fn stop(&mut self) -> antiwire_enforce::Result<()> {
-        Ok(())
-    }
-
-    fn is_enforcing(&self) -> bool {
-        false
-    }
-
-    fn apply(&mut self, _op: &EnforcementOp) -> antiwire_enforce::Result<()> {
-        Err(EnforceError::NotStarted)
-    }
-}
-
 fn test_runtime() -> (tempfile::TempDir, AntiwireRuntime) {
     let dir = tempdir().expect("tempdir");
-    let enforce = EnforcementClient::with_filter(TestFirewall::default()).expect("firewall worker");
+    let enforce = EnforcementClient::with_filter(FakeFirewall::default()).expect("firewall worker");
     let runtime =
         AntiwireRuntime::bootstrap_with_enforcement(dir.path(), enforce).expect("bootstrap");
     (dir, runtime)
@@ -108,7 +57,12 @@ async fn start_is_single_use() {
 #[tokio::test]
 async fn failed_start_rolls_back_and_cannot_be_retried() {
     let dir = tempdir().expect("tempdir");
-    let enforce = EnforcementClient::with_filter(FailingStartFirewall).expect("firewall worker");
+    let enforce = EnforcementClient::with_filter(FakeFirewall::on_start(|| {
+        Err(EnforceError::InvalidOp(
+            "injected firewall start failure".into(),
+        ))
+    }))
+    .expect("firewall worker");
     let runtime =
         AntiwireRuntime::bootstrap_with_enforcement(dir.path(), enforce).expect("bootstrap");
 
@@ -129,7 +83,7 @@ async fn failed_start_rolls_back_and_cannot_be_retried() {
 #[tokio::test]
 async fn the_ipc_server_is_built_from_the_runtime() {
     let dir = tempdir().expect("tempdir");
-    let enforce = EnforcementClient::with_filter(TestFirewall::default()).expect("firewall worker");
+    let enforce = EnforcementClient::with_filter(FakeFirewall::default()).expect("firewall worker");
     let runtime =
         AntiwireRuntime::bootstrap_with_enforcement(dir.path(), enforce).expect("bootstrap");
     let endpoint = IpcEndpoint::platform_default();

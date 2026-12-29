@@ -1,6 +1,6 @@
 [package]
 name = "antiwire-enforce"
-description = "Host firewall enforcement via firew-rs, mapping antiwire-policy ops to kernel rules"
+description = "Host firewall enforcement via firew-rs, mapping antiwire-policy rules to kernel rules"
 version.workspace = true
 publish.workspace = true
 edition.workspace = true

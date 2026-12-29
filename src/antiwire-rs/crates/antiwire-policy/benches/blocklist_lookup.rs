@@ -199,7 +199,7 @@ const SERVICE_PATH: &str = "C:/Windows/System32/svchost.exe::Dnscache";
 
 fn measure_app_path_lookup() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_rule(RuleSnapshot {
+    engine.upsert_rule(RuleSnapshot {
         id: 1,
         target_type: TargetType::App,
         target: r"c:\program files\antiwire\browser.exe".to_owned(),
@@ -228,7 +228,7 @@ fn measure_app_path_lookup() {
 
 fn measure_typed_ip_lookup() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_rule(RuleSnapshot {
+    engine.upsert_rule(RuleSnapshot {
         id: 1,
         target_type: TargetType::Ip,
         target: "203.0.113.0/24".to_owned(),
@@ -472,13 +472,13 @@ fn measure_policy_paths() {
         verdict,
         direction: RuleDirection::Both,
     };
-    engine.replace_user_rules((0..=1024).map(|id| dns_rule(id, Verdict::Block)), []);
+    engine.replace_user_rules((0..=1024).map(|id| dns_rule(id, Verdict::Block)));
     sample("suffix_dns", || {
         black_box(engine.evaluate_domain(black_box(domain)));
     });
     let started = Instant::now();
     for id in 0..1024 {
-        let _ = engine.upsert_rule(dns_rule(id, Verdict::Allow));
+        engine.upsert_rule(dns_rule(id, Verdict::Allow));
     }
     println!("dns_edits_1024 elapsed={:?}", started.elapsed());
     sample("hosts", || {
@@ -506,7 +506,7 @@ fn measure_policy_paths() {
         .collect();
     let country = CountrySnapshot::new(1, "US", nets, Verdict::Block, RuleDirection::Both);
     let before = ALLOCATION_COUNT.load(Ordering::Relaxed);
-    let (_, elapsed, live, _) = measure_build(|| engine.upsert_country_rule(&country));
+    let ((), elapsed, live, _) = measure_build(|| engine.upsert_rule(country));
     let allocations = ALLOCATION_COUNT.load(Ordering::Relaxed) - before;
     println!("country elapsed={elapsed:?} live={live} allocations={allocations}");
 }

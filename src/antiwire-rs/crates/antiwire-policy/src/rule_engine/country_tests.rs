@@ -5,7 +5,7 @@ use ipnet::IpNet;
 
 use super::*;
 use crate::rule::{CountrySnapshot, RuleSnapshot, TargetType, Verdict};
-use crate::{EnforcementOp, RuleDirection, normalize_rule};
+use crate::{RuleDirection, normalize_rule};
 
 fn nets(list: &[&str]) -> Arc<[IpNet]> {
     list.iter()
@@ -20,7 +20,7 @@ fn country(id: i32, code: &str, list: &[&str]) -> CountrySnapshot {
 #[test]
 fn country_networks_are_evaluated_by_longest_prefix() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_country_rule(&country(1, "KP", &["175.45.176.0/22", "210.52.109.0/24"]));
+    engine.upsert_rule(country(1, "KP", &["175.45.176.0/22", "210.52.109.0/24"]));
 
     assert_eq!(
         engine.evaluate("app.exe", "175.45.176.5", ""),
@@ -36,7 +36,7 @@ fn country_networks_are_evaluated_by_longest_prefix() {
 #[test]
 fn a_country_counts_as_one_rule_not_one_per_network() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_country_rule(&country(
+    engine.upsert_rule(country(
         1,
         "KP",
         &["175.45.176.0/22", "210.52.109.0/24", "77.94.35.0/24"],
@@ -62,7 +62,7 @@ fn a_narrower_user_allow_still_beats_a_country_block() {
     // The whole point of an exception: blocking a country must not make an
     // explicitly allowed host unreachable.
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_country_rule(&country(1, "KP", &["175.45.176.0/22"]));
+    engine.upsert_rule(country(1, "KP", &["175.45.176.0/22"]));
     let allow = normalize_rule(
         TargetType::Ip,
         "175.45.176.5",
@@ -70,7 +70,7 @@ fn a_narrower_user_allow_still_beats_a_country_block() {
         RuleDirection::Outbound,
     )
     .expect("allow rule");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 2, ..allow });
+    engine.upsert_rule(RuleSnapshot { id: 2, ..allow });
 
     assert_eq!(
         engine.evaluate("app.exe", "175.45.176.5", ""),
@@ -85,7 +85,7 @@ fn a_narrower_user_allow_still_beats_a_country_block() {
 #[test]
 fn removing_a_country_leaves_an_overlapping_user_rule_intact() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_country_rule(&country(1, "KP", &["175.45.176.0/22"]));
+    engine.upsert_rule(country(1, "KP", &["175.45.176.0/22"]));
     let user = normalize_rule(
         TargetType::Ip,
         "175.45.176.0/22",
@@ -93,13 +93,9 @@ fn removing_a_country_leaves_an_overlapping_user_rule_intact() {
         RuleDirection::Outbound,
     )
     .expect("user rule");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 2, ..user });
+    engine.upsert_rule(RuleSnapshot { id: 2, ..user });
 
-    let ops = engine.remove_country_rule(1);
-    assert!(
-        ops.iter()
-            .any(|op| matches!(op, EnforcementOp::RemoveCountryBlock { rule_id: 1, .. }))
-    );
+    engine.remove_rule(1);
 
     // The user rule took ownership of that network, so it must survive.
     assert_eq!(
@@ -119,9 +115,9 @@ fn equal_prefix_user_rule_wins_when_country_is_inserted_later() {
         RuleDirection::Outbound,
     )
     .expect("user rule");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 2, ..user });
+    engine.upsert_rule(RuleSnapshot { id: 2, ..user });
 
-    let _ = engine.upsert_country_rule(&country(1, "KP", &["175.45.176.0/22"]));
+    engine.upsert_rule(country(1, "KP", &["175.45.176.0/22"]));
 
     assert_eq!(
         engine.evaluate("app.exe", "175.45.176.5", ""),
@@ -132,7 +128,7 @@ fn equal_prefix_user_rule_wins_when_country_is_inserted_later() {
 #[test]
 fn removing_equal_prefix_user_rule_restores_country_rule() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_country_rule(&country(1, "KP", &["175.45.176.0/22"]));
+    engine.upsert_rule(country(1, "KP", &["175.45.176.0/22"]));
     let user = RuleSnapshot::new(
         2,
         TargetType::Ip,
@@ -140,13 +136,13 @@ fn removing_equal_prefix_user_rule_restores_country_rule() {
         Verdict::Allow,
         RuleDirection::Outbound,
     );
-    let _ = engine.upsert_rule(user.clone());
+    engine.upsert_rule(user);
     assert_eq!(
         engine.evaluate("app.exe", "175.45.176.5", ""),
         Some(Verdict::Allow)
     );
 
-    let _ = engine.remove_rule(&user);
+    engine.remove_rule(2);
 
     assert_eq!(
         engine.evaluate("app.exe", "175.45.176.5", ""),
@@ -157,13 +153,13 @@ fn removing_equal_prefix_user_rule_restores_country_rule() {
 #[test]
 fn reapplying_a_country_drops_networks_that_left_the_list() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_country_rule(&country(1, "KP", &["1.0.0.0/24", "2.0.0.0/24"]));
+    engine.upsert_rule(country(1, "KP", &["1.0.0.0/24", "2.0.0.0/24"]));
     assert_eq!(
         engine.evaluate("app.exe", "2.0.0.1", ""),
         Some(Verdict::Block)
     );
 
-    let _ = engine.upsert_country_rule(&country(1, "KP", &["1.0.0.0/24"]));
+    engine.upsert_rule(country(1, "KP", &["1.0.0.0/24"]));
     assert_eq!(engine.evaluate("app.exe", "2.0.0.1", ""), None);
     assert_eq!(
         engine.evaluate("app.exe", "1.0.0.1", ""),
@@ -174,7 +170,7 @@ fn reapplying_a_country_drops_networks_that_left_the_list() {
 #[test]
 fn clearing_user_rules_clears_country_state() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_country_rule(&country(1, "KP", &["1.0.0.0/24"]));
+    engine.upsert_rule(country(1, "KP", &["1.0.0.0/24"]));
     engine.clear_user_rules();
 
     assert_eq!(engine.rule_count(), 0);
@@ -182,9 +178,20 @@ fn clearing_user_rules_clears_country_state() {
 }
 
 #[test]
-fn removing_an_unknown_country_is_a_no_op() {
+fn a_country_leaves_the_networks_of_the_others_blocked() {
     let mut engine = RuleEngine::new();
-    assert_eq!(engine.remove_country_rule(404), []);
+    engine.upsert_rule(country(1, "KP", &["1.0.0.0/24"]));
+    engine.upsert_rule(country(2, "ZZ", &["2.0.0.0/24"]));
+
+    engine.remove_rule(404);
+    engine.remove_rule(1);
+
+    assert_eq!(engine.rule_count(), 1);
+    assert_eq!(engine.evaluate("app.exe", "1.0.0.1", ""), None);
+    assert_eq!(
+        engine.evaluate("app.exe", "2.0.0.1", ""),
+        Some(Verdict::Block)
+    );
 }
 
 #[test]
@@ -261,7 +268,7 @@ fn dns_allow_rule_bypasses_boot_gate() {
         RuleDirection::Outbound,
     )
     .expect("dns allow");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 1, ..allow });
+    engine.upsert_rule(RuleSnapshot { id: 1, ..allow });
 
     assert_eq!(engine.evaluate_domain("keep.example"), Some(Verdict::Allow));
     assert_eq!(
@@ -276,7 +283,7 @@ fn dns_allow_rule_bypasses_boot_gate() {
 #[test]
 fn an_address_or_country_block_overrides_an_app_or_domain_allow() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_country_rule(&country(1, "KP", &["175.45.176.0/22"]));
+    engine.upsert_rule(country(1, "KP", &["175.45.176.0/22"]));
     let app = normalize_rule(
         TargetType::App,
         r"C:\Apps\allowed.exe",
@@ -284,7 +291,7 @@ fn an_address_or_country_block_overrides_an_app_or_domain_allow() {
         RuleDirection::Outbound,
     )
     .expect("app rule");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 2, ..app });
+    engine.upsert_rule(RuleSnapshot { id: 2, ..app });
     let domain = normalize_rule(
         TargetType::Dns,
         "allowed.example",
@@ -292,7 +299,7 @@ fn an_address_or_country_block_overrides_an_app_or_domain_allow() {
         RuleDirection::Outbound,
     )
     .expect("domain rule");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 3, ..domain });
+    engine.upsert_rule(RuleSnapshot { id: 3, ..domain });
     let blocked_ip = normalize_rule(
         TargetType::Ip,
         "203.0.113.9",
@@ -300,7 +307,7 @@ fn an_address_or_country_block_overrides_an_app_or_domain_allow() {
         RuleDirection::Outbound,
     )
     .expect("ip rule");
-    let _ = engine.upsert_rule(RuleSnapshot {
+    engine.upsert_rule(RuleSnapshot {
         id: 4,
         ..blocked_ip
     });

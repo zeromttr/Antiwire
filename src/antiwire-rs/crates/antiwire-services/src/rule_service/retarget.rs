@@ -3,7 +3,6 @@
 use antiwire_policy::Verdict;
 use antiwire_store::FirewallRule;
 
-use super::change::RuleChange;
 use super::classify::rule_snapshot;
 use super::error::{Result, RuleServiceError};
 use super::service::{ChangeGuard, RuleService};
@@ -153,11 +152,15 @@ fn move_app_rule(
         return Ok(false);
     }
     moved.target_value.clone_from(&snapshot.target);
-    RuleChange::run(guard, |change| {
-        change.update_row(rule, &moved)?;
-        if in_effect {
-            change.upsert_rule(snapshot)?;
-        }
-        Ok(true)
-    })
+    let store = &guard.service.store;
+    store.update_rule(&moved)?;
+    if in_effect {
+        guard.put_in_effect(snapshot).map_err(|error| {
+            let undone = store
+                .update_rule(rule)
+                .map_err(|failure| format!("rule {} was not saved back: {failure}", rule.id));
+            guard.failed(error, undone)
+        })?;
+    }
+    Ok(true)
 }

@@ -21,11 +21,11 @@ pub enum RuleServiceError {
     Enforce(#[from] EnforceError),
     /// The change failed and part of it could not be undone, so the saved
     /// rules, the policy engine, and the firewall may disagree.
-    #[error("{cause}; it could not be fully undone: {}", .unrestored.join("; "))]
+    #[error("{cause}; it could not be fully undone: {unrestored}")]
     Inconsistent {
         cause: Box<RuleServiceError>,
-        /// What was left changed, one entry per step that could not be undone.
-        unrestored: Vec<String>,
+        /// What was left changed.
+        unrestored: String,
     },
     /// Several independent changes failed.
     #[error("{}", join(.0))]
