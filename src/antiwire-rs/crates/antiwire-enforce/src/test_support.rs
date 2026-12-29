@@ -1,13 +1,57 @@
-//! Scriptable firewall for worker, service and runtime tests.
+//! Firewalls for tests: a scriptable one for worker, service and runtime tests, and the
+//! host's own for live tests.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use antiwire_policy::UserRule;
 #[cfg(test)]
 use antiwire_policy::{CountrySnapshot, RuleDirection, RuleSnapshot, TargetType, Verdict};
 
-use crate::{DohBlock, EnforceError, FirewallFilter, Result};
+use crate::firew::{self, FirewFilter};
+use crate::{DohBlock, EnforceError, EnforcementClient, FirewallFilter, Result, packet_filter};
+
+/// A prefix that names the rules of one test. No other test has it, and no daemon: a daemon
+/// removes every rule its prefix names when it stops, and so does a test.
+pub(crate) fn rule_prefix() -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    format!(
+        "antiwire-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// This host's own firewall, with the rules of one test apart from those of an installed
+/// daemon and of every other test.
+pub struct HostFirewall {
+    prefix: String,
+}
+
+impl HostFirewall {
+    #[must_use]
+    pub fn isolated() -> Self {
+        Self {
+            prefix: rule_prefix(),
+        }
+    }
+
+    /// The client of a daemon with the data directory `data_dir`, not started yet. See
+    /// [`EnforcementClient::try_new`].
+    pub fn client(&self, data_dir: &Path) -> Result<EnforcementClient> {
+        EnforcementClient::with_filter(FirewFilter::new(
+            &self.prefix,
+            packet_filter::on_host(data_dir),
+        ))
+    }
+
+    /// Cleans up after a daemon that died. See [`crate::purge_ephemeral_rules`].
+    pub fn purge_ephemeral_rules(&self, data_dir: &Path) -> Result<()> {
+        firew::purge_rules(&self.prefix, data_dir, false)
+    }
+}
 
 /// A firewall that holds its rules in memory. A test keeps a clone to see what is enforced
 /// and to script failures.

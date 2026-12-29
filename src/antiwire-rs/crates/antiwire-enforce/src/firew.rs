@@ -11,10 +11,12 @@ use crate::country::BackendCaps;
 use crate::filter::{DohBlock, FirewallFilter};
 use crate::mapping::{DOH_KEY_PREFIX, native_rules};
 use crate::packet_filter::{self, PacketFilter};
-use crate::{EnforceError, MANAGER_PREFIX, Result};
+use crate::{EnforceError, Result};
 
 /// [`FirewallFilter`] backed by [`firew_rs::Firewall`] on all supported platforms.
 pub(crate) struct FirewFilter {
+    /// Names its rules. It never sees or removes one with another prefix.
+    prefix: String,
     firewall: Option<Firewall>,
     /// Kept running for as long as `firewall` is open, and longer for rules left installed.
     packet_filter: Box<dyn PacketFilter>,
@@ -36,8 +38,9 @@ pub(crate) struct FirewFilter {
 
 impl FirewFilter {
     #[must_use]
-    pub(crate) fn new(packet_filter: Box<dyn PacketFilter>) -> Self {
+    pub(crate) fn new(prefix: &str, packet_filter: Box<dyn PacketFilter>) -> Self {
         Self {
+            prefix: prefix.to_owned(),
             firewall: None,
             packet_filter,
             installed: HashMap::new(),
@@ -278,11 +281,12 @@ fn remove_resolver_dependent_rules(firewall: &mut Firewall) -> Result<()> {
 /// rules in the firewall policy either way, so it never needs memory mode.
 #[cfg(windows)]
 fn open_backend(
+    prefix: &str,
     keep_rules_offline: bool,
 ) -> std::result::Result<(Firewall, bool), firew_rs::Error> {
     use firew_rs::BackendPreference;
 
-    let builder = Firewall::builder().name_prefix(MANAGER_PREFIX);
+    let builder = Firewall::builder().name_prefix(prefix);
     match builder
         .clone()
         .prefer_backend(BackendPreference::InetFw)
@@ -306,11 +310,12 @@ fn open_backend(
 /// process ends, which they never do here. See the Windows version.
 #[cfg(not(windows))]
 fn open_backend(
+    prefix: &str,
     keep_rules_offline: bool,
 ) -> std::result::Result<(Firewall, bool), firew_rs::Error> {
     let _ = keep_rules_offline;
     let firewall = Firewall::builder()
-        .name_prefix(MANAGER_PREFIX)
+        .name_prefix(prefix)
         .memory_mode(false)
         .build()?;
     Ok((firewall, false))
@@ -327,7 +332,7 @@ impl FirewallFilter for FirewFilter {
         }
 
         self.packet_filter.hold()?;
-        match open_backend(keep_rules_offline) {
+        match open_backend(&self.prefix, keep_rules_offline) {
             Ok((firewall, rules_end_with_process)) => {
                 self.rules_end_with_process = rules_end_with_process;
                 // The override exists so live tests can exercise the multi-part
@@ -522,17 +527,18 @@ fn is_installed_as(installed: &Rule, wanted: &Rule) -> bool {
         && installed.address_set_mode() == wanted.address_set_mode()
 }
 
-/// Clean up after a stopped daemon, whose data directory is `data_dir`.
+/// Clean up after a stopped daemon, whose rules `prefix` names and whose data directory is
+/// `data_dir`.
 ///
 /// The firewall opens only while the packet filter runs, and the daemon may have been the last
 /// to need it.
-pub(crate) fn purge_rules(data_dir: &Path, keep_offline: bool) -> Result<()> {
+pub(crate) fn purge_rules(prefix: &str, data_dir: &Path, keep_offline: bool) -> Result<()> {
     let mut packet_filter = packet_filter::on_host(data_dir);
     if let Err(error) = packet_filter.hold() {
         // Another program may keep it running, so the cleanup can still work.
         tracing::warn!(%error, "packet filter not held for the firewall cleanup");
     }
-    let purged = purge_installed(keep_offline);
+    let purged = purge_installed(prefix, keep_offline);
     if keep_offline {
         packet_filter.leave_running();
         return purged;
@@ -541,9 +547,9 @@ pub(crate) fn purge_rules(data_dir: &Path, keep_offline: bool) -> Result<()> {
 }
 
 /// Closes the backend even on failure.
-fn purge_installed(keep_offline: bool) -> Result<()> {
+fn purge_installed(prefix: &str, keep_offline: bool) -> Result<()> {
     let mut firewall = Firewall::builder()
-        .name_prefix(MANAGER_PREFIX)
+        .name_prefix(prefix)
         .memory_mode(false)
         .build()?;
     let removed = if keep_offline {
@@ -565,12 +571,15 @@ mod tests {
     #[cfg(not(windows))]
     use super::shutdown_tests::NativeRules;
     use super::*;
-    use crate::test_support::{blocked_app, blocked_country, blocked_ip};
+    use crate::test_support::{blocked_app, blocked_country, blocked_ip, rule_prefix};
     use firew_rs::{Action, Direction};
     use std::sync::{Arc, Mutex};
 
     fn unopened_filter() -> FirewFilter {
-        FirewFilter::new(packet_filter::on_host(&std::env::temp_dir()))
+        FirewFilter::new(
+            &rule_prefix(),
+            packet_filter::on_host(&std::env::temp_dir()),
+        )
     }
 
     /// Notes what is asked of it. `hold` fails, so no test that starts the filter with it opens
@@ -607,7 +616,7 @@ mod tests {
     #[test]
     fn the_packet_filter_runs_from_before_the_firewall_opens_until_its_rules_are_gone() {
         let packet_filter = PacketFilterCalls::default();
-        let mut filter = FirewFilter::new(Box::new(packet_filter.clone()));
+        let mut filter = FirewFilter::new(&rule_prefix(), Box::new(packet_filter.clone()));
 
         filter
             .start()

@@ -46,7 +46,7 @@ pub use worker::{EnforcementClient, RejectedRule};
 ///
 /// Returns an error when the firewall backend cannot be opened or a removal fails.
 pub fn purge_ephemeral_rules(data_dir: &Path) -> Result<()> {
-    firew::purge_rules(data_dir, false)
+    firew::purge_rules(MANAGER_PREFIX, data_dir, false)
 }
 
 /// Removes only the firewall rules a dead daemon left that must not outlive
@@ -58,7 +58,7 @@ pub fn purge_ephemeral_rules(data_dir: &Path) -> Result<()> {
 ///
 /// Returns an error when the firewall backend cannot be opened or a removal fails.
 pub fn purge_resolver_dependent_rules(data_dir: &Path) -> Result<()> {
-    firew::purge_rules(data_dir, true)
+    firew::purge_rules(MANAGER_PREFIX, data_dir, true)
 }
 
 #[cfg(any(test, feature = "test-support"))]

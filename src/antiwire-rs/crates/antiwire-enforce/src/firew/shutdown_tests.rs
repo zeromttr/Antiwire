@@ -1,8 +1,6 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use super::*;
 use crate::EnforcementClient;
-use crate::test_support::blocked_ip;
+use crate::test_support::{blocked_ip, rule_prefix};
 use firew_rs::RuleFilter;
 
 /// Uses its own native namespace and removes it even if an assertion panics.
@@ -17,12 +15,7 @@ pub(super) struct NativeRules {
 
 impl NativeRules {
     pub(super) fn seed() -> (Self, FirewFilter) {
-        static NEXT_NAMESPACE: AtomicUsize = AtomicUsize::new(0);
-        let prefix = format!(
-            "antiwire-stop-test-{}-{}",
-            std::process::id(),
-            NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed)
-        );
+        let prefix = rule_prefix();
         let open = || {
             Firewall::builder()
                 .name_prefix(&prefix)
@@ -38,7 +31,7 @@ impl NativeRules {
             _packet_filter: packet_filter,
             data_dir,
         };
-        let mut filter = FirewFilter::new(packet_filter::on_host(rules.data_dir.path()));
+        let mut filter = FirewFilter::new(&prefix, packet_filter::on_host(rules.data_dir.path()));
         filter.firewall = Some(open());
         filter
             .remove_all_managed()
@@ -114,7 +107,10 @@ fn assert_cleanup_failure(result: Result<()>) {
 
 #[test]
 fn stopping_an_inactive_filter_is_idempotent() {
-    let mut filter = FirewFilter::new(packet_filter::on_host(&std::env::temp_dir()));
+    let mut filter = FirewFilter::new(
+        &rule_prefix(),
+        packet_filter::on_host(&std::env::temp_dir()),
+    );
     filter
         .close(|_| panic!("an inactive filter has nothing to clean up"))
         .expect("already closed");

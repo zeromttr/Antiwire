@@ -34,4 +34,5 @@ netmetrics = { workspace = true }
 netmetrics = { workspace = true }
 
 [dev-dependencies]
+antiwire-enforce = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
