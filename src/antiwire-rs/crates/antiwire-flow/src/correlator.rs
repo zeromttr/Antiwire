@@ -9,23 +9,24 @@
 //! and resolver socket owners back to the original caller.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use netmetrics_core::DnsQueryEvent;
 use parking_lot::Mutex;
-use time::OffsetDateTime;
-
-use crate::timestamps::unix_ms;
 
 const DEFAULT_CAPACITY: usize = 4096;
-const DEFAULT_CORRELATION_WINDOW_MS: u64 = 5000;
-const CLOCK_SKEW_TOLERANCE_MS: u64 = 1000;
+const DEFAULT_CORRELATION_WINDOW: Duration = Duration::from_secs(5);
+/// How long after a block an event of its query can be. The query completes only
+/// once the block has answered it, and a source that cannot say when an event
+/// happened gives the time it read it.
+const EVENT_AFTER_BLOCK_TOLERANCE: Duration = Duration::from_secs(1);
 /// The nearest recorded request must be this close to the blocked query for a
 /// multi-caller tie-break to be trusted: a block is emitted as the query
 /// reaches the local resolver, so its causing request is nearly simultaneous.
-const CLOSEST_MATCH_WINDOW_MS: u64 = 1_500;
+const CLOSEST_MATCH_WINDOW: Duration = Duration::from_millis(1_500);
 /// The nearest caller must beat the next distinct caller by this margin.
 /// Near-simultaneous callers stay ambiguous rather than being guessed.
-const CLOSEST_MATCH_MARGIN_MS: u64 = 750;
+const CLOSEST_MATCH_MARGIN: Duration = Duration::from_millis(750);
 
 #[derive(Clone, Debug)]
 struct QueryEntry {
@@ -37,7 +38,7 @@ struct QueryEntry {
     activity_id: Option<[u8; 16]>,
     /// Payload query identifier (e.g. `QueryBlob`) for the same transaction.
     query_blob: Option<u64>,
-    timestamp_ms: u64,
+    at: Instant,
 }
 
 /// Identifies the ETW transaction a query event belongs to.
@@ -82,20 +83,20 @@ struct MergedQuery {
     /// Requesting PID that merely repeats the event's logging PID.
     fallback_requesting_pid: Option<u32>,
     /// Smallest distance between any event of this transaction and the target.
-    nearest_ms: Option<u64>,
+    nearest: Option<Duration>,
 }
 
 impl MergedQuery {
-    fn new(key: Option<CorrelationKey>, entry: &QueryEntry, target_ms: u64) -> Self {
+    fn new(key: Option<CorrelationKey>, entry: &QueryEntry, target: Instant) -> Self {
         let mut merged = Self {
             key,
             resolver_pid: None,
             logging_pid: None,
             explicit_requesting_pid: None,
             fallback_requesting_pid: None,
-            nearest_ms: None,
+            nearest: None,
         };
-        merged.merge(entry, target_ms);
+        merged.merge(entry, target);
         merged
     }
 
@@ -103,7 +104,7 @@ impl MergedQuery {
     ///
     /// The first observed value of each field wins, so callers that iterate
     /// newest-first keep the freshest evidence for every field.
-    fn merge(&mut self, entry: &QueryEntry, target_ms: u64) {
+    fn merge(&mut self, entry: &QueryEntry, target: Instant) {
         self.resolver_pid = self.resolver_pid.or(entry.resolver_pid);
         self.logging_pid = self.logging_pid.or(entry.logging_pid);
         if let Some(pid) = entry.requesting_pid {
@@ -113,8 +114,10 @@ impl MergedQuery {
                 self.explicit_requesting_pid.get_or_insert(pid);
             }
         }
-        let diff = entry.timestamp_ms.abs_diff(target_ms);
-        self.nearest_ms = Some(self.nearest_ms.map_or(diff, |current| current.min(diff)));
+        let diff = target
+            .saturating_duration_since(entry.at)
+            .max(entry.at.saturating_duration_since(target));
+        self.nearest = Some(self.nearest.map_or(diff, |current| current.min(diff)));
     }
 
     /// The caller, preferring an explicit `ClientPID` over a header-derived PID.
@@ -152,22 +155,22 @@ pub(crate) enum DnsAttributionStatus {
 pub struct DnsQueryCorrelator {
     entries: Mutex<VecDeque<QueryEntry>>,
     capacity: usize,
-    window_ms: u64,
+    window: Duration,
 }
 
 impl Default for DnsQueryCorrelator {
     fn default() -> Self {
-        Self::new(DEFAULT_CAPACITY, DEFAULT_CORRELATION_WINDOW_MS)
+        Self::new(DEFAULT_CAPACITY, DEFAULT_CORRELATION_WINDOW)
     }
 }
 
 impl DnsQueryCorrelator {
     #[must_use]
-    pub(crate) fn new(capacity: usize, window_ms: u64) -> Self {
+    pub(crate) fn new(capacity: usize, window: Duration) -> Self {
         Self {
             entries: Mutex::new(VecDeque::with_capacity(capacity.min(DEFAULT_CAPACITY))),
             capacity: capacity.max(16),
-            window_ms: window_ms.max(500),
+            window: window.max(Duration::from_millis(500)),
         }
     }
 
@@ -185,25 +188,28 @@ impl DnsQueryCorrelator {
             resolver_pid: event.caller.resolver_pid,
             activity_id: event.correlation.activity_id,
             query_blob: event.correlation.query_blob,
-            timestamp_ms: event.timestamp.unix_ms,
+            at: event.timestamp.at,
         };
 
         let mut lock = self.entries.lock();
         if lock.len() >= self.capacity {
             lock.pop_front();
         }
-        // Kept in timestamp order so a correlation can search to its window.
+        // Kept in time order so a correlation can search to its window.
         // Events arrive almost in order, so this is nearly always the back.
-        let at = lock.partition_point(|queued| queued.timestamp_ms <= entry.timestamp_ms);
-        lock.insert(at, entry);
+        let index = lock.partition_point(|queued| queued.at <= entry.at);
+        lock.insert(index, entry);
     }
 
-    /// Correlates a blocked DNS domain and socket-owner PID with recorded ETW queries.
+    /// Correlates a DNS domain blocked at `target` and its socket-owner PID with
+    /// recorded ETW queries: those up to the window before the block, and after it
+    /// only within [`EVENT_AFTER_BLOCK_TOLERANCE`], since a query cannot cause a
+    /// block sent before it.
     pub(crate) fn correlate(
         &self,
         domain: &str,
         socket_pid: u32,
-        event_time: Option<OffsetDateTime>,
+        target: Instant,
     ) -> DnsCorrelationResult {
         let normalized = normalize_domain(domain);
         if normalized.is_empty() {
@@ -215,31 +221,30 @@ impl DnsQueryCorrelator {
             };
         }
 
-        let target_ms = event_time.map_or_else(|| unix_ms(OffsetDateTime::now_utc()), unix_ms);
-
         let lock = self.entries.lock();
 
         // Fold events that share a correlation identity into one transaction, so
         // a request/response pair reported through different caller roles cannot
         // look like two callers. Events without an id stay independent.
-        let earliest = target_ms.saturating_sub(self.window_ms);
-        let latest = target_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS);
-        let start = lock.partition_point(|entry| entry.timestamp_ms < earliest);
-        let end = lock.partition_point(|entry| entry.timestamp_ms <= latest);
+        let start =
+            lock.partition_point(|entry| target.saturating_duration_since(entry.at) > self.window);
+        let end = lock.partition_point(|entry| {
+            entry.at.saturating_duration_since(target) <= EVENT_AFTER_BLOCK_TOLERANCE
+        });
         let mut merged: Vec<MergedQuery> = Vec::new();
         for entry in lock.range(start..end).rev() {
-            if !entry_matches(entry, &normalized, target_ms, self.window_ms) {
+            if entry.normalized_name != normalized {
                 continue;
             }
             match entry.correlation_key() {
                 Some(key) => {
                     if let Some(existing) = merged.iter_mut().find(|query| query.key == Some(key)) {
-                        existing.merge(entry, target_ms);
+                        existing.merge(entry, target);
                     } else {
-                        merged.push(MergedQuery::new(Some(key), entry, target_ms));
+                        merged.push(MergedQuery::new(Some(key), entry, target));
                     }
                 }
-                None => merged.push(MergedQuery::new(None, entry, target_ms)),
+                None => merged.push(MergedQuery::new(None, entry, target)),
             }
         }
 
@@ -300,12 +305,12 @@ impl DnsQueryCorrelator {
 /// evidence stays ambiguous.
 fn resolve_caller_only(merged: &[MergedQuery]) -> DnsCorrelationResult {
     let mut first_resolver_pid = None;
-    let mut per_pid: Vec<(u32, u64)> = Vec::new();
+    let mut per_pid: Vec<(u32, Duration)> = Vec::new();
     for query in merged {
         if first_resolver_pid.is_none() {
             first_resolver_pid = query.resolver_pid;
         }
-        let (Some(pid), Some(diff)) = (query.requesting_pid(), query.nearest_ms) else {
+        let (Some(pid), Some(diff)) = (query.requesting_pid(), query.nearest) else {
             continue;
         };
         match per_pid.iter_mut().find(|(existing, _)| *existing == pid) {
@@ -334,8 +339,8 @@ fn resolve_caller_only(merged: &[MergedQuery]) -> DnsCorrelationResult {
 
     let (nearest_pid, nearest_diff) = per_pid[0];
     let runner_up_diff = per_pid[1].1;
-    if nearest_diff <= CLOSEST_MATCH_WINDOW_MS
-        && runner_up_diff.saturating_sub(nearest_diff) >= CLOSEST_MATCH_MARGIN_MS
+    if nearest_diff <= CLOSEST_MATCH_WINDOW
+        && runner_up_diff.saturating_sub(nearest_diff) >= CLOSEST_MATCH_MARGIN
     {
         DnsCorrelationResult {
             requesting_pid: Some(nearest_pid),
@@ -350,20 +355,6 @@ fn resolve_caller_only(merged: &[MergedQuery]) -> DnsCorrelationResult {
             ambiguous: true,
             status: DnsAttributionStatus::Ambiguous,
         }
-    }
-}
-
-/// Whether a recorded query matches the target domain inside the correlation
-/// window: up to `window_ms` before the target, and after it only within the
-/// clock-skew tolerance, since a query cannot cause a block sent before it.
-fn entry_matches(entry: &QueryEntry, normalized: &str, target_ms: u64, window_ms: u64) -> bool {
-    if entry.normalized_name != normalized {
-        return false;
-    }
-    if entry.timestamp_ms <= target_ms {
-        target_ms - entry.timestamp_ms <= window_ms
-    } else {
-        entry.timestamp_ms - target_ms <= CLOCK_SKEW_TOLERANCE_MS
     }
 }
 
@@ -447,9 +438,8 @@ fn normalize_domain(domain: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_support::query_event;
-    use crate::timestamps::from_unix_ms;
-    use netmetrics_core::DnsCorrelationId;
     use netmetrics_core::test_support::moment;
+    use netmetrics_core::{DnsCorrelationId, Timestamp};
 
     #[test]
     fn single_query_correlates_to_requesting_pid() {
@@ -466,11 +456,7 @@ mod tests {
         ));
 
         // Query arrives from socket owned by Dnscache (pid 1000)
-        let result = correlator.correlate(
-            "malicious.example.com.",
-            1000,
-            Some(from_unix_ms(now_ms).unwrap()),
-        );
+        let result = correlator.correlate("malicious.example.com.", 1000, moment(now_ms).at);
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, Some(1000));
@@ -503,7 +489,7 @@ mod tests {
         ));
 
         // Correlate with socket owner 1000
-        let result = correlator.correlate("example.com", 1000, Some(from_unix_ms(now_ms).unwrap()));
+        let result = correlator.correlate("example.com", 1000, moment(now_ms).at);
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, Some(1000));
@@ -524,7 +510,7 @@ mod tests {
             moment(now_ms),
         ));
 
-        let result = correlator.correlate("example.com", 1000, Some(from_unix_ms(now_ms).unwrap()));
+        let result = correlator.correlate("example.com", 1000, moment(now_ms).at);
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, Some(1000));
@@ -545,7 +531,7 @@ mod tests {
             moment(now_ms),
         ));
 
-        let result = correlator.correlate("example.com", 4242, Some(from_unix_ms(now_ms).unwrap()));
+        let result = correlator.correlate("example.com", 4242, moment(now_ms).at);
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, None);
@@ -574,8 +560,7 @@ mod tests {
             moment(now_ms),
         ));
 
-        let result =
-            correlator.correlate("shared.example", 1000, Some(from_unix_ms(now_ms).unwrap()));
+        let result = correlator.correlate("shared.example", 1000, moment(now_ms).at);
 
         assert!(result.ambiguous);
         assert_eq!(result.requesting_pid, None);
@@ -584,7 +569,7 @@ mod tests {
 
     #[test]
     fn expired_queries_are_not_correlated() {
-        let correlator = DnsQueryCorrelator::new(100, 2000);
+        let correlator = DnsQueryCorrelator::new(100, Duration::from_secs(2));
         let now_ms = 1_000_000;
 
         correlator.record_query(&query_event(
@@ -597,11 +582,7 @@ mod tests {
         ));
 
         // Block event happens 10 seconds later
-        let result = correlator.correlate(
-            "old.example",
-            1000,
-            Some(from_unix_ms(now_ms + 10_000).unwrap()),
-        );
+        let result = correlator.correlate("old.example", 1000, moment(now_ms + 10_000).at);
 
         assert_eq!(result.requesting_pid, None);
         assert_eq!(result.resolver_pid, Some(1000));
@@ -623,11 +604,7 @@ mod tests {
             moment(1_000_000),
         ));
 
-        let result = correlator.correlate(
-            "shared.example",
-            2000,
-            Some(OffsetDateTime::from_unix_timestamp(1000).unwrap()),
-        );
+        let result = correlator.correlate("shared.example", 2000, moment(1_000_000).at);
 
         assert_eq!(result.requesting_pid, None);
         assert_eq!(result.resolver_pid, Some(2000));
@@ -640,11 +617,7 @@ mod tests {
     fn socket_owner_without_caller_evidence_remains_resolver_only() {
         let correlator = DnsQueryCorrelator::default();
 
-        let result = correlator.correlate(
-            "uncorrelated.example",
-            1000,
-            Some(OffsetDateTime::from_unix_timestamp(1000).unwrap()),
-        );
+        let result = correlator.correlate("uncorrelated.example", 1000, moment(1_000_000).at);
 
         assert_eq!(result.requesting_pid, None);
         assert_eq!(result.resolver_pid, Some(1000));
@@ -690,7 +663,7 @@ mod tests {
                     moment(target_ms - offset),
                 ));
             }
-            let result = correlator.correlate(domain, 0, Some(from_unix_ms(target_ms).unwrap()));
+            let result = correlator.correlate(domain, 0, moment(target_ms).at);
             assert_eq!(result.requesting_pid, expected, "{domain}");
             assert_eq!(result.status, status, "{domain}");
             assert_eq!(result.ambiguous, expected.is_none(), "{domain}");
@@ -728,8 +701,7 @@ mod tests {
             moment(now_ms),
         ));
 
-        let result =
-            correlator.correlate("role.example", 1000, Some(from_unix_ms(now_ms).unwrap()));
+        let result = correlator.correlate("role.example", 1000, moment(now_ms).at);
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, Some(1000));
@@ -757,8 +729,7 @@ mod tests {
             ));
         }
 
-        let result =
-            correlator.correlate("multi.example", 1000, Some(from_unix_ms(now_ms).unwrap()));
+        let result = correlator.correlate("multi.example", 1000, moment(now_ms).at);
 
         assert!(result.ambiguous);
         assert_eq!(result.requesting_pid, None);
@@ -770,12 +741,13 @@ mod tests {
     #[test]
     fn only_events_inside_the_window_count_whatever_order_they_arrive_in() {
         let correlator = DnsQueryCorrelator::default();
-        let target_ms = 1_000_000;
-        let window = DEFAULT_CORRELATION_WINDOW_MS;
-        for (pid, asked_ms) in [
-            (3333, target_ms + CLOCK_SKEW_TOLERANCE_MS + 1),
-            (1111, target_ms - window),
-            (2222, target_ms - window - 1),
+        let first = moment(1_000_000);
+        let target = first.at + DEFAULT_CORRELATION_WINDOW;
+        let too_late = target + EVENT_AFTER_BLOCK_TOLERANCE + Duration::from_millis(1);
+        for (pid, at) in [
+            (3333, too_late),
+            (1111, first.at),
+            (2222, moment(999_999).at),
         ] {
             correlator.record_query(&query_event(
                 "edge.example",
@@ -783,33 +755,31 @@ mod tests {
                 Some(pid),
                 None,
                 DnsCorrelationId::default(),
-                moment(asked_ms),
+                Timestamp { at, ..first },
             ));
         }
-        let timestamps: Vec<_> = correlator
-            .entries
-            .lock()
-            .iter()
-            .map(|entry| entry.timestamp_ms)
-            .collect();
-        assert!(timestamps.is_sorted());
+        assert!(
+            correlator
+                .entries
+                .lock()
+                .iter()
+                .is_sorted_by_key(|entry| entry.at)
+        );
 
-        let result =
-            correlator.correlate("edge.example", 0, Some(from_unix_ms(target_ms).unwrap()));
+        let result = correlator.correlate("edge.example", 0, target);
 
         assert_eq!(result.requesting_pid, Some(1111));
         assert!(!result.ambiguous);
     }
 
     /// A query cannot cause a block sent before it. One stamped after the
-    /// block counts only within the clock-skew tolerance, not the whole
-    /// window, so a process that asks for a blocked name later is never
-    /// given the earlier block.
+    /// block counts only within the tolerance, not the whole window, so a
+    /// process that asks for a blocked name later is never given the earlier
+    /// block.
     #[test]
-    fn a_query_after_the_block_counts_only_within_the_clock_skew() {
-        let target_ms = 1_000_000;
-        let block_time = from_unix_ms(target_ms).unwrap();
-        let caller_at = |asked_ms| {
+    fn a_query_after_the_block_counts_only_within_the_tolerance() {
+        let blocked = moment(1_000_000);
+        let caller_at = |at| {
             let correlator = DnsQueryCorrelator::default();
             correlator.record_query(&query_event(
                 "later.example",
@@ -817,16 +787,17 @@ mod tests {
                 Some(4444),
                 None,
                 DnsCorrelationId::default(),
-                moment(asked_ms),
+                Timestamp { at, ..blocked },
             ));
             correlator
-                .correlate("later.example", 0, Some(block_time))
+                .correlate("later.example", 0, blocked.at)
                 .requesting_pid
         };
 
-        assert_eq!(caller_at(target_ms + CLOCK_SKEW_TOLERANCE_MS), Some(4444));
-        assert_eq!(caller_at(target_ms + CLOCK_SKEW_TOLERANCE_MS + 1), None);
-        assert_eq!(caller_at(target_ms + DEFAULT_CORRELATION_WINDOW_MS), None);
+        let latest = blocked.at + EVENT_AFTER_BLOCK_TOLERANCE;
+        assert_eq!(caller_at(latest), Some(4444));
+        assert_eq!(caller_at(latest + Duration::from_millis(1)), None);
+        assert_eq!(caller_at(blocked.at + DEFAULT_CORRELATION_WINDOW), None);
     }
 
     /// A resolver match that names no caller used to end the search, so a
@@ -852,8 +823,7 @@ mod tests {
             moment(now_ms),
         ));
 
-        let result =
-            correlator.correlate("direct.example", 3000, Some(from_unix_ms(now_ms).unwrap()));
+        let result = correlator.correlate("direct.example", 3000, moment(now_ms).at);
 
         assert_eq!(result.requesting_pid, Some(3000));
         assert_eq!(result.status, DnsAttributionStatus::Correlated);

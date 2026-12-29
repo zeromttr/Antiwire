@@ -27,6 +27,7 @@ use antiwire_tuning::{
 };
 use arc_swap::ArcSwapOption;
 use netmetrics::Ownership;
+use netmetrics_core::time_between;
 use parking_lot::Mutex;
 use time::OffsetDateTime;
 use tracing::warn;
@@ -95,7 +96,8 @@ struct PendingBlock {
     ownership: Ownership,
     blocklist_names: Vec<String>,
     timestamp: OffsetDateTime,
-    /// `timestamp` on the monotonic clock, which the processes it names are found by.
+    /// `timestamp` on the monotonic clock, which its query's event is matched and
+    /// the processes it names are found by.
     at: Instant,
 }
 
@@ -440,8 +442,8 @@ fn is_daemon_executable(daemon_path: Option<&Path>, app_path: &str) -> bool {
 /// What the worker remembers of a caller's blocks of a name.
 #[derive(Clone, Copy, Default)]
 struct RecentBlock {
-    /// The block time of the row last written.
-    recorded: Option<OffsetDateTime>,
+    /// When the block of the row last written was.
+    recorded: Option<Instant>,
     /// When a block last notified the user.
     notified: Option<Instant>,
 }
@@ -470,7 +472,7 @@ impl RecentLru {
     /// of two queries sent together, one can wait out the reconciliation delay.
     /// A repeat does not move the remembered time, so an application that asks
     /// without pause still gets a row for every window.
-    fn repeats_recorded(&mut self, key: &DnsBlockKey, at: OffsetDateTime) -> bool {
+    fn repeats_recorded(&mut self, key: &DnsBlockKey, at: Instant) -> bool {
         if key.pid == 0 {
             return false;
         }
@@ -478,7 +480,7 @@ impl RecentLru {
         let recent = self.map.peek(key).copied().unwrap_or_default();
         if recent
             .recorded
-            .is_some_and(|recorded| (at - recorded).unsigned_abs() < window)
+            .is_some_and(|recorded| time_between(at, recorded) < window)
         {
             return true;
         }

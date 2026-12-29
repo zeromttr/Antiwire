@@ -8,9 +8,8 @@ use netmetrics_core::Timestamp;
 /// Receives blocked-query notifications after policy evaluation.
 pub trait DnsBlockSink: Send + Sync {
     /// Records a blocked query of `domain` made at `timestamp`, which is `at` on
-    /// the monotonic clock. The record is dated by the first, and which process
-    /// had a PID then is found by the second, which stays right when the system
-    /// clock is set.
+    /// the monotonic clock. The record is dated by the first, and who asked is
+    /// found by the second, which stays right when the system clock is set.
     ///
     /// `ownership` is the owner of the client's socket. `blocklist_names` are
     /// the catalog ids that matched; empty for DNS rules and the fail-closed

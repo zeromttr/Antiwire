@@ -45,6 +45,7 @@ use crate::test_support;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_store::ConnectionLogQuery;
 use antiwire_store::test_support::tempdir;
+use netmetrics_core::test_support::moment;
 use netmetrics_core::{DnsCorrelationId, DnsQueryEvent, ProcessIdentity, ProcessInfo, Timestamp};
 use serde_json::Value;
 
@@ -252,6 +253,35 @@ fn a_program_started_before_the_system_clock_was_set_back_is_still_named() {
                 "set by {set_by_ms} ms, sent by the resolver: {sent_by_the_resolver}"
             );
         }
+    }
+}
+
+/// The time service can set the system clock between a lookup and its block,
+/// or before the lookup's event is read. Their times were compared by that
+/// clock, so a block then went to the resolver, or to no one.
+#[test]
+fn a_system_clock_set_between_a_query_and_its_block_does_not_part_them() {
+    for set_by in [time::Duration::seconds(-20), time::Duration::seconds(20)] {
+        let (_dir, store) = test_support::fixture();
+        let correlator = Arc::new(DnsQueryCorrelator::default());
+        let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
+        seed_system_resolver(&app_resolver);
+        let caller = 71_708;
+        app_resolver
+            .processes()
+            .started(caller, r"C:\apps\caller.exe", "caller.exe", 0);
+
+        let asked = Timestamp::now();
+        correlator.record_query(&query_event("github.com", None, caller, asked));
+        recorder.record_blocked_query(
+            "github.com",
+            Ownership::Resolved(NO_SUCH_PID),
+            &[],
+            OffsetDateTime::now_utc() + set_by,
+            asked.at + Duration::from_millis(5),
+        );
+
+        assert_eq!(wait_for_persisted_app(&store).0, "caller.exe", "{set_by}");
     }
 }
 
@@ -1457,7 +1487,7 @@ async fn records_blocked_dns_query_in_connection_logs() {
 fn correlates_blocked_dns_to_etw_caller() {
     let correlator = Arc::new(DnsQueryCorrelator::default());
 
-    let (now, blocked_at) = (Timestamp::now(), OffsetDateTime::now_utc());
+    let now = Timestamp::now();
 
     // ETW event: ClientPID = 5555, Dnscache PID = 1000
     correlator.record_query(&test_support::query_event(
@@ -1469,7 +1499,7 @@ fn correlates_blocked_dns_to_etw_caller() {
         now,
     ));
 
-    let correlation = correlator.correlate("malware.test", 1000, Some(blocked_at));
+    let correlation = correlator.correlate("malware.test", 1000, now.at);
     assert_eq!(correlation.requesting_pid, Some(5555));
     assert_eq!(correlation.resolver_pid, Some(1000));
     assert!(!correlation.ambiguous);
@@ -1477,9 +1507,8 @@ fn correlates_blocked_dns_to_etw_caller() {
 
 #[test]
 fn distinct_callers_for_same_domain_dedup_separately() {
-    let correlator = DnsQueryCorrelator::new(100, 1000);
-    let now = OffsetDateTime::now_utc();
-    let later = now + Duration::from_millis(2_500);
+    let correlator = DnsQueryCorrelator::new(100, Duration::from_secs(1));
+    let (now, later) = (moment(0), moment(2_500));
 
     correlator.record_query(&test_support::query_event(
         "blocked.test",
@@ -1487,7 +1516,7 @@ fn distinct_callers_for_same_domain_dedup_separately() {
         Some(1111),
         Some(1000),
         DnsCorrelationId::default(),
-        timestamp_of(unix_ms(now)),
+        now,
     ));
 
     correlator.record_query(&test_support::query_event(
@@ -1496,11 +1525,11 @@ fn distinct_callers_for_same_domain_dedup_separately() {
         Some(2222),
         Some(1000),
         DnsCorrelationId::default(),
-        timestamp_of(unix_ms(later)),
+        later,
     ));
 
-    let corr1 = correlator.correlate("blocked.test", 1000, Some(now));
-    let corr2 = correlator.correlate("blocked.test", 1000, Some(later));
+    let corr1 = correlator.correlate("blocked.test", 1000, now.at);
+    let corr2 = correlator.correlate("blocked.test", 1000, later.at);
 
     let pid1 = corr1.requesting_pid.unwrap_or(1000);
     let pid2 = corr2.requesting_pid.unwrap_or(1000);
@@ -1541,13 +1570,14 @@ fn recorded_key(pid: u32, domain: &str) -> DnsBlockKey {
 #[test]
 fn a_block_near_a_recorded_one_repeats_it_whichever_came_first() {
     let mut recent = RecentLru::new(10);
-    let recorded = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+    let earlier = Instant::now();
+    let recorded = earlier + Duration::from_secs(2);
     let key = recorded_key(41, "blocked.test");
 
     assert!(!recent.repeats_recorded(&key, recorded));
     assert!(recent.repeats_recorded(&key, recorded + Duration::from_millis(3)));
     assert!(
-        recent.repeats_recorded(&key, recorded - Duration::from_secs(2)),
+        recent.repeats_recorded(&key, earlier),
         "a query sent earlier that the worker reached later is the same lookup"
     );
     assert!(
@@ -1563,7 +1593,7 @@ fn a_block_near_a_recorded_one_repeats_it_whichever_came_first() {
 #[test]
 fn a_block_with_no_owner_never_repeats_a_recorded_one() {
     let mut recent = RecentLru::new(10);
-    let recorded = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+    let recorded = Instant::now();
     let key = recorded_key(0, "blocked.test");
 
     assert!(!recent.repeats_recorded(&key, recorded));
@@ -1576,12 +1606,15 @@ fn a_block_with_no_owner_never_repeats_a_recorded_one() {
 #[test]
 fn a_repeat_does_not_put_off_the_next_row() {
     let mut recent = RecentLru::new(10);
-    let recorded = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+    let recorded = Instant::now();
     let window = Duration::from_millis(DNS_BLOCK_COLLAPSE_MS);
     let key = recorded_key(41, "blocked.test");
 
     assert!(!recent.repeats_recorded(&key, recorded));
-    assert!(recent.repeats_recorded(&key, recorded + window - Duration::from_millis(1)));
+    assert!(recent.repeats_recorded(
+        &key,
+        recorded + Duration::from_millis(DNS_BLOCK_COLLAPSE_MS - 1)
+    ));
     assert!(
         !recent.repeats_recorded(&key, recorded + window),
         "the window runs from the recorded row, not from the last repeat"
@@ -1591,7 +1624,8 @@ fn a_repeat_does_not_put_off_the_next_row() {
 
 /// The regression this guards: one lookup arrives as a query per record type,
 /// the Windows resolver sends each of those twice, and history showed a row
-/// for every one of them.
+/// for every one of them. They are one lookup though the system clock is set
+/// while they arrive.
 #[test]
 fn the_queries_of_one_lookup_are_recorded_once() {
     let dir = tempdir().expect("tempdir");
@@ -1601,18 +1635,24 @@ fn the_queries_of_one_lookup_are_recorded_once() {
     processes.started(first_pid, r"C:\apps\first.exe", "first.exe", 0);
     processes.started(second_pid, r"C:\apps\second.exe", "second.exe", 0);
     let siem = worker.siem.clone();
-    let asked = OffsetDateTime::now_utc();
+    let (asked, asked_at) = (OffsetDateTime::now_utc(), Instant::now());
+    let block = |domain, pid, after_ms| {
+        let after = Duration::from_millis(after_ms);
+        PendingBlock {
+            at: asked_at + after,
+            ..socket_owned_test_block(domain, pid, asked + after)
+        }
+    };
     let (tx, rx) = mpsc::sync_channel(16);
-    for millis in 0..4 {
-        let at = asked + Duration::from_millis(millis);
-        tx.send(socket_owned_test_block("repeat.example", first_pid, at))
-            .expect("queue block");
+    for (after_ms, set_by) in (0..).zip([0, 0, 1, -1]) {
+        let mut query = block("repeat.example", first_pid, after_ms);
+        query.timestamp += time::Duration::hours(set_by);
+        tx.send(query).expect("queue block");
     }
-    let next_lookup = asked + Duration::from_millis(DNS_BLOCK_COLLAPSE_MS);
     for block in [
-        socket_owned_test_block("repeat.example", second_pid, asked),
-        socket_owned_test_block("other.example", first_pid, asked),
-        socket_owned_test_block("repeat.example", first_pid, next_lookup),
+        block("repeat.example", second_pid, 0),
+        block("other.example", first_pid, 0),
+        block("repeat.example", first_pid, DNS_BLOCK_COLLAPSE_MS),
         pending_test_block("repeat.example", asked),
         pending_test_block("repeat.example", asked),
     ] {

@@ -6,7 +6,7 @@ use crate::test_support::{
     dhcp_key, dhcp_server_key, instant_of, owner, ownerless_meta, test_processor, timestamp_of,
     user_app,
 };
-use crate::timestamps::{from_unix_ms, unix_ms};
+use crate::timestamps::unix_ms;
 use antiwire_events::NotificationHub;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_policy::{RuleDirection, RuleSnapshot, TargetType, normalize_rule};
@@ -1312,11 +1312,9 @@ fn process_starts_dns_queries_and_answers_are_the_evidence() {
         processor.hint_image(pid, now.at).executable,
         executable_key(BROWSER)
     );
-    let caller = processor.correlator.correlate(
-        "asked.test",
-        test_support::NO_SUCH_PID,
-        from_unix_ms(now.unix_ms),
-    );
+    let caller = processor
+        .correlator
+        .correlate("asked.test", test_support::NO_SUCH_PID, now.at);
     assert_eq!(caller.requesting_pid, Some(pid));
 }
 

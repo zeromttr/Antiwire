@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use antiwire_tuning::STORE_RECLAIM_BATCH_PAGES;
 use parking_lot::{Mutex, MutexGuard};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
 
 use crate::error::{Result, StoreError};
 
@@ -208,12 +208,17 @@ impl Db {
 
     /// Runs `f` in a transaction and returns its value. An error from `f`
     /// undoes everything it wrote.
+    ///
+    /// The write lock is taken before `f` runs, waiting out another connection's
+    /// write for as long as the busy timeout. Taken at the first write instead, it
+    /// is refused without waiting when `f` has already read, since waiting could
+    /// deadlock (<https://sqlite.org/c3ref/busy_handler.html>).
     pub(crate) fn transaction<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&Transaction<'_>) -> Result<T>,
     {
         let conn = self.conn.lock();
-        let tx = conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let value = f(&tx)?;
         tx.commit()?;
         Ok(value)
@@ -279,6 +284,39 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    /// `SQLite` refuses a write at once, whatever the busy timeout, when the
+    /// transaction has already read and another connection is writing. Looking an
+    /// application up and then saving it failed that way, and the connection it was
+    /// for was saved without one.
+    #[test]
+    fn a_transaction_that_reads_first_waits_for_another_connections_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let db = Db::open_local(&path).unwrap();
+        db.execute_batch("CREATE TABLE items (value INTEGER);")
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        let (locked, ready) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            other
+                .execute_batch("BEGIN IMMEDIATE; INSERT INTO items VALUES (1);")
+                .unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            other.execute_batch("COMMIT;").unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let seen = db.transaction(|tx| {
+            let seen: i64 = tx.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))?;
+            tx.execute("INSERT INTO items VALUES (2)", [])?;
+            Ok(seen)
+        });
+
+        writer.join().unwrap();
+        assert_eq!(seen.unwrap(), 1, "it reads what the other connection wrote");
     }
 
     fn free_pages(db: &Db) -> i64 {
