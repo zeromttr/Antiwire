@@ -1,4 +1,5 @@
 import { normalizeActiveApps } from '#lib/models/active-apps.ts';
+import { normalizeApplicationHistory } from '#lib/models/application-history.ts';
 import { normalizeDomainLookup } from '#lib/models/domain-lookup.ts';
 import {
   normalizeCertificateSearch,
@@ -692,6 +693,11 @@ export const api = {
     }),
   getPacketInspectorPacket: () => call<CapturedPacketDto | null>('get_packet_inspector_packet'),
   getPacketInspectorTheme: () => call<unknown>('get_packet_inspector_theme'),
+  /** Opens the history window on one application, or turns the open one to it. */
+  openApplicationHistory: (applicationId: number) =>
+    call<void>('open_application_history', { applicationId }),
+  getApplicationHistory: (applicationId: number) =>
+    call<unknown>('get_application_history', { applicationId }).then(normalizeApplicationHistory),
   /** Installed font families, from the main process; it scans once per run. */
   listSystemFonts: () => call<SystemFont[]>('list_system_fonts'),
 };

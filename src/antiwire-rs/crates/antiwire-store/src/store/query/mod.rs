@@ -18,6 +18,7 @@ macro_rules! row_mapper {
 
 mod activity;
 mod alerts;
+mod application_signatures;
 mod applications;
 mod connection_logs;
 mod country_statistics;

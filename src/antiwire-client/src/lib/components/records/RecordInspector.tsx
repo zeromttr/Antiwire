@@ -1,5 +1,16 @@
 import clsx from 'clsx';
-import { AppWindow, ArrowDown, ArrowUp, Ban, Check, Copy, Globe, Network, X } from 'lucide-react';
+import {
+  AppWindow,
+  ArrowDown,
+  ArrowUp,
+  Ban,
+  Check,
+  Copy,
+  Globe,
+  History,
+  Network,
+  X,
+} from 'lucide-react';
 import { memo, useEffect, useState, type KeyboardEvent } from 'react';
 import Button from '#lib/components/ui/Button.tsx';
 import Status from '#lib/components/ui/Status.tsx';
@@ -16,7 +27,7 @@ import { recordProtocolColorVar } from '#lib/models/protocol-colors.ts';
 import { recordProtocolLabel } from '#lib/models/well-known-ports.ts';
 import type { ConnectionLog } from '#lib/types/index.ts';
 import { copyText } from '#lib/utils/clipboard.ts';
-import { displayText, formatBytes, formatDateTime } from '#lib/utils/index.ts';
+import { displayText, fireUiAction, formatBytes, formatDateTime } from '#lib/utils/index.ts';
 import {
   recordBlockedByText,
   recordConnectionStatus,
@@ -176,6 +187,12 @@ export const RecordInspector = memo(function RecordInspector({
     if (await copyText(title)) setCopied(true);
   }
 
+  function openHistory() {
+    fireUiAction(() => api.openApplicationHistory(record.applicationId), {
+      onError: (message) => toasts.add(m.records_history_failed_title(), message, 'var(--bad)'),
+    });
+  }
+
   function onKeydown(event: KeyboardEvent<HTMLElement>) {
     if (event.key === 'Escape') onclose();
   }
@@ -236,6 +253,17 @@ export const RecordInspector = memo(function RecordInspector({
                 </span>
                 <span className={styles.exe}>{displayText(exeName)}</span>
               </>
+            )}
+            {record.applicationId > 0 && (
+              <Button
+                className={styles.history}
+                size="sm"
+                title={m.records_history_button_title()}
+                onClick={openHistory}
+              >
+                <History size={13} strokeWidth={2} aria-hidden="true" />
+                {m.records_history_button()}
+              </Button>
             )}
           </div>
         </div>

@@ -1,5 +1,6 @@
 import { aiCommands } from './ai';
 import { alertCommands } from './alerts';
+import { applicationHistoryCommands } from './application-history';
 import { captureCommands } from './capture';
 import { connectionCommands } from './connection';
 import type { CommandTable } from './define';
@@ -25,6 +26,7 @@ export const commandTable: CommandTable = {
   ...ruleCommands,
   ...settingsCommands,
   ...recordCommands,
+  ...applicationHistoryCommands,
   ...externalCommands,
   ...iconCommands,
   ...captureCommands,

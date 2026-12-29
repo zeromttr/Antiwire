@@ -19,12 +19,71 @@ pub struct Application {
 }
 
 /// One location an application has been observed running from.
-#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ApplicationPathHistoryEntry {
-    pub(crate) app_path: String,
-    pub(crate) first_seen: OffsetDateTime,
-    pub(crate) last_seen: OffsetDateTime,
+pub struct ApplicationPathHistoryEntry {
+    pub app_path: String,
+    pub first_seen: OffsetDateTime,
+    pub last_seen: OffsetDateTime,
+}
+
+/// What a check of a program's signature came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureStatus {
+    Verified,
+    Expired,
+    Unsigned,
+    AdHoc,
+    Invalid,
+    Untrusted,
+    Distrusted,
+}
+
+impl SignatureStatus {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Verified,
+        Self::Expired,
+        Self::Unsigned,
+        Self::AdHoc,
+        Self::Invalid,
+        Self::Untrusted,
+        Self::Distrusted,
+    ];
+
+    /// The name the database stores this status by.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Expired => "expired",
+            Self::Unsigned => "unsigned",
+            Self::AdHoc => "ad_hoc",
+            Self::Invalid => "invalid",
+            Self::Untrusted => "untrusted",
+            Self::Distrusted => "distrusted",
+        }
+    }
+
+    /// The status stored as `name`, or `None` when no status is.
+    pub(crate) fn from_stored(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|status| status.as_str() == name)
+    }
+}
+
+/// A program's signature, as it is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedSignature {
+    pub status: SignatureStatus,
+    /// The signer's key, for a signature that names one.
+    pub signer_key: Option<String>,
+}
+
+/// A signature the programs of an application carried, from one time to another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationSignature {
+    /// The program it was first seen on.
+    pub app_path: String,
+    pub signature: RecordedSignature,
+    pub first_seen: OffsetDateTime,
+    pub last_seen: OffsetDateTime,
 }
 
 /// Result of recording a live sighting of an application.

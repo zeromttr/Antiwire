@@ -33,7 +33,7 @@ mod test_support;
 mod unicode_display_tests;
 
 pub use active_connections::TrackerActiveConnectionCounter;
-pub use app_resolver::{AppIdResolver, AppRuleRetargeter};
+pub use app_resolver::{AppIdResolver, AppRuleRetargeter, ProgramObserver};
 pub use bridge::NetmetBridge;
 pub use dns_block_recorder::DnsBlockRecorder;
 pub use error::{FlowError, Result};

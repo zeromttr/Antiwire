@@ -8,6 +8,7 @@ import type {
   CountryRule,
 } from '../types';
 import type { CapturedPacketDto, SettingsDto, api } from '../api/daemon';
+import type { ApplicationHistory } from '../models/application-history';
 
 type NetworkState = Awaited<ReturnType<typeof api.getNetworkMappingState>>;
 
@@ -30,6 +31,7 @@ export function createFixtures(now: number) {
       id: i + 1,
       applicationName: apps[app],
       applicationPath: `C:\\Preview\\${apps[app]}\\app.exe`,
+      applicationId: app + 1,
       domain: blocked ? 'telemetry.example.net' : domains[app],
       // Every fourth Safari row has a name that is only inferred.
       domainInferred: !blocked && app === 0 && i % 4 === 0,
@@ -47,6 +49,65 @@ export function createFixtures(now: number) {
       countryCode: countries[app],
       blocklistNames: blocked ? ['Preview privacy list'] : [],
     };
+  });
+  const day = 86_400;
+  /** Safari's signer changed, Mail lost its signature, and Cloud Sync was never checked. */
+  const histories = new Map<number, ApplicationHistory>(
+    apps.map((name, i) => {
+      const path = `C:\\Preview\\${name}\\app.exe`;
+      const earlier = `C:\\Preview\\${name}\\1.0\\app.exe`;
+      const installed = second - (40 + i) * day;
+      const updated = second - (3 + i) * day;
+      const before = { appPath: earlier, firstSeen: installed, lastSeen: updated - 3600 };
+      const now = { appPath: path, firstSeen: updated, lastSeen: second - i * 60 };
+      const signed = { status: 'verified', signer: `${name} Example Ltd` } as const;
+      const signatures: ApplicationHistory['signatures'] =
+        name === 'Cloud Sync'
+          ? []
+          : name === 'Safari'
+            ? [
+                { ...now, status: 'verified', signer: 'Another Publisher Inc.' },
+                { ...before, ...signed },
+              ]
+            : name === 'Mail'
+              ? [
+                  { ...now, status: 'unsigned', signer: '' },
+                  { ...before, ...signed },
+                ]
+              : [{ ...now, ...signed, firstSeen: installed }];
+      return [
+        i + 1,
+        {
+          applicationName: name,
+          applicationPath: path,
+          firstSeen: installed,
+          locations: [now, before],
+          signatures,
+          signaturesSupported: true,
+          sameName: [],
+        },
+      ];
+    }),
+  );
+  // A program that took the name of another one.
+  const impostor = apps.length + 1;
+  const copied = histories.get(1)!;
+  const copy = {
+    appPath: 'C:\\Users\\preview\\Downloads\\app.exe',
+    firstSeen: second - 5 * 3600,
+    lastSeen: second - 4 * 3600,
+  };
+  histories.set(impostor, {
+    ...copied,
+    applicationPath: copy.appPath,
+    firstSeen: copy.firstSeen,
+    locations: [copy],
+    signatures: [{ ...copy, status: 'untrusted', signer: '' }],
+    sameName: [{ appId: 1, appPath: copied.applicationPath, firstSeen: copied.firstSeen }],
+  });
+  histories.set(1, {
+    ...copied,
+    sameName: [{ appId: impostor, appPath: copy.appPath, firstSeen: copy.firstSeen }],
   });
   const rules: Rule[] = [
     {
@@ -283,7 +344,17 @@ export function createFixtures(now: number) {
       updatedAt: second - i * 540,
     };
   });
-  return { logs, rules, countryRules, alerts, settings, network, activity, aiDecisions };
+  return {
+    logs,
+    histories,
+    rules,
+    countryRules,
+    alerts,
+    settings,
+    network,
+    activity,
+    aiDecisions,
+  };
 }
 
 export function previewPacket(captureId: string, sequence: number, now: number): CapturedPacketDto {

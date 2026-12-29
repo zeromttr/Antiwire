@@ -1,5 +1,4 @@
 import { app } from 'electron';
-import { clearInspectorState } from '../inspector-state';
 import { hideMainWindow } from '../windows';
 import { noArgs, type CommandContext, type CommandTable } from './define';
 
@@ -17,13 +16,12 @@ export const windowCommands = {
     else window.maximize();
   }),
 
-  /** The main window hides to the tray; the inspector really closes and forgets its packet. */
+  /** The main window hides to the tray; the others really close. */
   close_window: noArgs((ctx) => {
     if (ctx.role === 'main') {
       hideMainWindow();
       return;
     }
-    clearInspectorState();
     senderWindow(ctx).close();
   }),
 

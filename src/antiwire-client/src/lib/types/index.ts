@@ -127,6 +127,8 @@ export interface ConnectionLog {
   isActive?: boolean;
   applicationName: string;
   applicationPath: string;
+  /** Database row id of the application. 0 when the owner is no program, or not known. */
+  applicationId: number;
   domain: string;
   /** The domain comes from DNS traffic that does not say which app asked for it. */
   domainInferred: boolean;

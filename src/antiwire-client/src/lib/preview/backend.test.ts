@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import type { ApplicationHistory } from '../models/application-history';
 import { createPreviewBackend } from './backend';
 import { resolvePreviewMode } from './mode';
 
@@ -53,6 +54,23 @@ describe('sample backend', () => {
         summary.unknownCount,
       ),
     ).toBe(summary.totalCount);
+  });
+
+  test('every recorded application has a history, and so does each one it leads to', () => {
+    const backend = createPreviewBackend(() => now);
+    const { logs } = backend.call('get_connection_logs', { limit: 1000 }) as {
+      logs: { applicationId: number; applicationName: string }[];
+    };
+    const history = (applicationId: number) =>
+      backend.call('get_application_history', { applicationId }) as ApplicationHistory;
+    for (const row of logs) {
+      const { applicationName, sameName } = history(row.applicationId);
+      expect(applicationName).toBe(row.applicationName);
+      for (const other of sameName) {
+        expect(history(other.appId).applicationPath).toBe(other.appPath);
+      }
+    }
+    expect(() => history(0)).toThrow('Browser preview');
   });
 
   test('mutations update only one session and return detached data', () => {

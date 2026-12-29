@@ -78,7 +78,7 @@ export function createPreviewBackend(clock = Date.now) {
       if (port > 0 && row.port !== port) return false;
       if (host && row.domain.toLowerCase() !== host && row.destinationIp !== host) return false;
       if (args.applicationName && row.applicationName !== args.applicationName) return false;
-      if (applicationId > 0 && appIdFor(row.applicationName) !== applicationId) return false;
+      if (applicationId > 0 && row.applicationId !== applicationId) return false;
       if ((action === 'blocked' || action === 'block') && row.action !== 'BLOCK') return false;
       if ((action === 'allowed' || action === 'allow') && row.action !== 'ALLOW') return false;
       if (protocol && protocol !== 'ALL' && row.protocol !== protocol) return false;
@@ -98,17 +98,6 @@ export function createPreviewBackend(clock = Date.now) {
         ].some((value) => value.toLowerCase().includes(query))
       );
     });
-  }
-
-  /** Stable preview stand-in for the daemon's application row ids. */
-  const appIds = new Map<string, number>();
-  function appIdFor(name: string): number {
-    let id = appIds.get(name);
-    if (id === undefined) {
-      id = appIds.size + 1;
-      appIds.set(name, id);
-    }
-    return id;
   }
 
   function captureStatus(id: string) {
@@ -246,7 +235,7 @@ export function createPreviewBackend(clock = Date.now) {
         const apps = new Map<string, AppSummary>();
         for (const row of rows) {
           const app = apps.get(row.applicationName) ?? {
-            applicationId: appIdFor(row.applicationName),
+            applicationId: row.applicationId,
             applicationName: row.applicationName,
             applicationPath: row.applicationPath,
             connectionCount: 0,
@@ -267,6 +256,13 @@ export function createPreviewBackend(clock = Date.now) {
           totalCount: rows.length,
           blockedCount: rows.filter((row) => row.action === 'BLOCK').length,
         };
+      }
+      case 'open_application_history':
+        return;
+      case 'get_application_history': {
+        const history = fixtures.histories.get(Number(args.applicationId));
+        if (!history) throw new Error('Browser preview: unknown application');
+        return history;
       }
       case 'get_activity_buckets': {
         const since = Number(args.since ?? 0);

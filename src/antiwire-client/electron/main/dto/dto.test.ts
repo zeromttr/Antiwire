@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import type { NotificationEvent, TrafficEvent } from '../daemon/messages';
 import { eventId, eventToDto, parseAlertId } from './alerts';
+import { applicationHistoryToDto, signatureStatusName } from './application-history';
 import {
   logRequest,
   logsToCsv,
@@ -87,11 +88,13 @@ const event: TrafficEvent = {
   id: 9,
   closedAt: 0,
   isActive: true,
+  appId: 12,
 };
 
 describe('connection logs', () => {
-  it('carries the source port', () => {
+  it('carries the source port and the application', () => {
     expect(logToDto(event).sourcePort).toBe(5000);
+    expect(logToDto(event).applicationId).toBe(12);
   });
 
   it('lets close evidence win over liveness', () => {
@@ -157,6 +160,54 @@ describe('connection logs', () => {
       'blocklistNames',
     ]);
     expect(json.startsWith('[\n  {\n    "id": 9,')).toBe(true);
+  });
+});
+
+describe('application history', () => {
+  it('forwards the fields it names and nothing else the daemon may add', () => {
+    const extra = { added: 'later' };
+    const dto = applicationHistoryToDto({
+      appName: 'app',
+      appPath: 'C:\\new\\app.exe',
+      firstSeen: 1,
+      locations: [{ appPath: 'C:\\new\\app.exe', firstSeen: 1, lastSeen: 2, ...extra }],
+      signatures: [
+        {
+          appPath: 'C:\\new\\app.exe',
+          status: 'SIGNATURE_STATUS_VERIFIED',
+          signer: 'Example Ltd',
+          firstSeen: 3,
+          lastSeen: 4,
+          ...extra,
+        },
+      ],
+      signaturesSupported: true,
+      sameName: [{ appId: 7, appPath: 'D:\\app.exe', firstSeen: 5, ...extra }],
+      ...extra,
+    });
+    expect(dto).toEqual({
+      applicationName: 'app',
+      applicationPath: 'C:\\new\\app.exe',
+      firstSeen: 1,
+      locations: [{ appPath: 'C:\\new\\app.exe', firstSeen: 1, lastSeen: 2 }],
+      signatures: [
+        {
+          appPath: 'C:\\new\\app.exe',
+          signer: 'Example Ltd',
+          firstSeen: 3,
+          lastSeen: 4,
+          status: 'verified',
+        },
+      ],
+      signaturesSupported: true,
+      sameName: [{ appId: 7, appPath: 'D:\\app.exe', firstSeen: 5 }],
+    });
+  });
+
+  it('never reads a status it does not know as a verified one', () => {
+    expect(signatureStatusName('SIGNATURE_STATUS_AD_HOC')).toBe('ad_hoc');
+    expect(signatureStatusName('SIGNATURE_STATUS_UNSPECIFIED')).toBe('unknown');
+    expect(signatureStatusName(99)).toBe('unknown');
   });
 });
 

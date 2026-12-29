@@ -1,12 +1,13 @@
 //! Domain services of the Antiwire daemon.
 //!
 //! Rule persistence and enforcement, the `DoH` block, hosts blocklists, the
-//! `GeoIP` database, network mapping, the saved AI decisions, and domain
-//! lookups. Nothing here depends on the IPC
+//! `GeoIP` database, network mapping, the saved AI decisions, domain
+//! lookups, and the history of each application. Nothing here depends on the IPC
 //! transport: the IPC layer calls these services and converts their results
 //! to wire types.
 
 mod ai_decisions;
+mod application_history;
 mod assemble;
 mod background;
 mod context;
@@ -21,7 +22,11 @@ mod rule_service;
 mod settings_service;
 mod sync_runner;
 
+/// Whether this operating system has signatures on executables, which histories then hold.
+pub use antiwire_code_signing::SUPPORTED as SIGNATURES_SUPPORTED;
+
 pub use ai_decisions::{AiDecisionError, AiDecisionService, Scan};
+pub use application_history::{ApplicationHistory, ApplicationHistoryService, SignaturePeriod};
 pub use assemble::{DomainServices, DomainServicesParts};
 pub use context::ServiceContext;
 pub use domain_lookup::{

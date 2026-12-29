@@ -23,7 +23,7 @@ export const inspectorCommands = {
         emitTo(window, 'packet-inspector://packet', packet);
         return;
       }
-      // Also covers closing from the OS, which never reaches `close_window`.
+      // However it closes, the packet is forgotten.
       window.once('closed', clearInspectorState);
     },
   ),

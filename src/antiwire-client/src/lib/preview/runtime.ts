@@ -22,12 +22,15 @@ export async function callBrowserPreview(
   }
   const { previewBackend } = await import('./backend');
   if (command === 'close_window') {
-    navigate('/capture');
+    // Back to the page that opens this window.
+    navigate(window.location.pathname === '/application-history' ? '/records' : '/capture');
     return;
   }
   const result = previewBackend.call(command, args);
   if (command === 'open_packet_inspector') {
     navigate('/inspector');
+  } else if (command === 'open_application_history') {
+    navigate(`/application-history?app=${String(args?.applicationId)}`);
   }
   return result;
 }

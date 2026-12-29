@@ -6,7 +6,7 @@ import { registerIpcRouter } from './ipc-router';
 import { installApplicationMenu, suppressDefaultMenu } from './menu';
 import { registerAppScheme, serveRenderer } from './protocol';
 import { DEV_SERVER_URL, hardenApp, hardenSession } from './security';
-import { createMainWindow, showMainWindow } from './windows';
+import { createMainWindow, roleOf, showMainWindow } from './windows';
 import { destroyTray, setupTray } from './tray';
 import { removePendingFilesSync } from './atomic-file';
 import { daemon, shutdownDaemon } from './daemon/connection';
@@ -19,7 +19,7 @@ if (!app.requestSingleInstanceLock()) {
   // Windows lists one Start entry per ID, and a dev shortcut under the shared ID would
   // replace the installed "Antiwire" entry with one named "Electron".
   app.setAppUserModelId(app.isPackaged ? 'com.antiwire.client' : 'com.antiwire.client.dev');
-  hardenApp();
+  hardenApp((contents) => roleOf(contents) === 'main');
   registerAppScheme();
   suppressDefaultMenu();
 

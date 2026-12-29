@@ -1,7 +1,5 @@
-//! Checking the Authenticode signature a Windows executable carries.
-//!
-//! Only the signature inside the file is read. Windows signs many of its own programs in
-//! catalogs kept elsewhere, and those count as unsigned here.
+//! Checking the Authenticode signature of a Windows executable: the one it carries or, when
+//! it carries none, that of the catalog that lists it.
 //!
 //! Nothing is fetched: Windows is told to use what it has cached, and revocation is not
 //! checked, which could only be done online.
@@ -10,7 +8,7 @@
 
 use std::ffi::{CStr, c_void};
 use std::os::windows::ffi::OsStrExt as _;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use data_encoding::HEXLOWER;
 use sha2::{Digest as _, Sha256};
@@ -36,16 +34,19 @@ use windows::Win32::Security::Cryptography::{
     szOID_DEVICE_SERIAL_NUMBER, szOID_ORGANIZATION_NAME,
 };
 use windows::Win32::Security::WinTrust::{
-    CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO,
-    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_DISABLE_MD2_MD4, WTD_REVOCATION_CHECK_NONE,
+    CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
+    WINTRUST_DATA_0, WINTRUST_DATA_UNION_CHOICE, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL,
+    WTD_CHOICE_CATALOG, WTD_CHOICE_FILE, WTD_DISABLE_MD2_MD4, WTD_REVOCATION_CHECK_NONE,
     WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 use windows::core::{HRESULT, PCSTR, PCWSTR, s};
 
+use crate::catalog::CatalogEntry;
 use crate::finding::{Finding, UnknownReason};
 use crate::local_file::LocalFile;
 use crate::signer::{Signer, WindowsSigner};
+use crate::struct_size;
 
 /// Where a company is registered, from the country down. The CA/Browser Forum's guidelines
 /// for extended validation define these attributes, and Windows has no names for them.
@@ -69,20 +70,39 @@ const ARTIFACT_SIGNING_KINDS: &str = "1.3.6.1.4.1.311.97.1.";
 const ARTIFACT_SIGNING_ROOT: &str =
     "dedb13bcde2375995a1c37bd68a7c4a82af5cbb9c4df821b62d5733009028f07";
 
-/// Checks the signature inside `file`, which was opened from `path`.
+/// Checks who signed `file`, which was opened from `path`.
 pub(crate) fn check(file: &LocalFile, path: &Path) -> Finding {
-    let check = TrustCheck::run(file, path);
-    let verdict = classify(check.status, check.last_error, check.chain_errors());
-    match verdict {
-        Verdict::Verified => check.signer().map(Finding::Verified),
-        Verdict::Expired => check.signer().map(Finding::Expired),
-        Verdict::Unsigned => Some(Finding::Unsigned),
-        Verdict::Invalid => Some(Finding::Invalid),
-        Verdict::Untrusted => Some(Finding::Untrusted),
-        Verdict::Distrusted => Some(Finding::Distrusted),
-        Verdict::Unknown => None,
+    let finding = TrustCheck::of_file(file, path).finding();
+    // Any signature in the file, even a broken one, is what the file says of itself.
+    if finding != Finding::Unsigned {
+        return finding;
     }
-    .unwrap_or(Finding::Unknown(UnknownReason::CheckFailed))
+    match CatalogEntry::find(file) {
+        Ok(Some(entry)) => TrustCheck::of_catalog(entry, path).finding(),
+        Ok(None) if is_packaged(path) => Finding::Unknown(UnknownReason::Packaged),
+        Ok(None) => Finding::Unsigned,
+        Err(_) => Finding::Unknown(UnknownReason::CheckFailed),
+    }
+}
+
+/// Whether `path` is inside an app package, whose files are signed for by the package.
+///
+/// Only the folder Windows itself installs packages to counts, which nobody else can write to:
+/// anywhere else, looking like a package would hide that a program is not signed.
+/// <https://learn.microsoft.com/windows/msix/desktop/desktop-to-uwp-behind-the-scenes>
+fn is_packaged(path: &Path) -> bool {
+    let Some(programs) = std::env::var_os("ProgramFiles") else {
+        return false;
+    };
+    let same = |one: Component<'_>, other: Component<'_>| {
+        one.as_os_str().eq_ignore_ascii_case(other.as_os_str())
+    };
+    let folder = Path::new(&programs).join("WindowsApps");
+    let mut inside = path.components();
+    folder
+        .components()
+        .all(|part| inside.next().is_some_and(|own| same(own, part)))
+        && inside.next().is_some()
 }
 
 /// What the result of a check says, before anything is read of the signer.
@@ -158,27 +178,96 @@ struct TrustCheck<'file> {
     data: WINTRUST_DATA,
     status: HRESULT,
     last_error: HRESULT,
-    // What `data` points to. Boxed and in a vector, so neither moves with this structure.
-    subject: Box<WINTRUST_FILE_INFO>,
-    _path: Vec<u16>,
+    subject: Subject<'file>,
     _file: &'file LocalFile,
 }
 
+/// What is checked. All of it is boxed or in a vector, so nothing that Windows is given a
+/// pointer to moves with the check.
+enum Subject<'file> {
+    File {
+        information: Box<WINTRUST_FILE_INFO>,
+        _path: Vec<u16>,
+    },
+    Catalog {
+        information: Box<WINTRUST_CATALOG_INFO>,
+        _path: Vec<u16>,
+        _entry: CatalogEntry<'file>,
+    },
+}
+
+impl Subject<'_> {
+    /// The kind of subject, and the pointer to it.
+    fn describe(&mut self) -> (WINTRUST_DATA_UNION_CHOICE, WINTRUST_DATA_0) {
+        match self {
+            Self::File { information, .. } => (
+                WTD_CHOICE_FILE,
+                WINTRUST_DATA_0 {
+                    pFile: &raw mut **information,
+                },
+            ),
+            Self::Catalog { information, .. } => (
+                WTD_CHOICE_CATALOG,
+                WINTRUST_DATA_0 {
+                    pCatalog: &raw mut **information,
+                },
+            ),
+        }
+    }
+}
+
 impl<'file> TrustCheck<'file> {
-    fn run(file: &'file LocalFile, path: &Path) -> Self {
-        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let subject = Box::new(WINTRUST_FILE_INFO {
+    /// Checks the signature inside `file`.
+    fn of_file(file: &'file LocalFile, path: &Path) -> Self {
+        let path = wide(path);
+        let information = Box::new(WINTRUST_FILE_INFO {
             cbStruct: struct_size::<WINTRUST_FILE_INFO>(),
             pcwszFilePath: PCWSTR(path.as_ptr()),
             hFile: file.handle(),
             ..WINTRUST_FILE_INFO::default()
         });
+        Self::run(
+            file,
+            Subject::File {
+                information,
+                _path: path,
+            },
+        )
+    }
+
+    /// Checks the catalog of `entry`, and that it lists the entry's file, which is at `path`.
+    ///
+    /// <https://learn.microsoft.com/windows/win32/api/wintrust/ns-wintrust-wintrust_catalog_info>
+    fn of_catalog(mut entry: CatalogEntry<'file>, path: &Path) -> Self {
+        let file = entry.file;
+        let path = wide(path);
+        let information = Box::new(WINTRUST_CATALOG_INFO {
+            cbStruct: struct_size::<WINTRUST_CATALOG_INFO>(),
+            pcwszCatalogFilePath: PCWSTR(entry.catalog.as_ptr()),
+            pcwszMemberTag: PCWSTR(entry.tag.as_ptr()),
+            pcwszMemberFilePath: PCWSTR(path.as_ptr()),
+            hMemberFile: file.handle(),
+            pbCalculatedFileHash: entry.hash.as_mut_ptr(),
+            cbCalculatedFileHash: u32::try_from(entry.hash.len()).unwrap_or(0),
+            hCatAdmin: entry.administrator.handle(),
+            ..WINTRUST_CATALOG_INFO::default()
+        });
+        Self::run(
+            file,
+            Subject::Catalog {
+                information,
+                _path: path,
+                _entry: entry,
+            },
+        )
+    }
+
+    fn run(file: &'file LocalFile, subject: Subject<'file>) -> Self {
         let mut check = Self {
             data: WINTRUST_DATA {
                 cbStruct: struct_size::<WINTRUST_DATA>(),
                 dwUIChoice: WTD_UI_NONE,
                 fdwRevocationChecks: WTD_REVOKE_NONE,
-                dwUnionChoice: WTD_CHOICE_FILE,
                 dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL
                     | WTD_REVOCATION_CHECK_NONE
                     | WTD_DISABLE_MD2_MD4,
@@ -187,10 +276,8 @@ impl<'file> TrustCheck<'file> {
             status: HRESULT(0),
             last_error: HRESULT(0),
             subject,
-            _path: path,
             _file: file,
         };
-        check.data.Anonymous.pFile = &raw mut *check.subject;
         check.status = HRESULT(check.act(WTD_STATEACTION_VERIFY));
         // The codes of the trust provider are set as they are, so they are not converted.
         // SAFETY: reads a value of the calling thread and has no requirements.
@@ -204,9 +291,11 @@ impl<'file> TrustCheck<'file> {
         action: windows::Win32::Security::WinTrust::WINTRUST_DATA_STATE_ACTION,
     ) -> i32 {
         self.data.dwStateAction = action;
+        (self.data.dwUnionChoice, self.data.Anonymous) = self.subject.describe();
         let mut policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        // SAFETY: `data` is initialized for the file `subject` describes, whose path and handle
-        // are valid for as long as `self`. The window handle says there is no user to ask.
+        // SAFETY: `data` is initialized for what `subject` describes, and everything that points
+        // to, the handles included, is valid for as long as `self`. The window handle says there
+        // is no user to ask.
         unsafe {
             WinVerifyTrust(
                 HWND(INVALID_HANDLE_VALUE.0),
@@ -216,7 +305,20 @@ impl<'file> TrustCheck<'file> {
         }
     }
 
-    /// The file's first signer, with the certificates Windows found for it.
+    fn finding(&self) -> Finding {
+        match classify(self.status, self.last_error, self.chain_errors()) {
+            Verdict::Verified => self.signer().map(Finding::Verified),
+            Verdict::Expired => self.signer().map(Finding::Expired),
+            Verdict::Unsigned => Some(Finding::Unsigned),
+            Verdict::Invalid => Some(Finding::Invalid),
+            Verdict::Untrusted => Some(Finding::Untrusted),
+            Verdict::Distrusted => Some(Finding::Distrusted),
+            Verdict::Unknown => None,
+        }
+        .unwrap_or(Finding::Unknown(UnknownReason::CheckFailed))
+    }
+
+    /// The first signer of the file or its catalog, with the certificates Windows found for it.
     fn provider_signer(&self) -> Option<&CRYPT_PROVIDER_SGNR> {
         let state: HANDLE = self.data.hWVTStateData;
         if state.is_invalid() {
@@ -449,8 +551,8 @@ impl Certificate<'_> {
     }
 }
 
-fn struct_size<T>() -> u32 {
-    u32::try_from(size_of::<T>()).expect("a Windows structure is small")
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain([0]).collect()
 }
 
 #[cfg(test)]
@@ -538,6 +640,76 @@ mod tests {
             image[0x1000] ^= 1;
         });
         assert_eq!(finding, Finding::Invalid);
+    }
+
+    /// Windows signs `where.exe` only in a catalog, like most of what it brings.
+    fn listed_program() -> PathBuf {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        Path::new(&root).join(r"System32\where.exe")
+    }
+
+    #[test]
+    fn a_program_listed_in_a_catalog_is_signed_by_whoever_signed_that() {
+        let path = listed_program();
+        let file = LocalFile::open(&path).expect("open");
+        assert_eq!(
+            TrustCheck::of_file(&file, &path).finding(),
+            Finding::Unsigned
+        );
+        let Finding::Verified(signer) = check(&file, &path) else {
+            panic!("{} is {}", path.display(), check(&file, &path));
+        };
+        assert_eq!(signer.to_string(), "Microsoft Corporation");
+    }
+
+    /// The catalog lists what is in the file, so a copy elsewhere is as good, and one that was
+    /// changed is not in it.
+    #[test]
+    fn a_catalog_vouches_for_contents_and_not_for_a_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let copy = dir.path().join("where.exe");
+        let mut image = std::fs::read(listed_program()).expect("read");
+        std::fs::write(&copy, &image).expect("write");
+        assert!(matches!(check_file(&copy), Finding::Verified(_)));
+
+        image[0x1000] ^= 1;
+        std::fs::write(&copy, &image).expect("write");
+        assert_eq!(check_file(&copy), Finding::Unsigned);
+    }
+
+    #[test]
+    fn an_entry_the_catalog_does_not_have_fails_its_check() {
+        let path = listed_program();
+        let file = LocalFile::open(&path).expect("open");
+        let mut entry = CatalogEntry::find(&file)
+            .expect("search")
+            .expect("an entry");
+        entry.hash[0] ^= 1;
+        let finding = TrustCheck::of_catalog(entry, &path).finding();
+        assert!(!matches!(finding, Finding::Verified(_)), "{finding}");
+    }
+
+    #[test]
+    fn only_the_folder_of_app_packages_holds_packaged_programs() {
+        let programs = std::env::var("ProgramFiles").expect("ProgramFiles");
+        for (path, expected) in [
+            (
+                format!(r"{programs}\WindowsApps\Contoso.App_1.0\App.exe"),
+                true,
+            ),
+            (
+                format!(r"{programs}\WindowsApps\Contoso.App_1.0\App.exe").to_lowercase(),
+                true,
+            ),
+            (format!(r"{programs}\WindowsApps"), false),
+            (format!(r"{programs}\Contoso\WindowsApps\App.exe"), false),
+            (
+                r"C:\Users\me\WindowsApps\Contoso.App_1.0\App.exe".to_owned(),
+                false,
+            ),
+        ] {
+            assert_eq!(is_packaged(Path::new(&path)), expected, "{path}");
+        }
     }
 
     /// The path is only a name here. If Windows opened it again, it could be led elsewhere

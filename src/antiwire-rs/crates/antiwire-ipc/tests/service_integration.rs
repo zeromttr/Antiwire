@@ -283,3 +283,79 @@ async fn application_capture_needs_connection_attribution() {
         .expect_err("attribution is unavailable without a tracker");
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
 }
+
+#[tokio::test]
+async fn the_history_of_an_application_has_its_locations_signatures_and_namesakes() {
+    use antiwire_proto::SignatureStatus as Status;
+    use antiwire_store::{RecordedSignature, SignatureStatus};
+    use time::{Duration, OffsetDateTime};
+
+    let harness = TestService::new();
+    let start = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
+    let sighting = |path: &str, minutes| {
+        harness
+            .store
+            .record_application_sighting(
+                &antiwire_policy::AppIdentity::program(path, "app.exe"),
+                start + Duration::minutes(minutes),
+            )
+            .expect("sighting")
+            .app_id
+    };
+    let (older, newer) = (r"C:\apps\app-1.0\app.exe", r"C:\apps\app-1.1\app.exe");
+    let app_id = sighting(older, 0);
+    assert_eq!(sighting(newer, 1), app_id);
+    let copy = sighting(r"C:\Users\me\Downloads\app.exe", 2);
+    for (path, status, signer_key, minutes) in [
+        (older, SignatureStatus::Unsigned, None, 0),
+        // Written by a version whose signers this one cannot read.
+        (
+            newer,
+            SignatureStatus::Verified,
+            Some("later".to_owned()),
+            1,
+        ),
+    ] {
+        let signature = RecordedSignature { status, signer_key };
+        let seen_at = start + Duration::minutes(minutes);
+        harness
+            .store
+            .record_application_signature(app_id, path, &signature, seen_at, |_| false)
+            .expect("signature");
+    }
+
+    let history = |app_id| {
+        let request = Request::new(antiwire_proto::ApplicationHistoryRequest { app_id });
+        harness.get_application_history(request)
+    };
+    let reply = history(app_id).await.expect("history").into_inner();
+    assert_eq!(reply.app_name, "app.exe");
+    assert_eq!(reply.app_path, newer);
+    assert_eq!(reply.first_seen, 1_800_000_000);
+    let locations: Vec<_> = reply
+        .locations
+        .iter()
+        .map(|location| (location.app_path.as_str(), location.last_seen))
+        .collect();
+    assert_eq!(locations, [(newer, 1_800_000_060), (older, 1_800_000_000)]);
+    let signatures: Vec<_> = reply
+        .signatures
+        .iter()
+        .map(|period| {
+            (
+                period.app_path.as_str(),
+                period.status(),
+                period.signer.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        signatures,
+        [(newer, Status::Verified, ""), (older, Status::Unsigned, "")]
+    );
+    assert_eq!(reply.same_name.len(), 1);
+    assert_eq!(reply.same_name[0].app_id, copy);
+
+    let missing = history(copy + 1).await.expect_err("no such application");
+    assert_eq!(missing.code(), tonic::Code::NotFound);
+}

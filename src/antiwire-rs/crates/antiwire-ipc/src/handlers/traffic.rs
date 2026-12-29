@@ -3,8 +3,8 @@
 use super::ServerStream;
 use crate::proto_bridge::{
     activity_bucket_to_proto, activity_bucket_window, app_summary_request_to_query,
-    app_summary_to_proto, history_deletion_start, log_page_to_response, log_request_to_query,
-    traffic_event_to_proto,
+    app_summary_to_proto, application_history_to_proto, history_deletion_start,
+    log_page_to_response, log_request_to_query, traffic_event_to_proto,
 };
 use crate::reply::{blocking, query};
 use crate::service::ServiceParts;
@@ -126,10 +126,10 @@ impl ServiceParts {
             // table per request grew with the lifetime of the daemon, the page
             // does not.
             let app_ids: Vec<i32> = page.logs.iter().map(|log| log.app_id).collect();
-            let apps: HashMap<i32, (String, String)> = store
+            let apps: HashMap<_, _> = store
                 .find_applications_by_ids(&app_ids)?
                 .into_iter()
-                .map(|app| (app.id, (app.app_name, app.app_path)))
+                .map(|app| (app.id, app))
                 .collect();
             Ok::<_, antiwire_store::StoreError>((page, apps))
         })
@@ -163,6 +163,17 @@ impl ServiceParts {
             total_count: u32::try_from(total_count).unwrap_or(u32::MAX),
             blocked_count: u32::try_from(blocked_count).unwrap_or(u32::MAX),
         })
+    }
+
+    pub(super) async fn get_application_history(
+        &self,
+        request: antiwire_proto::ApplicationHistoryRequest,
+    ) -> Result<antiwire_proto::ApplicationHistoryResponse, Status> {
+        let service = Arc::clone(&self.services.application_history);
+        query("application history", move || service.of(request.app_id))
+            .await?
+            .map(application_history_to_proto)
+            .ok_or_else(|| Status::not_found("there is no such application"))
     }
 
     pub(super) async fn get_activity_buckets(

@@ -61,6 +61,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (12, include_str!("../migrations/012_connection_row_key.sql")),
     (13, include_str!("../migrations/013_settings_groups.sql")),
     (14, include_str!("../migrations/014_rule_signer.sql")),
+    (
+        15,
+        include_str!("../migrations/015_application_signatures.sql"),
+    ),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.
@@ -74,6 +78,12 @@ pub(crate) fn latest_migration_version() -> i64 {
 /// paths would otherwise fill every slot with those two and evict the older
 /// locations that make a relocation visible.
 pub(crate) const APPLICATION_PATH_HISTORY_LIMIT: i64 = 10;
+
+/// How many periods of one signature are retained per application. Few ever have a second.
+pub(crate) const APPLICATION_SIGNATURE_LIMIT: i64 = 50;
+
+/// How many other programs of one name are listed beside an application.
+pub(crate) const SAME_NAME_LIMIT: i64 = 50;
 
 /// Embedded `SQLite` persistence layer for the Antiwire daemon.
 pub struct Store {

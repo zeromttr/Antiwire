@@ -1,0 +1,136 @@
+.page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 18px 20px 22px;
+  overflow: auto;
+}
+
+.fill {
+  flex: 1;
+}
+
+.retry {
+  margin-top: 10px;
+}
+
+.head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.head h1 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--t1);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.section {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.section h2 {
+  margin: 0;
+  color: var(--t2);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.note {
+  margin: 0;
+  max-width: 76ch;
+  color: var(--t3);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.rows {
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--ln);
+  border-radius: 10px;
+  background: var(--p1);
+  list-style: none;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 14px;
+}
+
+.row + .row {
+  border-top: 1px solid var(--ln);
+}
+
+/* The program, over its times when the window is too narrow for both. */
+.what {
+  flex: 1 1 280px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.signature {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.signer,
+.path,
+.times dd {
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.signer {
+  color: var(--t1);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.path {
+  color: var(--t2);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.times {
+  display: flex;
+  gap: 18px;
+  margin: 0;
+}
+
+.times div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.times dt {
+  color: var(--t3);
+  font-size: 11px;
+}
+
+.times dd {
+  margin: 0;
+  color: var(--t2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}

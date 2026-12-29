@@ -11,6 +11,7 @@ use crate::RemoteName;
 use crate::models::{ConnectionLog, ConnectionLogQuery, NewConnectionLog};
 
 mod alerts;
+mod application_signatures;
 mod applications;
 mod connection_attribution;
 mod connection_queries;

@@ -6,10 +6,12 @@
 //! drain beside it. The runtime is single-use: it cannot be started again
 //! after stop or a failed start.
 
+mod application_recorder;
 mod context;
 mod host_revert;
 mod rule_retarget;
 mod runtime;
+mod worker;
 
 pub use host_revert::{
     OrphanedPending, OrphanedRevert, PendingDns, restore_adapter_dns, restore_stopped_dns,

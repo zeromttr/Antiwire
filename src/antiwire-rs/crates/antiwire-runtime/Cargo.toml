@@ -29,6 +29,7 @@ anyhow = { workspace = true }
 arc-swap = { workspace = true }
 parking_lot = { workspace = true }
 semver = { workspace = true }
+time = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
@@ -40,4 +41,3 @@ antiwire-enforce = { workspace = true, features = ["test-support"] }
 antiwire-store = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true }
 tempfile = { workspace = true }
-time = { workspace = true }

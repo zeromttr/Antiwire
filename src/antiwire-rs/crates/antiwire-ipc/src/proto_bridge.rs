@@ -2,6 +2,7 @@
 
 mod activity;
 mod ai_decisions;
+mod application_history;
 mod capture;
 mod domain_lookup;
 mod logs;
@@ -22,6 +23,7 @@ pub(crate) use activity::{
 pub(crate) use ai_decisions::{
     ai_decision_page_to_response, ai_decisions_query_from_proto, domain_decision_to_proto,
 };
+pub(crate) use application_history::application_history_to_proto;
 pub(crate) use capture::{
     CaptureId, capture_device_to_proto, capture_frame_to_proto, capture_status_to_proto,
 };

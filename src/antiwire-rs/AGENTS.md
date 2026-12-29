@@ -36,10 +36,10 @@ All under `crates/`. The name prefix `antiwire-` is dropped below.
 | Crate | What it holds |
 |---|---|
 | `daemon` | The binary. `cli.rs` has every flag. `daemon/` is the normal run (`daemon/windows` the Windows service), `heal/` is `--heal-host-state`, `reaper/` is `--reap-parent` (reverts host state when the watched daemon exits), `update_helper.rs` is `--apply-update` and `--recover-update`, `setup/` is the data directory and logging, `process_lock.rs` the single-instance lock. |
-| `runtime` | `AntiwireRuntime`: starts and stops DNS redirection, firewall rules, flow collection and the schedulers. `context.rs` is the service graph, `host_revert.rs` reverts DNS and firewall state, `rule_retarget.rs` moves an application's rules to its updated executable. |
+| `runtime` | `AntiwireRuntime`: starts and stops DNS redirection, firewall rules, flow collection and the schedulers. `context.rs` is the service graph, `host_revert.rs` reverts DNS and firewall state, `rule_retarget.rs` moves an application's rules to its updated executable, `application_recorder.rs` records the programs `flow` sees, and `worker.rs` is the thread each of those two runs on. |
 | `ipc` | The gRPC server. `handlers/` has one file per API area, `proto_bridge/` converts between domain and wire types, `auth.rs` is the token, `ipc_tls.rs` the certificate, `endpoint.rs` where it listens, `stream.rs` the streaming RPCs. |
 | `proto` | `proto/antiwire.proto`, the one `AntiwireService`, and its generated types. The client loads the same file at runtime. |
-| `services` | What the handlers call; nothing here knows about gRPC. `rule_service/` (its `doh.rs` is the block on public DoH resolvers), `hosts_blocklist/`, `geo_database/`, `network_mapping/`, `ai_decisions/`, `domain_lookup/`, `settings_service.rs`, `sync_runner.rs` and `background.rs` (scheduled downloads), `assemble.rs` (wires them together). |
+| `services` | What the handlers call; nothing here knows about gRPC. `rule_service/` (its `doh.rs` is the block on public DoH resolvers), `hosts_blocklist/`, `geo_database/`, `network_mapping/`, `ai_decisions/`, `domain_lookup/`, `application_history.rs` (where an application ran from and who signed it), `settings_service.rs`, `sync_runner.rs` and `background.rs` (scheduled downloads), `assemble.rs` (wires them together). |
 | `events` | Domain events and fan-out hubs. Producers publish here; `ipc` subscribes and converts. |
 
 ### DNS
@@ -106,11 +106,12 @@ own. [Operating system calls](#operating-system-calls) covers what the call itse
   `unwrap_unchecked`, `from_utf8_unchecked`, `unreachable_unchecked`, `transmute` or `static mut`.
 - Reuse the wrapper that exists before writing a native call again. Most native code is in
   `antiwire-daemon/src/daemon/windows/` (service, privileges, sessions), `antiwire-platform`
-  (`process_wait/`), `antiwire-code-signing` (`authenticode.rs`, `local_file/windows.rs`),
-  `antiwire-secrets` (`acl.rs`, `group.rs`, `windows.rs`), `antiwire-dns-redirect`
-  (`os/windows/native.rs`, `os/linux.rs`), `antiwire-flow/src/process_resolver/`,
-  `antiwire-dns/src/udp_socket.rs` and `antiwire-capture/src/native.rs`. Firewall calls belong in
-  `firew`, and flow telemetry in `netmet`.
+  (`process_wait/`), `antiwire-code-signing` (`authenticode.rs`, `catalog.rs`,
+  `local_file/windows.rs`), `antiwire-secrets` (`acl.rs`, `group.rs`, `windows.rs`),
+  `antiwire-dns-redirect` (`os/windows/native.rs`, `os/linux.rs`),
+  `antiwire-flow/src/process_resolver/`, `antiwire-dns/src/udp_socket.rs` and
+  `antiwire-capture/src/native.rs`. Firewall calls belong in `firew`, and flow telemetry in
+  `netmet`.
 
 **Contain it.**
 

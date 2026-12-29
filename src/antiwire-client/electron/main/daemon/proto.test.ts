@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import path from 'node:path';
+import { applicationHistoryToDto } from '../dto/application-history';
 import { SETTINGS_FIELDS } from '../dto/settings';
 import { statsToDto } from '../dto/stats';
 import { domainLookupToDto } from '../dto/records';
@@ -55,6 +56,46 @@ describe('proto decoding', () => {
     );
     expect(dto).toEqual({ outcome: 'rate_limited', registration: null, detail: 'slow down' });
     expect(domainLookupToDto(roundTrip('LookupDomain', {})).outcome).toBe('found');
+  });
+
+  it('reads an application history, and every status the proto has', () => {
+    const history = {
+      appName: 'app',
+      appPath: 'C:\\new\\app.exe',
+      firstSeen: 10,
+      locations: [{ appPath: 'C:\\new\\app.exe', firstSeen: 10, lastSeen: 20 }],
+      signaturesSupported: true,
+      sameName: [{ appId: 7, appPath: 'D:\\app.exe', firstSeen: 30 }],
+    };
+    const statuses = [
+      'UNSPECIFIED',
+      'VERIFIED',
+      'EXPIRED',
+      'UNSIGNED',
+      'AD_HOC',
+      'INVALID',
+      'UNTRUSTED',
+      'DISTRUSTED',
+    ];
+    const signatures = statuses.map((_, status) => ({
+      appPath: 'C:\\new\\app.exe',
+      status,
+      signer: 'Example Ltd',
+      firstSeen: 10,
+      lastSeen: 20,
+    }));
+    const { appName, appPath, ...lists } = history;
+    expect(
+      applicationHistoryToDto(roundTrip('GetApplicationHistory', { ...history, signatures })),
+    ).toEqual({
+      ...lists,
+      applicationName: appName,
+      applicationPath: appPath,
+      signatures: signatures.map((signature, status) => ({
+        ...signature,
+        status: status === 0 ? 'unknown' : statuses[status]!.toLowerCase(),
+      })),
+    });
   });
 
   it('knows every field the settings messages share', () => {

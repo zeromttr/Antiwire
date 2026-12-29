@@ -18,8 +18,9 @@ use antiwire_proto::antiwire_service_server::AntiwireService;
 use antiwire_proto::{
     ActionResponse, ActiveApplicationsResponse, ActivityBucketsRequest, ActivityBucketsResponse,
     AdvancedAiDecisionRequest, AiDecision, AiDecisionsRequest, AiDecisionsResponse, AlertRequest,
-    AlertsResponse, ApplicationLogSummaryRequest, ApplicationLogSummaryResponse, CaptureChunk,
-    CaptureControl, CaptureDevicesResponse, CaptureSessionResponse, CaptureStatus, CapturedPacket,
+    AlertsResponse, ApplicationHistoryRequest, ApplicationHistoryResponse,
+    ApplicationLogSummaryRequest, ApplicationLogSummaryResponse, CaptureChunk, CaptureControl,
+    CaptureDevicesResponse, CaptureSessionResponse, CaptureStatus, CapturedPacket,
     CertificateSearchRequest, CertificateSearchResponse, CountryRule, CountryStatisticsResponse,
     DeleteAiDecisionRequest, DeleteHistoryRequest, DeleteHistoryResponse, DnsRecordsRequest,
     DnsRecordsResponse, Empty, ExplainDomainBlockRequest, ExplainDomainBlockResponse,
@@ -98,6 +99,8 @@ delegate_rpcs! {
     async fn get_connection_logs(LogRequest) -> Result<LogResponse>;
     async fn get_application_log_summaries(ApplicationLogSummaryRequest)
         -> Result<ApplicationLogSummaryResponse>;
+    async fn get_application_history(ApplicationHistoryRequest)
+        -> Result<ApplicationHistoryResponse>;
     async fn get_country_statistics(Empty) -> Result<CountryStatisticsResponse>;
     async fn get_activity_buckets(ActivityBucketsRequest) -> Result<ActivityBucketsResponse>;
     async fn delete_history(DeleteHistoryRequest) -> Result<DeleteHistoryResponse>;

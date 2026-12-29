@@ -3,6 +3,7 @@
  * names for one domain, read on request by the daemon.
  */
 
+import { count, list, oneOf, record, text } from '#lib/utils/untyped.ts';
 import type { DomainLookupOutcome } from './domain-lookup';
 
 export type DnsRecordPurpose = 'host' | 'domain' | 'mail' | 'dkim' | 'reverse';
@@ -71,27 +72,6 @@ const OUTCOMES: readonly DomainLookupOutcome[] = [
   'unavailable',
   'invalid_domain',
 ];
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
-}
-
-function text(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
-
-function count(value: unknown): number {
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-}
-
-function list(value: unknown): Record<string, unknown>[] {
-  return Array.isArray(value) ? value.map(record) : [];
-}
-
-function oneOf<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
-  return allowed.find((item) => item === value) ?? fallback;
-}
 
 export function normalizeDnsRecords(raw: unknown): DnsRecords {
   const d = record(raw);
