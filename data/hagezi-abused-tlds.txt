@@ -73,7 +73,6 @@ llp
 loan
 loans
 locker
-love
 luxe
 management
 markets

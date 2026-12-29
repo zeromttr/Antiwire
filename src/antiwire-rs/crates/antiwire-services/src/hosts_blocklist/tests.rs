@@ -44,12 +44,13 @@ impl FakeFetcher {
 }
 
 struct Harness {
-    dir: tempfile::TempDir,
     feed: SettingsFeed,
     engine: Arc<RwLock<RuleEngine>>,
     fetcher: Arc<FakeFetcher>,
     alerts: NotificationSubscription,
     service: HostsBlocklistService,
+    // Last, so the store's files close before the directory is removed.
+    dir: tempfile::TempDir,
 }
 
 impl Harness {
@@ -105,7 +106,7 @@ fn open_store(data_paths: &DataPaths) -> Store {
 
 /// A service selecting `lists`, with the boot gate armed for them.
 fn harness(lists: &str) -> Harness {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = antiwire_store::test_support::tempdir().expect("tempdir");
     let data_paths = DataPaths::new(dir.path());
     data_paths.ensure_blocklists_dir().expect("blocklists dir");
     let store = Arc::new(open_store(&data_paths));
@@ -120,12 +121,12 @@ fn harness(lists: &str) -> Harness {
         HostsFetcher::Fake(Arc::clone(&fetcher)),
     );
     let harness = Harness {
-        dir,
         feed,
         engine,
         fetcher,
         alerts,
         service,
+        dir,
     };
     harness.select(true, lists);
     harness.service.inner.arm_boot_gate(&harness.feed.current());

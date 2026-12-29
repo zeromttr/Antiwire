@@ -83,7 +83,7 @@ pub(crate) struct TestParts {
 
 impl TestParts {
     pub(crate) fn new(active_connections: Arc<dyn ActiveConnectionCounter>) -> Self {
-        let dir = tempfile::tempdir().expect("temporary directory");
+        let dir = antiwire_store::test_support::tempdir().expect("temporary directory");
         let data_paths = DataPaths::new(dir.path());
         let store = Arc::new(Store::open(data_paths.database()).expect("open the temporary store"));
         let siem = SiemExporter::new(SiemConfig::default());

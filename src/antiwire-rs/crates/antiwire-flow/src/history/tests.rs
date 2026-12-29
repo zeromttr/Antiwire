@@ -176,13 +176,10 @@ fn an_outage_is_reported_until_everything_that_waited_is_written() {
         f.save([log(3, 1)]);
     }
     assert!(f.fault().contains("could not be written"), "{}", f.fault());
-    f.writer.record_answers(
-        "works.example",
-        &[Ipv4Addr::new(203, 0, 113, 9).into()],
-        OffsetDateTime::now_utc(),
-    );
+    f.writer
+        .rename(9, RemoteName::confirmed("works.example"), Box::new(|| ()));
     f.writer.flush();
-    assert_ne!(f.fault(), "", "another table's write says nothing of it");
+    assert_ne!(f.fault(), "", "a write that works says nothing of it");
 
     fault.clear();
     f.writer.flush();

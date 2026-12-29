@@ -65,18 +65,7 @@ impl crate::store::Store {
 
     /// Inserts a new firewall rule and returns the assigned id.
     pub fn insert_rule(&self, rule: &FirewallRule) -> Result<i32> {
-        let row_id = self.db.execute_insert(
-            "INSERT INTO firewall_rules (target_type, target_value, action, direction, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![
-                rule.target_type.as_str(),
-                rule.target_value,
-                rule.action.as_str(),
-                rule.direction.as_str(),
-                format_timestamp(rule.created_at),
-            ],
-        )?;
-        row_id_to_i32(row_id)
+        self.insert_rule_with_cidrs(rule, &[])
     }
 
     /// Inserts a rule together with its CIDR payload and returns the new id.
@@ -84,7 +73,7 @@ impl crate::store::Store {
     /// Both writes share one transaction, so a rule can never be persisted with
     /// a partial network list.
     pub fn insert_rule_with_cidrs(&self, rule: &FirewallRule, cidrs: &[String]) -> Result<i32> {
-        self.db.transaction_with(|tx| {
+        self.db.transaction(|tx| {
             tx.execute(
                 "INSERT INTO firewall_rules (target_type, target_value, action, direction, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",

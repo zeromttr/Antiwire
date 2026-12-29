@@ -54,11 +54,11 @@ impl FlowProcessor {
         observed_at: Instant,
     ) {
         // The hint map feeds connection-log domains directly, so the
-        // name must be cleaned before it enters either store.
+        // name must be cleaned before it enters either table.
         let query = sanitize::trimmed(query, sanitize::MAX_DOMAIN_CHARS);
         // What this newly names is noted below with every other address, once
         // the hint is in place too.
-        self.record_answers(&query, addresses);
+        self.dns_answers.record(&query, addresses);
         let identity = self.app_resolver.processes().identity_of(client);
         let owner = hint_owner(client, &identity);
         // The stub saw the DNS Client service ask on an application's behalf.

@@ -8,7 +8,7 @@
 
 use time::OffsetDateTime;
 
-use crate::models::{activity_bucket_start, format_timestamp};
+use crate::models::{activity_bucket_start, format_timestamp, to_unix_nanos};
 use crate::{Store, StoreError};
 
 /// Rows per DELETE when deleting a time range, so live flushes, which need
@@ -35,37 +35,28 @@ impl Store {
                 removed
             }
             Some(since) => {
-                let since_logs = format_timestamp(since);
-                let since_bucket = format_timestamp(activity_bucket_start(since));
-                [
-                    (
-                        "DELETE FROM connection_logs WHERE id IN (
-                            SELECT id FROM connection_logs WHERE last_seen >= ?1 LIMIT ?2)",
-                        &since_logs,
-                    ),
-                    (
-                        "DELETE FROM activity_buckets WHERE bucket_start IN (
-                            SELECT bucket_start FROM activity_buckets WHERE bucket_start >= ?1 LIMIT ?2)",
-                        &since_bucket,
-                    ),
-                    (
-                        "DELETE FROM alerts WHERE id IN (
-                            SELECT id FROM alerts WHERE timestamp >= ?1 LIMIT ?2)",
-                        &since_logs,
-                    ),
-                ]
-                .into_iter()
-                .map(|(sql, since)| self.delete_in_batches(sql, since))
-                .sum::<Result<u64, StoreError>>()?
+                self.delete_in_batches(
+                    "DELETE FROM connection_logs WHERE id IN (
+                        SELECT id FROM connection_logs WHERE last_seen >= ?1 LIMIT ?2)",
+                    to_unix_nanos(since),
+                )? + self.delete_in_batches(
+                    "DELETE FROM activity_buckets WHERE bucket_start IN (
+                        SELECT bucket_start FROM activity_buckets WHERE bucket_start >= ?1 LIMIT ?2)",
+                    format_timestamp(activity_bucket_start(since)),
+                )? + self.delete_in_batches(
+                    "DELETE FROM alerts WHERE id IN (
+                        SELECT id FROM alerts WHERE timestamp >= ?1 LIMIT ?2)",
+                    format_timestamp(since),
+                )?
             }
         };
         if removed > 0 {
-            self.db.reclaim_pages()?;
+            while self.reclaim_space()? {}
         }
         Ok(removed)
     }
 
-    fn delete_in_batches(&self, sql: &str, since: &str) -> Result<u64, StoreError> {
+    fn delete_in_batches(&self, sql: &str, since: impl rusqlite::ToSql) -> Result<u64, StoreError> {
         let mut removed = 0;
         loop {
             let batch = self
@@ -82,6 +73,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::macros::datetime;
 
     fn count(store: &Store, table: &str) -> i64 {
         store
@@ -101,9 +93,9 @@ mod tests {
             .db
             .execute_batch(
                 "INSERT INTO connection_logs(timestamp, last_seen) VALUES
-                    ('2000-01-01T00:00:00.000000000Z', '2000-01-01T00:10:00.000000000Z'),
-                    ('2000-01-01T00:00:00.000000000Z', '2030-01-01T00:10:00.000000000Z'),
-                    ('2030-01-01T00:05:00.000000000Z', '2030-01-01T00:06:00.000000000Z');
+                    (unixepoch('2000-01-01 00:00') * 1000000000, unixepoch('2000-01-01 00:10') * 1000000000),
+                    (unixepoch('2000-01-01 00:00') * 1000000000, unixepoch('2030-01-01 00:10') * 1000000000),
+                    (unixepoch('2030-01-01 00:05') * 1000000000, unixepoch('2030-01-01 00:06') * 1000000000);
                  INSERT INTO activity_buckets(bucket_start) VALUES
                     ('2000-01-01T00:00:00.000000000Z'),
                     ('2030-01-01T00:00:00.000000000Z'),
@@ -111,8 +103,7 @@ mod tests {
                  INSERT INTO alerts(alert_type, title, message, timestamp, severity) VALUES
                     ('test', 'old', '', '2000-01-01T00:00:00.000000000Z', 'low'),
                     ('test', 'new', '', '2030-01-01T00:20:00.000000000Z', 'low');
-                 INSERT INTO seen_domains(domain, first_seen) VALUES
-                    ('kept.test', '2030-01-01T00:00:00.000000000Z');",
+                 INSERT INTO seen_domains(domain, first_seen) VALUES ('kept.test', 0);",
             )
             .unwrap();
         (dir, store)
@@ -121,7 +112,7 @@ mod tests {
     #[test]
     fn a_range_deletes_rows_active_since_its_start_and_keeps_older_ones() {
         let (_dir, store) = seeded();
-        let since = time::macros::datetime!(2030-01-01 00:05 UTC);
+        let since = datetime!(2030-01-01 00:05 UTC);
 
         // Two connection rows, the two buckets from 00:00 on, and one alert.
         assert_eq!(store.delete_history(Some(since)).unwrap(), 5);
@@ -152,12 +143,15 @@ mod tests {
             .execute_batch(
                 "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 12000)
                  INSERT INTO connection_logs(timestamp, last_seen)
-                 SELECT '2030-01-01T00:00:00.000000000Z', '2030-01-01T00:00:00.000000000Z' FROM n;",
+                 SELECT unixepoch('2030-01-01') * 1000000000, unixepoch('2030-01-01') * 1000000000 FROM n;",
             )
             .unwrap();
 
-        let since = time::macros::datetime!(2029-12-31 00:00 UTC);
+        let since = datetime!(2029-12-31 00:00 UTC);
+        let full = store.disk_size_bytes().unwrap();
         assert_eq!(store.delete_history(Some(since)).unwrap(), 12000);
         assert_eq!(count(&store, "connection_logs"), 0);
+        let emptied = store.disk_size_bytes().unwrap();
+        assert!(emptied < full / 2, "{emptied} of {full} bytes are left");
     }
 }

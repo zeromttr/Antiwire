@@ -62,7 +62,7 @@ mod unit {
     /// A store in a fresh temporary directory. Keep the directory alive for as
     /// long as the store is used; dropping it deletes the database.
     pub(crate) fn temp_store() -> (TempDir, Arc<Store>) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = antiwire_store::test_support::tempdir().expect("tempdir");
         let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
         let store =
             Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("store");
@@ -74,13 +74,10 @@ mod unit {
         store.path().parent().expect("data dir")
     }
 
-    /// A store for fixtures that cannot hold its directory, such as a helper that
-    /// returns only the service built on it. The directory is leaked so the
-    /// database outlives the test body.
-    pub(crate) fn leaked_store() -> Arc<Store> {
-        let (dir, store) = temp_store();
-        std::mem::forget(dir);
-        store
+    /// An in-memory store, for fixtures that cannot hold a directory, such as a
+    /// helper that returns only the service built on it.
+    pub(crate) fn memory_store() -> Arc<Store> {
+        Arc::new(Store::open(":memory:").expect("store"))
     }
 
     /// An `A` query for `name`, which must already be fully qualified

@@ -356,12 +356,10 @@ impl AntiwireRuntime {
         }
     }
 
-    /// Saves the network history and alerts still queued, by
-    /// `deadline`.
+    /// Saves the network history and alerts still queued, by `deadline`.
     ///
     /// After the revert and the drain, because both feed these: the resolver
-    /// records blocked queries and answers until it stops, the collector
-    /// records answers until the drain stops it, and the revert and the final
+    /// records blocked queries until it stops, and the revert and the final
     /// flow window raise alerts. Each is bounded on its own; the deadline
     /// only keeps a stuck store write from holding the stop past it.
     async fn save_final_records(&self, deadline: tokio::time::Instant) {
@@ -557,16 +555,16 @@ async fn drain_flows(
         None => Ok(()),
     };
 
-    purge_connection_logs_best_effort(store, &settings).await;
+    purge_expired_history_best_effort(store, &settings).await;
     joined
 }
 
-/// Purges connection logs past the retention period the saved settings give;
+/// Purges history past the retention period the saved settings give;
 /// a failure is logged.
-async fn purge_connection_logs_best_effort(store: Arc<Store>, settings: &SettingsFeed) {
+async fn purge_expired_history_best_effort(store: Arc<Store>, settings: &SettingsFeed) {
     let policy = RetentionPolicy::from_settings(&settings.current());
     let purged: Result<u64> = run_blocking("retention purge", move || {
-        antiwire_platform::purge_connection_logs(&store, &policy)
+        antiwire_platform::purge_expired_history(&store, &policy)
     })
     .await
     .and_then(|purged| purged.context("retention purge"));
@@ -590,7 +588,7 @@ mod tests {
     use super::*;
     use antiwire_enforce::EnforceError;
     use antiwire_enforce::test_support::FakeFirewall;
-    use tempfile::tempdir;
+    use antiwire_store::test_support::tempdir;
 
     fn start_failure() -> EnforceError {
         EnforceError::InvalidOp("injected firewall start failure".into())

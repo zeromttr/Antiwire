@@ -1,7 +1,48 @@
+use std::path::Path;
+use std::sync::Once;
+use std::time::Duration;
+
 #[cfg(test)]
 use crate::DomainLookup;
 use crate::{DomainDecision, RemoteName};
 use time::OffsetDateTime;
+
+/// How the name of every directory [`tempdir`] makes starts.
+const DIR_PREFIX: &str = "antiwire-test-";
+/// No test run takes this long, so an older directory is not in use.
+const ABANDONED_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// [`tempfile::tempdir`] for a test of another crate that opens a store in it.
+///
+/// Windows does not delete an open file, so the directory outlives its test when
+/// a background worker closes the store a moment later. The first call in a
+/// process deletes those that earlier runs left.
+///
+/// # Errors
+/// Returns an error when the directory cannot be created.
+pub fn tempdir() -> std::io::Result<tempfile::TempDir> {
+    static SWEPT: Once = Once::new();
+    SWEPT.call_once(|| remove_abandoned(&std::env::temp_dir(), ABANDONED_AFTER));
+    tempfile::Builder::new().prefix(DIR_PREFIX).tempdir()
+}
+
+fn remove_abandoned(root: &Path, age: Duration) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_old_dir = entry.metadata().is_ok_and(|metadata| {
+            metadata.is_dir()
+                && metadata
+                    .modified()
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|elapsed| elapsed >= age))
+        });
+        if is_old_dir && entry.file_name().to_string_lossy().starts_with(DIR_PREFIX) {
+            // Another run may be deleting it as well.
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
 
 /// The name that reads as `label`: an inferred one when it says so.
 pub fn remote_name(label: &str) -> RemoteName {
@@ -54,5 +95,26 @@ pub(crate) fn test_lookup(domain: &str) -> DomainLookup {
         redacted: false,
         dnssec: None,
         fetched_at: OffsetDateTime::now_utc(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_old_test_directories_are_abandoned() {
+        let root = tempdir().unwrap();
+        let ours = root.path().join(format!("{DIR_PREFIX}old"));
+        let other = root.path().join("another-program");
+        for dir in [&ours, &other] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("db.sqlite"), "").unwrap();
+        }
+        remove_abandoned(root.path(), ABANDONED_AFTER);
+        assert!(ours.exists(), "it may be in use");
+        remove_abandoned(root.path(), Duration::ZERO);
+        assert!(!ours.exists());
+        assert!(other.exists());
     }
 }

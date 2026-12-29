@@ -9,11 +9,11 @@ use crate::test_support::{
 use crate::timestamps::unix_ms;
 use antiwire_policy::{AppIdentity, RuleDirection, RuleSnapshot, TargetType, normalize_rule};
 use antiwire_store::test_support::remote_name;
-use antiwire_store::{DnsCacheEntry, RemoteName, Store};
+use antiwire_store::{RemoteName, Store};
 use netmetrics::{HintedName, Ownership, Protocol, Timestamp};
 use netmetrics_core::test_support::{at, moment};
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 impl FlowProcessor {
     /// The name of `ip` for a connection `pid` opens now.
@@ -52,8 +52,8 @@ fn sample_key() -> FlowKey {
 }
 
 /// An answer for `query` that no process is known to have asked for, taken two minutes
-/// ago and good for one second. Its hint has expired, so only the address tables, which
-/// every answer also feeds, can name a connection that opens now.
+/// ago and good for one second. Its hint has expired, so only the address's last
+/// answer, which every answer also sets, can name a connection that opens now.
 fn expired_shared_answer(query: &str, answers: Vec<String>) -> FlowEvent {
     FlowEvent::DnsResolvedWithMetadata {
         attribution: crate::test_support::owner(0, None),
@@ -163,35 +163,6 @@ fn byte_totals_advance_without_a_traffic_subscriber() {
     assert_eq!(traffic_hub.total_bytes_received(), 256);
 }
 
-/// A DNS answer names its address while it is buffered, and is in the store
-/// once the buffer's writer has saved it.
-#[test]
-fn a_buffered_dns_answer_names_its_address_and_is_then_saved() {
-    let (_dir, store) = test_support::fixture();
-    let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
-    let ip = sample_key().remote_addr;
-    let id = ip.to_string();
-
-    processor.handle_event(&expired_shared_answer("buffered.example", vec![id.clone()]));
-
-    // Lookups see it at once through the buffer.
-    assert_eq!(
-        processor.lookup_domain(9999, &ip),
-        "buffered.example (inferred)"
-    );
-
-    processor.history.flush();
-
-    assert_eq!(
-        store
-            .get_dns_cache(&id)
-            .expect("cache read")
-            .expect("row")
-            .domain,
-        "buffered.example"
-    );
-}
-
 #[tokio::test]
 async fn publishes_traffic_event_on_closed_flow() {
     let (_dir, store) = test_support::fixture();
@@ -276,14 +247,8 @@ fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
     ] {
         let (_dir, store) = test_support::fixture();
         let key = sample_key();
-        store
-            .upsert_dns_cache(&DnsCacheEntry {
-                id: key.remote_addr.to_string(),
-                domain: "persistent.example".to_owned(),
-                last_seen: OffsetDateTime::now_utc(),
-            })
-            .expect("upsert");
         let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
+        processor.record_dns_resolution("address.example", &[key.remote_addr]);
         let observed_at = unix_ms(OffsetDateTime::now_utc());
         for query in ["first.example", "second.example"] {
             processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
@@ -297,13 +262,7 @@ fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
         assert_eq!(
             processor.lookup_domain(1234, &key.remote_addr),
             "",
-            "ambiguous live candidates must not become one buffered global guess"
-        );
-        processor.history.flush();
-        assert_eq!(
-            processor.lookup_domain(1234, &key.remote_addr),
-            "",
-            "ambiguity must also prevent the persisted global fallback"
+            "ambiguous live candidates must not become one global guess"
         );
     }
 }
@@ -330,8 +289,6 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
         });
     }
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
-    processor.history.flush();
-    assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
     processor.handle_event(&answer(
         1234,
         "retained.example",
@@ -342,23 +299,17 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
 }
 
 #[test]
-fn process_hint_wins_over_persistent_inference() {
+fn process_hint_wins_over_address_answer() {
     let (_dir, store) = test_support::fixture();
     let key = sample_key();
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: key.remote_addr.to_string(),
-            domain: "persistent.example".to_owned(),
-            last_seen: OffsetDateTime::now_utc(),
-        })
-        .expect("upsert");
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
+    processor.record_dns_resolution("address.example", &[key.remote_addr]);
     let observed_at = unix_ms(OffsetDateTime::now_utc());
 
     processor.handle_event(&answer(1234, "live.example", key.remote_addr, observed_at));
 
     // The live process hint keeps priority and carries no inferred label,
-    // even with a persistent mapping for the same address.
+    // even with an earlier answer for the same address.
     assert_eq!(
         processor.lookup_domain(1234, &key.remote_addr),
         "live.example"
@@ -366,17 +317,11 @@ fn process_hint_wins_over_persistent_inference() {
 }
 
 #[test]
-fn shared_hint_wins_over_persistent_inference() {
+fn shared_hint_wins_over_address_answer() {
     let (_dir, store) = test_support::fixture();
     let key = sample_key();
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: key.remote_addr.to_string(),
-            domain: "persistent.example".to_owned(),
-            last_seen: OffsetDateTime::now_utc(),
-        })
-        .expect("upsert");
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
+    processor.record_dns_resolution("address.example", &[key.remote_addr]);
     let observed_at = unix_ms(OffsetDateTime::now_utc());
 
     processor.handle_event(&answer(0, "shared.example", key.remote_addr, observed_at));
@@ -415,62 +360,18 @@ fn record_dns_resolution_batches_canonical_deduped_answers() {
 }
 
 #[test]
-fn persistent_inference_checks_age_and_clock_skew() {
-    let (_dir, store) = test_support::fixture();
-    // Prime the retention gate so the old rows below persist until their
-    // own assertions run instead of being purged by the first write.
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: "192.0.2.240".to_owned(),
-            domain: "prime.example".to_owned(),
-            last_seen: OffsetDateTime::now_utc(),
-        })
-        .expect("prime");
-    let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
-    let now = OffsetDateTime::now_utc();
-
-    // Include the half-hour past the 24h boundary that whole-hour comparisons missed.
-    for (address, domain, minutes, expected) in [
-        ("192.0.2.241", "stale.example", -1470, ""),
-        (
-            "192.0.2.242",
-            "fresh.example",
-            -1439,
-            "fresh.example (inferred)",
-        ),
-        (
-            "192.0.2.243",
-            "drift.example",
-            1,
-            "drift.example (inferred)",
-        ),
-        ("192.0.2.244", "skew.example", 60, ""),
-    ] {
-        let ip = address.parse().expect("ip");
-        store
-            .upsert_dns_cache(&DnsCacheEntry {
-                id: address.to_owned(),
-                domain: domain.to_owned(),
-                last_seen: now + time::Duration::minutes(minutes),
-            })
-            .expect("upsert");
-        assert_eq!(processor.lookup_domain(9999, &ip), expected, "{domain}");
-    }
-}
-
-#[test]
 fn recorded_answer_is_visible_to_the_next_lookup() {
     let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
 
-    // Unresolved first: no hint, no persistent mapping.
+    // Unresolved first: no hint, no earlier answer.
     assert_eq!(processor.lookup_domain(9999, &key.remote_addr), "");
     processor.handle_event(&expired_shared_answer(
         "recorded.example",
         vec![key.remote_addr.to_string()],
     ));
-    // The single-write path must be visible immediately, labeled inferred.
+    // The answer must be visible immediately, labeled inferred.
     assert_eq!(
         processor.lookup_domain(9999, &key.remote_addr),
         "recorded.example (inferred)"
@@ -522,20 +423,13 @@ fn stub_hint_names_the_querying_process_without_an_inferred_suffix() {
 }
 
 #[test]
-fn global_dns_cache_fallback_labels_as_inferred() {
+fn address_answer_fallback_labels_as_inferred() {
     let (_dir, store) = test_support::fixture();
 
     let key = sample_key();
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: key.remote_addr.to_string(),
-            domain: "inferred.example".to_owned(),
-            last_seen: OffsetDateTime::now_utc(),
-        })
-        .expect("upsert");
-
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = test_processor(store, traffic_hub);
+    processor.record_dns_resolution("inferred.example", &[key.remote_addr]);
 
     let mut log = NewConnectionLog {
         is_close: false,
@@ -545,7 +439,7 @@ fn global_dns_cache_fallback_labels_as_inferred() {
         ..test_support::test_log(&key)
     };
 
-    // Enrich with no in-memory hint hit; falls back to SQLite cache labeled as inferred
+    // No hint names the address, so its last answer does, labeled as inferred.
     processor.enrich_connection_log(
         &key,
         "app.exe",
@@ -622,17 +516,10 @@ fn dns_resolved_names_are_sanitized_before_they_are_cached() {
         processor.lookup_domain(9999, &ip),
         "evilexample.com (inferred)"
     );
-
-    processor.history.flush();
-    let row = store
-        .get_dns_cache(&ip.to_string())
-        .expect("cache read")
-        .expect("row");
-    assert_eq!(row.domain, "evilexample.com");
 }
 
-/// The stub's answers reach the address tables without passing through a hint, so the
-/// tables must sanitize the name themselves and wake the connections waiting on it.
+/// The stub's answers reach the address table without passing through a hint, so that
+/// path must sanitize the name itself and wake the connections waiting on it.
 #[test]
 fn stub_resolution_names_are_sanitized_and_wake_waiting_connections() {
     let (_dir, store) = test_support::fixture();
@@ -649,13 +536,6 @@ fn stub_resolution_names_are_sanitized_and_wake_waiting_connections() {
         !processor.take_newly_named().is_empty(),
         "a stub answer must mark its address as newly named"
     );
-
-    processor.history.flush();
-    let row = store
-        .get_dns_cache(&ip.to_string())
-        .expect("cache read")
-        .expect("row");
-    assert_eq!(row.domain, "evilexample.com");
 }
 
 #[test]
@@ -1514,9 +1394,9 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
 
 /// A name judged again stands in place of the one written only as far as the
 /// new judgment knows better. What the hints say replaces anything. The
-/// address-only tables say nothing of the moment the connection opened: they
-/// displace a confirmed name, whose hint is gone, but not an inference they
-/// made before, or a later answer for the address would rename the row.
+/// address's last answer says nothing of the moment the connection opened: it
+/// displaces a confirmed name, whose hint is gone, but not an inference made
+/// from it before, or a later answer for the address would rename the row.
 #[test]
 fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
     let (_dir, store) = test_support::fixture();
@@ -1535,7 +1415,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
         log.dst_domain.to_string()
     };
 
-    // Only the address-only tables name the address.
+    // Only its last answer names the address.
     processor.record_dns_resolution("table.example", &[key.remote_addr]);
     assert_eq!(
         judge(1234, "", NameRequest::replacing),

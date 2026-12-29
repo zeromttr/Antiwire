@@ -55,7 +55,7 @@ pub fn behind_both_gates<P: PolicyEngine + Send + Sync>(
     let registry = RegistrationCache::new(FixedSource::new([(domain, days_ago(age_days))], lookup));
     let engine = engine.with_new_domain_guard(NewDomainGuard::new(30, registry));
     let ai = crate::ai::AiCoordinator::new(
-        crate::test_support::leaked_store(),
+        crate::test_support::memory_store(),
         Some(Arc::new(
             crate::ai::classifier::test_helpers::SlowClassifier {
                 delay: classifier,
