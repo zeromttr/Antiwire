@@ -36,8 +36,8 @@ pub use network_mapping::{
     watch_matches_addr,
 };
 pub use rule_service::{
-    CountryRuleSummary, CountrySelector, DomainBlock, NewCountryBlock, NewRule, RetargetOutcome,
-    RuleListing, RuleSelector, RuleService, RuleServiceError,
+    CountryRuleSummary, CountrySelector, DomainBlock, HeldAllow, NewCountryBlock, NewRule,
+    RetargetOutcome, RuleListing, RuleSelector, RuleService, RuleServiceError,
 };
 pub use settings_service::{SettingsError, SettingsService, SettingsServiceParts, SettingsUpdate};
 

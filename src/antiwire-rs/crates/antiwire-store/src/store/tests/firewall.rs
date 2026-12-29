@@ -4,7 +4,7 @@ use antiwire_policy::RuleTargetKind;
 use time::macros::datetime;
 
 use super::*;
-use crate::models::{FirewallRule, format_timestamp};
+use crate::models::{FirewallRule, RuleSigner, format_timestamp};
 
 #[test]
 fn an_unreadable_rule_is_reported_instead_of_guessed() {
@@ -43,6 +43,7 @@ fn country_rule() -> FirewallRule {
         action: antiwire_policy::Verdict::Block,
         direction: antiwire_policy::RuleDirection::Both,
         created_at: datetime!(2026-01-15 12:00:00 UTC),
+        signer: RuleSigner::Unchecked,
     }
 }
 
@@ -145,6 +146,7 @@ fn firewall_rule_crud_round_trip() {
         action: antiwire_policy::Verdict::Block,
         direction: antiwire_policy::RuleDirection::Both,
         created_at,
+        signer: RuleSigner::Unchecked,
     };
 
     let id = store.insert_rule(&rule).expect("insert rule");
@@ -155,10 +157,9 @@ fn firewall_rule_crud_round_trip() {
 
     rule.action = antiwire_policy::Verdict::Allow;
     rule.direction = antiwire_policy::RuleDirection::Inbound;
+    rule.signer = RuleSigner::Known("someone".to_owned());
     store.update_rule(&rule).expect("update rule");
-    let reloaded = store.get_rule(id).expect("reload");
-    assert_eq!(reloaded.action, antiwire_policy::Verdict::Allow);
-    assert_eq!(reloaded.direction, antiwire_policy::RuleDirection::Inbound);
+    assert_eq!(store.get_rule(id).expect("reload"), rule);
 
     let all = store.list_rules().expect("list rules");
     assert_eq!(all.len(), 1);
@@ -181,6 +182,7 @@ fn application_rules_are_listed_in_creation_order_and_exclude_other_types() {
             action: antiwire_policy::Verdict::Block,
             direction: antiwire_policy::RuleDirection::Both,
             created_at: datetime!(2026-01-15 12:00:00 UTC),
+            signer: RuleSigner::Unchecked,
         })
         .expect("first application rule");
     store
@@ -191,6 +193,7 @@ fn application_rules_are_listed_in_creation_order_and_exclude_other_types() {
             action: antiwire_policy::Verdict::Allow,
             direction: antiwire_policy::RuleDirection::Both,
             created_at: datetime!(2026-01-16 12:00:00 UTC),
+            signer: RuleSigner::Unchecked,
         })
         .expect("second application rule");
     store
@@ -225,6 +228,7 @@ fn concurrent_rule_inserts_return_their_own_row_ids() {
                 action: antiwire_policy::Verdict::Block,
                 direction: antiwire_policy::RuleDirection::Outbound,
                 created_at: datetime!(2026-01-15 12:00:00 UTC),
+                signer: RuleSigner::Unchecked,
             };
             barrier.wait();
             let id = store.insert_rule(&rule).expect("insert concurrent rule");
@@ -241,4 +245,53 @@ fn concurrent_rule_inserts_return_their_own_row_ids() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), INSERT_COUNT);
+}
+
+/// A record of nobody is a record: it must not be filled in later from another file.
+#[test]
+fn a_rules_signer_is_recorded_once() {
+    let (_file, store) = temp_store();
+    let known = |name: &str| RuleSigner::Known(name.to_owned());
+    for (first, second) in [
+        (known("one"), known("two")),
+        (RuleSigner::Nobody, known("two")),
+    ] {
+        let id = store
+            .insert_rule(&FirewallRule {
+                target_type: RuleTargetKind::Application,
+                target_value: "app.exe".to_owned(),
+                action: antiwire_policy::Verdict::Allow,
+                ..country_rule()
+            })
+            .expect("insert");
+        let rule = store.get_rule(id).expect("rule");
+        assert_eq!(rule.signer, RuleSigner::Unchecked);
+
+        assert!(store.record_rule_signer(&rule, &first).expect("first"));
+        assert!(!store.record_rule_signer(&rule, &second).expect("second"));
+        assert_eq!(store.get_rule(id).expect("rule").signer, first);
+    }
+}
+
+#[test]
+fn a_signer_is_not_recorded_for_a_rule_that_moved_meanwhile() {
+    let (_file, store) = temp_store();
+    let id = store.insert_rule(&country_rule()).expect("insert");
+    let before = store.get_rule(id).expect("rule");
+    store
+        .update_rule(&FirewallRule {
+            target_value: "SY".to_owned(),
+            ..before.clone()
+        })
+        .expect("move");
+
+    assert!(
+        !store
+            .record_rule_signer(&before, &RuleSigner::Nobody)
+            .expect("record")
+    );
+    assert_eq!(
+        store.get_rule(id).expect("rule").signer,
+        RuleSigner::Unchecked
+    );
 }

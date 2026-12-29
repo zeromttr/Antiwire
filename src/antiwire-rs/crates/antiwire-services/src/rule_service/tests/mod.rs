@@ -8,10 +8,13 @@ mod load;
 mod private_relay;
 mod retarget;
 mod rules;
+mod signer;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use antiwire_code_signing::SignatureVerifier;
+use antiwire_code_signing::test_support::ScriptedSignatures;
 use antiwire_enforce::EnforcementClient;
 use antiwire_events::{AlertPublisher, NotificationHub, NotificationSubscription};
 use antiwire_policy::{RuleDirection, RuleEngine, TargetType, UserRule, Verdict};
@@ -27,6 +30,8 @@ struct Harness {
     store: Arc<Store>,
     engine: Arc<RwLock<RuleEngine>>,
     firewall: FakeFirewall,
+    /// The signatures of the programs that rules are on. A path not in it has no file.
+    signatures: Arc<ScriptedSignatures>,
     alerts: NotificationSubscription,
     /// How often the service ran its hook for a changed rule on a domain.
     domain_rule_changes: Arc<AtomicUsize>,
@@ -46,7 +51,9 @@ fn harness() -> Harness {
     let alerts = publisher.subscribe();
     let domain_rule_changes = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&domain_rule_changes);
+    let signatures = Arc::new(ScriptedSignatures::default());
     let service = RuleService::new(Arc::clone(&store), Arc::clone(&engine), enforce, publisher)
+        .with_signatures(Arc::clone(&signatures) as Arc<dyn SignatureVerifier>)
         .on_domain_rule_change(move || {
             counted.fetch_add(1, Ordering::SeqCst);
         });
@@ -56,6 +63,7 @@ fn harness() -> Harness {
         store,
         engine,
         firewall,
+        signatures,
         alerts,
         domain_rule_changes,
         service,

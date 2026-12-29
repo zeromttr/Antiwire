@@ -2,7 +2,7 @@ use tempfile::NamedTempFile;
 use time::macros::datetime;
 
 use super::*;
-use crate::models::{ConnectionLogQuery, DaemonSetting, format_timestamp};
+use crate::models::{ConnectionLogQuery, DaemonSetting, RuleSigner, format_timestamp};
 use crate::{AiAction, AiCategory, AiConfidence};
 
 #[test]
@@ -398,4 +398,25 @@ fn a_database_with_one_wide_settings_row_keeps_what_was_in_it() {
         None,
         "the time that stood for never is not one"
     );
+}
+
+/// Whom the rules of an older daemon were given to is not known, which is not the same as
+/// knowing that it was nobody.
+#[test]
+fn rules_from_before_signers_were_recorded_have_none_yet() {
+    let (_file, store) = store_at_schema(13);
+    store
+        .db
+        .execute(
+            "INSERT INTO firewall_rules (target_type, target_value, action, direction, created_at)
+             VALUES ('APPLICATION', 'app.exe', 'ALLOW', 'BOTH', ?1)",
+            [format_timestamp(OffsetDateTime::UNIX_EPOCH)],
+        )
+        .expect("older rule");
+
+    store.migrate().expect("migrate");
+
+    let rules = store.list_rules().expect("rules");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].signer, RuleSigner::Unchecked);
 }

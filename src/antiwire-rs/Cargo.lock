@@ -116,6 +116,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "antiwire-code-signing"
+version = "0.1.2"
+dependencies = [
+ "antiwire-system-program",
+ "data-encoding",
+ "junction",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "antiwire-daemon"
 version = "0.1.2"
 dependencies = [
@@ -385,7 +401,6 @@ dependencies = [
  "antiwire-policy",
  "antiwire-secrets",
  "antiwire-store",
- "antiwire-system-program",
  "antiwire-tuning",
  "libc",
  "rustix",
@@ -479,6 +494,7 @@ name = "antiwire-services"
 version = "0.1.2"
 dependencies = [
  "antiwire-ai",
+ "antiwire-code-signing",
  "antiwire-dns",
  "antiwire-downloader",
  "antiwire-enforce",

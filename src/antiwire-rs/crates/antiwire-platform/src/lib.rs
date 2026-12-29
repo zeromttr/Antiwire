@@ -1,6 +1,5 @@
 //! Cross-cutting platform services: SIEM, retention, queries.
 
-pub mod code_signing;
 mod config;
 pub mod crash;
 pub mod process_wait;

@@ -17,6 +17,7 @@ digest-io = { workspace = true }
 sha2 = { workspace = true }
 ring = { workspace = true }
 antiwire-ai = { workspace = true }
+antiwire-code-signing = { workspace = true }
 antiwire-dns = { workspace = true }
 antiwire-downloader = { workspace = true }
 antiwire-enforce = { workspace = true }
@@ -47,6 +48,7 @@ libc = { workspace = true }
 windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+antiwire-code-signing = { workspace = true, features = ["test-support"] }
 antiwire-lookup = { workspace = true, features = ["test-support"] }
 antiwire-secrets = { workspace = true, features = ["test-support"] }
 antiwire-store = { workspace = true, features = ["test-support"] }

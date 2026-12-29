@@ -87,7 +87,8 @@ Put shared code here instead of copying it:
 | Outbound HTTP | `http` |
 | Events between producers and the API | `events` |
 | Rule, hostname and network normalization; application identity | `policy` |
-| SIEM export, log retention, crash log, code-signing checks | `platform` |
+| SIEM export, log retention, crash log | `platform` |
+| Code-signing checks and signer comparison | `code-signing` |
 | Test fakes other crates need | the owning crate's `test_support.rs`, behind its `test-support` feature |
 
 ## Unsafe code
@@ -105,11 +106,11 @@ own. [Operating system calls](#operating-system-calls) covers what the call itse
   `unwrap_unchecked`, `from_utf8_unchecked`, `unreachable_unchecked`, `transmute` or `static mut`.
 - Reuse the wrapper that exists before writing a native call again. Most native code is in
   `antiwire-daemon/src/daemon/windows/` (service, privileges, sessions), `antiwire-platform`
-  (`code_signing.rs`, `process_wait/`), `antiwire-secrets` (`acl.rs`, `group.rs`,
-  `windows.rs`), `antiwire-dns-redirect` (`os/windows/native.rs`, `os/linux.rs`),
-  `antiwire-flow/src/process_resolver/`, `antiwire-dns/src/udp_socket.rs` and
-  `antiwire-capture/src/native.rs`. Firewall calls belong in `firew`, and flow telemetry in
-  `netmet`.
+  (`process_wait/`), `antiwire-code-signing` (`authenticode.rs`, `local_file/windows.rs`),
+  `antiwire-secrets` (`acl.rs`, `group.rs`, `windows.rs`), `antiwire-dns-redirect`
+  (`os/windows/native.rs`, `os/linux.rs`), `antiwire-flow/src/process_resolver/`,
+  `antiwire-dns/src/udp_socket.rs` and `antiwire-capture/src/native.rs`. Firewall calls belong in
+  `firew`, and flow telemetry in `netmet`.
 
 **Contain it.**
 

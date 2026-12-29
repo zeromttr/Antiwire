@@ -18,8 +18,10 @@ const RETARGET_QUEUE_CAPACITY: usize = 256;
 /// Re-points rules through the rule service when the flow layer sees a move.
 ///
 /// Work happens on a thread of its own, one move at a time and in the order
-/// they were seen: checking signatures reads both executables from disk, and
-/// the flow layer reports moves from its hot path.
+/// they were seen: checking a signature reads the whole executable from disk, and
+/// the flow layer reports moves from its hot path. Before the first move, the thread
+/// records the signer of each allow rule that has none on record, so a rule from before
+/// signers were recorded can follow its application as well.
 ///
 /// At shutdown the moves still queued are dropped, as a full queue drops them:
 /// the firewall is being reverted, and the next move of the same application
@@ -41,6 +43,9 @@ impl RuleRetargeter {
         let spawned = std::thread::Builder::new()
             .name("antiwire-retarget".to_owned())
             .spawn(move || {
+                if let Err(error) = service.record_missing_signers(|| shutdown.is_cancelled()) {
+                    warn!(%error, "could not record who signed the programs of the allow rules");
+                }
                 for (previous_path, new_path) in pending {
                     if shutdown.is_cancelled() {
                         break;
@@ -95,19 +100,15 @@ impl AppRuleRetargeter for RuleRetargeter {
     }
 }
 
-/// Moves an application's rules after a version move, telling the user when
-/// allow rules stay behind because the new executable's publisher is unverified.
+/// Moves an application's rules after a version move, telling the user when allow rules stay
+/// behind and why.
 fn retarget_after_move(
     service: &RuleService,
     alerts: &AlertPublisher,
     previous_path: &str,
     new_path: &str,
 ) {
-    let same_publisher = antiwire_platform::code_signing::same_verified_publisher(
-        std::path::Path::new(previous_path),
-        std::path::Path::new(new_path),
-    );
-    let outcome = match service.retarget_app_rules(previous_path, new_path, same_publisher) {
+    let outcome = match service.retarget_app_rules(previous_path, new_path) {
         Ok(outcome) => outcome,
         Err(error) => {
             warn!(
@@ -122,27 +123,23 @@ fn retarget_after_move(
     if outcome.moved > 0 {
         info!(
             count = outcome.moved,
-            same_publisher,
-            previous_path,
-            new_path,
-            "re-pointed application rules after a version move"
+            previous_path, new_path, "re-pointed application rules after a version move"
         );
     }
-    if outcome.held_allows > 0 {
+    // The latest rule is the one that was in effect.
+    if let Some(reason) = outcome.held_allows.last() {
         warn!(
-            count = outcome.held_allows,
-            previous_path,
-            new_path,
-            "allow rules not moved: the new executable's publisher could not be verified"
+            count = outcome.held_allows.len(),
+            previous_path, new_path, "allow rules not moved: the new executable {reason}"
         );
         alerts.publish(Alert::new(
             AlertKind::ApplicationRulesNotMoved,
             Severity::Warning,
             "Allow Rules Not Applied to a New Version",
             format!(
-                "'{new_path}' could not be verified as signed by the same publisher as \
-                 '{previous_path}', so its allow rules were not moved to it. Review the \
-                 application's rules if you trust the new version."
+                "'{new_path}' {reason}. The allow rules given to an earlier version, such as \
+                 '{previous_path}', were not moved to it. Review the application's rules if you \
+                 trust the new version."
             ),
         ));
     }

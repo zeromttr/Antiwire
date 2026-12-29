@@ -3,7 +3,7 @@
 use antiwire_policy::{
     DomainBlockSource, FIREWALL_RULE_LABEL, RuleTargetKind, TargetType, Verdict,
 };
-use antiwire_store::FirewallRule;
+use antiwire_store::{FirewallRule, RuleSigner};
 use time::OffsetDateTime;
 
 use super::{harness, rule};
@@ -207,6 +207,7 @@ fn a_row_that_never_loaded_can_still_be_removed() {
             action: Verdict::Block,
             direction: antiwire_policy::RuleDirection::Both,
             created_at: OffsetDateTime::now_utc(),
+            signer: RuleSigner::Unchecked,
         })
         .expect("bad row");
 

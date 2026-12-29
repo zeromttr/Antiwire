@@ -26,7 +26,7 @@ pub use domain_decisions::{
     DomainDecision, DomainDecisionPage, DomainDecisionQuery, DomainDecisionVerdictFilter,
     DomainLookup,
 };
-pub use firewall::FirewallRule;
+pub use firewall::{FirewallRule, RuleSigner};
 pub use network::{NetworkDevice, NetworkDeviceWatch, NetworkScanRange};
 pub(crate) use settings::normalize_ai_decision_mode;
 pub use settings::{DaemonSetting, DnsBypass, normalize_update_channel};
