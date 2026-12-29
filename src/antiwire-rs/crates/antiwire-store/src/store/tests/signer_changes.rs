@@ -1,16 +1,18 @@
-use antiwire_policy::AppIdentity;
+use antiwire_policy::{AppIdentity, RuleDirection, RuleTargetKind, Verdict};
 use time::Duration;
 use time::macros::datetime;
 
 use super::*;
 use crate::models::{
-    AcceptedBy, NewSignerChange, RecordedSignature, SignatureStatus, SignerChange,
-    SignerChangeState,
+    AcceptedBy, NewSignerChange, RecordedChange, RecordedSignature, SignatureStatus, SignerBlock,
+    SignerChange, SignerChangeState,
 };
 
 const START: OffsetDateTime = datetime!(2026-01-01 00:00:00 UTC);
 const V1: &str = r"C:\app\1\app.exe";
 const V2: &str = r"C:\app\2\app.exe";
+/// The signer whose programs are to be blocked without asking.
+const BLOCKED: &str = "Blocked";
 
 fn signed(by: &str) -> RecordedSignature {
     RecordedSignature {
@@ -55,7 +57,8 @@ impl Changes {
             .expect("accept")
     }
 
-    /// Reports the program at `path` as found to be `found`, `hour` hours after the start.
+    /// Reports the program at `path` as found to be `found`, `hour` hours after the start, and
+    /// returns the change when it is news.
     fn find(
         &self,
         path: &str,
@@ -63,6 +66,18 @@ impl Changes {
         baseline: i64,
         hour: i64,
     ) -> Option<SignerChange> {
+        self.record(path, found, baseline, hour)
+            .filter(|recorded| recorded.is_news)
+            .map(|recorded| recorded.change)
+    }
+
+    fn record(
+        &self,
+        path: &str,
+        found: Option<&RecordedSignature>,
+        baseline: i64,
+        hour: i64,
+    ) -> Option<RecordedChange> {
         let change = NewSignerChange {
             app_id: self.app_id,
             app_path: path.to_owned(),
@@ -70,6 +85,7 @@ impl Changes {
             found: found.cloned(),
             sha256: None,
             certain: true,
+            block_due: found == Some(&signed(BLOCKED)),
             seen_at: START + Duration::hours(hour),
         };
         self.store
@@ -97,6 +113,19 @@ impl Changes {
 
     fn change(&self, id: i64) -> SignerChange {
         self.store.get_signer_change(id).expect("read").expect("it")
+    }
+
+    /// Blocks the program of `change`, and returns the id of the rule.
+    fn block(&self, change: &SignerChange, block: SignerBlock) -> Option<i32> {
+        self.store
+            .save_program_block(change.id, change.revision, &change.app_path, block, START)
+            .expect("save")
+    }
+
+    /// The changes with a block, and the rules that are the blocks.
+    fn blocks(&self) -> Vec<(i64, i32)> {
+        let blocks = self.store.list_program_blocks().expect("blocks");
+        blocks.into_iter().collect()
     }
 }
 
@@ -134,8 +163,10 @@ fn a_change_is_news_once() {
         .mark_signer_change_alerted(news.id)
         .expect("alerted");
 
-    assert_eq!(app.find(V1, Some(&signed("B")), 1, 5), None);
-    assert_eq!(app.change(news.id).last_seen, START + Duration::hours(5));
+    let again = app.record(V1, Some(&signed("B")), 1, 5).expect("known");
+    assert!(!again.is_news);
+    assert_eq!(again.change, app.change(news.id));
+    assert_eq!(again.change.last_seen, START + Duration::hours(5));
     assert_eq!(app.all().len(), 1);
     assert_eq!(app.store.list_unalerted_signer_changes().expect("list"), []);
 }
@@ -168,7 +199,9 @@ fn the_next_version_by_the_same_signer_is_no_news() {
     app.store
         .mark_signer_change_alerted(news.id)
         .expect("alerted");
-    assert_eq!(app.find(V2, Some(&signed("B")), 1, 1), None);
+    let next = app.record(V2, Some(&signed("B")), 1, 1).expect("recorded");
+    assert!(!next.is_news);
+    assert_eq!(next.change.app_path, V2);
     app.find(V2, Some(&signed("C")), 1, 2).expect("news");
     assert_eq!(
         app.all(),
@@ -193,7 +226,7 @@ fn the_next_version_by_the_same_signer_is_no_news() {
 fn a_change_from_an_outdated_expectation_is_not_recorded() {
     let app = Changes::new();
     assert!(app.accept(1, &signed("B"), AcceptedBy::User));
-    assert_eq!(app.find(V1, Some(&signed("B")), 1, 0), None);
+    assert_eq!(app.record(V1, Some(&signed("B")), 1, 0), None);
     assert_eq!(app.all(), []);
 }
 
@@ -331,4 +364,102 @@ fn the_open_changes_and_the_latest_decisions_are_listed() {
         LISTED_DECISION_LIMIT + 2,
         "what was superseded is not listed"
     );
+}
+
+#[test]
+fn a_block_is_a_rule_that_belongs_to_its_change() {
+    let app = Changes::new();
+    assert_eq!(
+        app.find(V1, Some(&signed("B")), 1, 0).expect("news").block,
+        None
+    );
+    let due = app.find(V1, Some(&signed(BLOCKED)), 1, 1).expect("news");
+    assert_eq!(due.block, Some(SignerBlock::Due));
+    assert_eq!(app.blocks(), [], "it is not made yet");
+
+    let rule = app.block(&due, SignerBlock::Automatic).expect("a block");
+    assert_eq!(app.blocks(), [(due.id, rule)]);
+    let saved = app.store.get_rule(rule).expect("the rule");
+    assert_eq!(saved.target_type, RuleTargetKind::ProgramBlock);
+    assert_eq!(saved.target_value, V1);
+    assert_eq!(
+        (saved.action, saved.direction),
+        (Verdict::Block, RuleDirection::Both)
+    );
+    let blocked = app.change(due.id);
+    assert_eq!(blocked.block, Some(SignerBlock::Automatic));
+    assert_eq!(blocked.state, SignerChangeState::Open, "nobody decided");
+    assert_eq!(
+        app.store.list_blocked_changes(app.app_id).expect("list"),
+        std::slice::from_ref(&blocked)
+    );
+
+    assert_eq!(
+        app.block(&due, SignerBlock::Lasting),
+        None,
+        "the user saw another state"
+    );
+    assert_eq!(app.block(&blocked, SignerBlock::Lasting), Some(rule));
+    let kept = app.change(due.id);
+    assert_eq!(kept.block, Some(SignerBlock::Lasting));
+    assert_eq!(kept.state, SignerChangeState::Acknowledged);
+}
+
+#[test]
+fn a_block_is_kept_for_the_next_program_at_its_path_until_the_user_lifts_it() {
+    let app = Changes::new();
+    let first = app.find(V1, Some(&signed(BLOCKED)), 1, 0).expect("news");
+    let rule = app.block(&first, SignerBlock::Automatic).expect("a block");
+    let next = app.find(V1, Some(&signed("C")), 1, 1).expect("news");
+    assert_eq!(app.blocks(), [(next.id, rule)]);
+    assert_eq!(next.block, Some(SignerBlock::Lasting));
+    assert_eq!(next.state, SignerChangeState::Open);
+
+    let elsewhere = app.find(V2, Some(&signed("D")), 1, 2).expect("news");
+    assert_eq!(elsewhere.block, None);
+
+    app.store.delete_rule(rule).expect("delete");
+    app.store
+        .note_program_unblocked(next.id, false)
+        .expect("note");
+    assert_eq!(app.blocks(), []);
+    let lifted = app.change(next.id);
+    assert_eq!(lifted.block, Some(SignerBlock::Removed));
+    assert_eq!(lifted.state, SignerChangeState::Open);
+    assert_eq!(lifted.revision, next.revision + 1);
+
+    app.store
+        .note_program_unblocked(next.id, true)
+        .expect("note");
+    assert_eq!(app.change(next.id).state, SignerChangeState::Recovered);
+}
+
+#[test]
+fn a_change_is_listed_and_kept_for_as_long_as_its_program_is_blocked() {
+    let app = Changes::new();
+    let blocked = app.find(V2, Some(&signed(BLOCKED)), 1, 0).expect("news");
+    app.block(&blocked, SignerBlock::Automatic)
+        .expect("a block");
+    app.find(V1, Some(&signed(BLOCKED)), 1, 0).expect("news");
+    assert_eq!(app.change(blocked.id).state, SignerChangeState::Superseded);
+    for round in 0..RESOLVED_SIGNER_CHANGE_LIMIT + 5 {
+        app.find(V1, Some(&signed(&format!("{round}"))), 1, round)
+            .expect("news");
+    }
+    let listed = app.store.list_signer_changes().expect("list");
+    assert_eq!(listed.last().map(|change| change.id), Some(blocked.id));
+}
+
+#[test]
+fn an_application_can_be_kept_from_being_blocked() {
+    let app = Changes::new();
+    let never = || app.store.is_never_blocked(app.app_id).expect("read");
+    assert!(!never());
+    for wanted in [true, false] {
+        app.store
+            .set_never_blocked(app.app_id, wanted)
+            .expect("set");
+        assert_eq!(never(), wanted);
+    }
+    assert!(!app.store.is_never_blocked(app.app_id + 1).expect("read"));
 }

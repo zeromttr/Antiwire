@@ -51,6 +51,9 @@ pub struct DaemonSetting {
     pub notify_threat_detected: bool,
     /// Whether an application whose signer changed also raises a desktop notification.
     pub notify_signer_change: bool,
+    /// Whether a program that is certainly not by the signer expected of its application is
+    /// blocked without asking.
+    pub block_signer_change: bool,
     pub persist_rules_offline: bool,
     pub geoip_enabled: bool,
     pub log_daemon_connections: bool,
@@ -204,6 +207,7 @@ impl Default for DaemonSetting {
             notify_new_app: true,
             notify_threat_detected: true,
             notify_signer_change: true,
+            block_signer_change: false,
             persist_rules_offline: false,
             geoip_enabled: false,
             log_daemon_connections: false,

@@ -31,6 +31,7 @@ pub use network::{NetworkDevice, NetworkDeviceWatch, NetworkScanRange};
 pub(crate) use settings::normalize_ai_decision_mode;
 pub use settings::{DaemonSetting, DnsBypass, normalize_update_channel};
 pub use signer_changes::{
-    AcceptedBy, AcceptedSignature, NewSignerChange, SignerChange, SignerChangeState,
+    AcceptedBy, AcceptedSignature, NewSignerChange, RecordedChange, SignerBlock, SignerChange,
+    SignerChangeState,
 };
 pub(crate) use timestamps::{format_timestamp, from_unix_nanos, parse_timestamp, to_unix_nanos};

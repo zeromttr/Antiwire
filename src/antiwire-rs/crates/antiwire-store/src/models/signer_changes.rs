@@ -54,7 +54,41 @@ pub struct NewSignerChange {
     /// The program is certainly not by the signer expected. Otherwise that is in doubt, or
     /// nobody was expected.
     pub certain: bool,
+    /// The program is to be blocked without asking.
+    pub block_due: bool,
     pub seen_at: OffsetDateTime,
+}
+
+/// What became of the block on the program of a [`SignerChange`]. The rule itself says whether
+/// there is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignerBlock {
+    /// To be made without the user, once that is possible.
+    Due,
+    /// Made without the user, for what was found with this very change.
+    Automatic,
+    /// Only the user lifts it: they want it, or it was first made for another program at the
+    /// same path.
+    Lasting,
+    /// It was lifted.
+    Removed,
+}
+
+impl SignerBlock {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Due => "due",
+            Self::Automatic => "automatic",
+            Self::Lasting => "lasting",
+            Self::Removed => "removed",
+        }
+    }
+
+    pub(crate) fn from_stored(name: &str) -> Option<Self> {
+        [Self::Due, Self::Automatic, Self::Lasting, Self::Removed]
+            .into_iter()
+            .find(|block| block.as_str() == name)
+    }
 }
 
 /// What became of a [`SignerChange`].
@@ -119,6 +153,17 @@ pub struct SignerChange {
     pub first_seen: OffsetDateTime,
     pub last_seen: OffsetDateTime,
     pub state: SignerChangeState,
-    /// Goes up with each change of `state`, so a decision made on an older one is refused.
+    /// Goes up with each change of `state` or `block`, so a decision made on an older one is
+    /// refused.
     pub revision: i64,
+    /// `None` when no block was ever wanted for it.
+    pub block: Option<SignerBlock>,
+}
+
+/// The change that answers for a program which was just reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedChange {
+    pub change: SignerChange,
+    /// It is new, and the user was not told of another version by the same signer.
+    pub is_news: bool,
 }

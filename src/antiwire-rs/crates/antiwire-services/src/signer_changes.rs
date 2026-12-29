@@ -123,15 +123,19 @@ impl SignerChangeService {
             found: found.as_ref().map(|found| found.signature.clone()),
             sha256: check.sha256.clone(),
             certain,
+            block_due: false,
             seen_at,
         };
-        let news = self
+        let recorded = self
             .store
             .record_signer_change(&change, |known| match &found {
                 Some(found) => found.is_of(known, check),
                 None => known.found.is_none(),
             })?;
-        news.map_or(Ok(()), |change| self.tell(&change))
+        match recorded {
+            Some(recorded) if recorded.is_news => self.tell(&recorded.change),
+            _ => Ok(()),
+        }
     }
 
     /// Raises the alerts that an earlier run of the daemon did not get to save.

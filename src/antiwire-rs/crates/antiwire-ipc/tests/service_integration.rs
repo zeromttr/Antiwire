@@ -404,6 +404,7 @@ async fn a_change_of_signer_is_listed_and_decided_on_once() {
                 found: Some(signature(SignatureStatus::Unsigned)),
                 sha256: Some("ab".repeat(32)),
                 certain: true,
+                block_due: false,
                 seen_at: start,
             },
             |_| false,
