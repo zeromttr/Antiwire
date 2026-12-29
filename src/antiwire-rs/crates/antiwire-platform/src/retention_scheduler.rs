@@ -112,8 +112,8 @@ mod tests {
     use super::*;
     use antiwire_secrets::UnixSecureFileKeyProvider;
     use antiwire_store::DnsBlock;
+    use antiwire_store::test_support::tempdir;
     use std::time::Duration;
-    use tempfile::tempdir;
 
     #[tokio::test]
     async fn scheduler_starts_and_stops_cleanly() {

@@ -600,8 +600,8 @@ mod tests {
     use super::*;
     use antiwire_enforce::{EnforceError, FirewallFilter};
     use antiwire_policy::EnforcementOp;
+    use antiwire_store::test_support::tempdir;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tempfile::tempdir;
 
     struct FailingStartFirewall {
         starts: Arc<AtomicUsize>,

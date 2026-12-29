@@ -759,7 +759,7 @@ mod ai_gate {
         }
     }
 
-    use crate::test_support::leaked_store as test_store;
+    use crate::test_support::memory_store as test_store;
 
     fn query_for(name: &str) -> Message {
         crate::test_support::a_query(7, name)

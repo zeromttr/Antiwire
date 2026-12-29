@@ -14,7 +14,7 @@ pub fn open_store(dir: &std::path::Path) -> Arc<Store> {
 }
 
 pub fn fixture() -> (tempfile::TempDir, Arc<Store>) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = antiwire_store::test_support::tempdir().expect("tempdir");
     let store = open_store(dir.path());
     (dir, store)
 }

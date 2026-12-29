@@ -20,11 +20,11 @@ use antiwire_store::ConnectionLogQuery;
 use antiwire_store::Store;
 use netmetrics_core::{CookieSource, FlowMeta, ProcessIdentity};
 
+use antiwire_store::test_support::tempdir;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
-use tempfile::tempdir;
 
 use antiwire_events::AlertKind;
 
