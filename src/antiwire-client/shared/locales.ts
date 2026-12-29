@@ -6,6 +6,9 @@ export type AppLocale = Locale;
 
 export const DEFAULT_LOCALE: AppLocale = baseLocale;
 
+/** The query parameter in which the main process names the app's language to a side window. */
+export const LOCALE_PARAM = 'lang';
+
 const LOCALE_SET = new Set<string>(SUPPORTED_LOCALES);
 
 export function isAppLocale(value: string | null | undefined): value is AppLocale {

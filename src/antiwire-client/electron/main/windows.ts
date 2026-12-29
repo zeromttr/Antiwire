@@ -1,6 +1,7 @@
 import { app, BrowserWindow, nativeTheme, type WebContents } from 'electron';
 import path from 'node:path';
 import { EVENT_CHANNEL, type EventName, type EventPayloads, type WindowRole } from '#shared/ipc';
+import { DEFAULT_LOCALE, LOCALE_PARAM, type AppLocale } from '#shared/locales';
 import { TRAFFIC_LIGHT_POSITION, hidesToTray } from '#shared/window-frame';
 import { APP_ORIGIN, DEV_SERVER_URL, INSPECTOR_PARTITION } from './security';
 
@@ -9,6 +10,8 @@ type SideWindowRole = Exclude<WindowRole, 'main'>;
 const roles = new Map<number, WindowRole>();
 /** Settings > General > Text size, as a zoom factor every app window shares. */
 let zoomFactor = 1;
+/** The app's language, which the side windows open in. */
+let locale: AppLocale = DEFAULT_LOCALE;
 let mainWindow: BrowserWindow | null = null;
 /** The windows beside the main one, at most one of each kind. */
 const sideWindows = new Map<SideWindowRole, BrowserWindow>();
@@ -59,6 +62,17 @@ export function emitToMain<E extends EventName>(event: E, payload: EventPayloads
 function appUrl(route: string): string {
   const base = DEV_SERVER_URL ?? `${APP_ORIGIN}/`;
   return new URL(route.replace(/^\//, ''), base.endsWith('/') ? base : base + '/').toString();
+}
+
+/**
+ * `url` with the app's language, which the page takes before it first draws (src/main.tsx).
+ * The inspector could not read it elsewhere: its session shares no storage with the main
+ * window's, and it may not ask for the settings.
+ */
+function inAppLanguage(url: string): string {
+  const localized = new URL(url);
+  localized.searchParams.set(LOCALE_PARAM, locale);
+  return localized.toString();
 }
 
 /** Painted before the renderer loads; matches `--bg` in app.css. */
@@ -136,6 +150,8 @@ function loadWithRecovery(window: BrowserWindow, url: string): void {
 function createWindow(role: WindowRole, options: Electron.BrowserWindowConstructorOptions) {
   const window = new BrowserWindow({
     show: false,
+    // Until the page has one; a side window's page is titled in the app's language.
+    title: 'Antiwire',
     ...frameOptions(),
     autoHideMenuBar: true,
     icon: path.join(app.getAppPath(), 'resources/icons/128x128.png'),
@@ -171,7 +187,6 @@ function createWindow(role: WindowRole, options: Electron.BrowserWindowConstruct
 
 export function createMainWindow(): BrowserWindow {
   const window = createWindow('main', {
-    title: 'Antiwire',
     width: 1280,
     height: 800,
     minWidth: 1100,
@@ -244,6 +259,8 @@ function openSideWindow(
     parent: getMainWindow() ?? undefined,
   });
   sideWindows.set(role, window);
+  // The history window turns to another application without a load.
+  window.webContents.on('did-navigate-in-page', (_event, shown) => windowUrls.set(window, shown));
   window.on('closed', () => {
     if (sideWindows.get(role) === window) sideWindows.delete(role);
   });
@@ -253,8 +270,7 @@ function openSideWindow(
 
 /** Opens the packet inspector, or focuses it if already open. */
 export function openInspectorWindow(): BrowserWindow {
-  return openSideWindow('inspector', appUrl('/inspector'), {
-    title: 'Packet Inspector',
+  return openSideWindow('inspector', inAppLanguage(appUrl('/inspector')), {
     width: 900,
     height: 640,
   });
@@ -262,10 +278,20 @@ export function openInspectorWindow(): BrowserWindow {
 
 /** Opens the history of one application. An open history window turns to that application. */
 export function openHistoryWindow(applicationId: number): void {
-  const url = appUrl(`/application-history?app=${applicationId}`);
+  const url = inAppLanguage(appUrl(`/application-history?app=${applicationId}`));
   const existing = getSideWindow('history');
-  openSideWindow('history', url, { title: 'App History', width: 760, height: 640 });
+  openSideWindow('history', url, { width: 760, height: 640 });
   if (existing) showUrl(existing, url);
+}
+
+/** Puts the open side windows, and later ones, in `next`. The main window changes by itself. */
+export function setWindowLocale(next: AppLocale): void {
+  if (next === locale) return;
+  locale = next;
+  for (const window of sideWindows.values()) {
+    const shown = windowUrls.get(window);
+    if (shown && !window.isDestroyed()) showUrl(window, inAppLanguage(shown));
+  }
 }
 
 /**

@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { m as compiled } from '#lib/paraglide/messages.js';
 import { locales } from '#lib/paraglide/runtime.js';
 import { loadMessages, m, MESSAGE_LOCALE_LOADERS } from './messages';
 
@@ -97,5 +98,13 @@ describe('message catalogs', () => {
       }
     }
     expect(problems).toEqual([]);
+  });
+
+  // Windows and Linux take "&" in a menu label as the mark of its keyboard shortcut and hide it.
+  test('no tray menu label has an ampersand', () => {
+    const labels = [compiled.tray_show, compiled.tray_sync_blocklists, compiled.tray_exit];
+    for (const locale of locales) {
+      for (const label of labels) expect<string>(label({}, { locale })).toMatch(/^[^&]+$/);
+    }
   });
 });

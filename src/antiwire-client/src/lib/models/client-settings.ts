@@ -1,7 +1,7 @@
 import { DEFAULT_FONT, DEFAULT_TEXT_SCALE, type TextScale } from '#shared/appearance.ts';
 import { DEFAULT_ACCENT_ID, normalizeAccentId } from './accent-colors';
 import { normalizeFontChoice, normalizeTextScale } from './fonts';
-import { DEFAULT_LOCALE, normalizeLocale } from './locales';
+import { DEFAULT_LOCALE, normalizeLocale } from '#shared/locales.ts';
 import { DEFAULT_THEME_PREFERENCE, normalizeThemePreference, type ThemePreference } from './theme';
 
 export interface ClientSettings {

@@ -108,6 +108,11 @@ export function assetsInlineLimit(file: string): boolean | undefined {
   return /[\\/]country-cidrs[\\/][A-Z]{2}\.json$/.test(file) ? false : undefined;
 }
 
+/** Compiles the message catalogs into `src/lib/paraglide` before a build that uses them. */
+export function compileMessages() {
+  return paraglideVitePlugin({ ...PARAGLIDE_OPTIONS, strategy: [...PARAGLIDE_OPTIONS.strategy] });
+}
+
 /**
  * Renderer settings shared by the Electron build and the browser-only preview
  * (`vite.web.config.ts`), so the two cannot drift.
@@ -131,7 +136,7 @@ export function rendererConfig(root: string) {
       react(),
       reloadWhenStoresChange(),
       compactJsonAssets(),
-      paraglideVitePlugin({ ...PARAGLIDE_OPTIONS, strategy: [...PARAGLIDE_OPTIONS.strategy] }),
+      compileMessages(),
     ],
     // `styles.fooBar` and `styles['foo-bar']` both resolve, so CSS module
     // class names can stay kebab-case.
