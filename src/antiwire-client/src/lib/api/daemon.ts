@@ -287,6 +287,7 @@ export interface SettingsDto {
   notifyNewConnection: boolean;
   notifyNewApp: boolean;
   notifyThreatDetected: boolean;
+  notifySignerChange: boolean;
   persistRulesOffline: boolean;
   /** Experimental, offered on macOS only: the daemon loads no packet filter rules. */
   privateRelayCompatibility: boolean;

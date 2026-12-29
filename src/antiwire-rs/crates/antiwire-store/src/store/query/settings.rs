@@ -102,6 +102,7 @@ settings_columns! {
     notify_new_connection: plain,
     notify_new_app: plain,
     notify_threat_detected: plain,
+    notify_signer_change: plain,
     persist_rules_offline: plain,
     geoip_enabled: plain,
     log_daemon_connections: plain,

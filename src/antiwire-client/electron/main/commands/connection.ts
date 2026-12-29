@@ -1,14 +1,14 @@
+import { raisesDesktopNotification, setNotificationSettings } from '../alert-notifications';
 import {
   daemon,
-  desktopNotificationsAreEnabled,
   notificationTask,
-  setDesktopNotificationsEnabled,
   shutdownDaemon,
   stopDaemonStreams,
   trafficStreamTask,
 } from '../daemon/connection';
 import { pumpBatched } from '../daemon/stream-pump';
 import { eventToDto } from '../dto/alerts';
+import { settingsToDto } from '../dto/settings';
 import { showDesktopNotification } from '../notifications';
 import { emitToMain } from '../windows';
 import { noArgs, type CommandTable } from './define';
@@ -44,8 +44,8 @@ async function runNotificationStream(signal: AbortSignal): Promise<void> {
       map: eventToDto,
       emit: (batch) => {
         emitToMain('daemon-notification', batch);
-        if (desktopNotificationsAreEnabled()) {
-          for (const dto of batch) showDesktopNotification(dto.title, dto.body);
+        for (const dto of batch.filter(raisesDesktopNotification)) {
+          showDesktopNotification(dto.title, dto.body);
         }
         // Keep reading with no window: the stream is the heartbeat, and desktop
         // notifications still show.
@@ -66,10 +66,9 @@ async function connect(): Promise<true> {
   stopDaemonStreams();
   await daemon.connect();
   // Fail closed until the daemon confirms the persisted preference.
-  setDesktopNotificationsEnabled(false);
+  setNotificationSettings(null);
   try {
-    const settings = await daemon.unary('GetSettings', {});
-    setDesktopNotificationsEnabled(settings.notifyEveryConnection === true);
+    setNotificationSettings(settingsToDto(await daemon.unary('GetSettings', {})));
   } catch {
     // Leave desktop notifications off.
   }

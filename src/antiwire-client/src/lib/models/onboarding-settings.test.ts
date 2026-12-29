@@ -75,6 +75,7 @@ const settings: SettingsDto = {
   notifyNewConnection: false,
   notifyNewApp: true,
   notifyThreatDetected: true,
+  notifySignerChange: true,
   persistRulesOffline: false,
   privateRelayCompatibility: false,
   windivertEnabled: false,
@@ -108,6 +109,7 @@ describe('onboarding settings', () => {
     const choices: OnboardingChoices = {
       ...onboardingChoicesFromSettings(settings),
       desktopNotifications: false,
+      signerChangeNotifications: false,
       newConnectionAlerts: true,
       newApplicationAlerts: false,
       threatAlerts: true,
@@ -117,6 +119,7 @@ describe('onboarding settings', () => {
     const updated = applyOnboardingChoices(settings, choices);
 
     expect(updated.notifyEveryConnection).toBe(false);
+    expect(updated.notifySignerChange).toBe(false);
     expect(updated.notifyNewConnection).toBe(true);
     expect(updated.notifyNewApp).toBe(false);
     expect(updated.notifyThreatDetected).toBe(true);

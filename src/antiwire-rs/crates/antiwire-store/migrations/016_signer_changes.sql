@@ -38,3 +38,9 @@ CREATE TABLE application_signer_changes (
     alerted INTEGER NOT NULL
 );
 CREATE INDEX idx_signer_changes_app ON application_signer_changes(app_id, id);
+
+-- Whether a change also raises a desktop notification. An installation that exists has said
+-- whether it wants those.
+ALTER TABLE daemon_settings ADD COLUMN notify_signer_change INTEGER NOT NULL DEFAULT 1;
+UPDATE daemon_settings SET notify_signer_change = notify_every_connection
+    WHERE EXISTS (SELECT 1 FROM applications);

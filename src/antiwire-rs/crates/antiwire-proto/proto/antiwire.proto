@@ -228,6 +228,10 @@ message SettingsRequest {
   // Remove the stored secret. Ignored when the matching field above is non-empty.
   bool clear_ai_api_key = 77;
   bool clear_siem_auth_token = 78;
+
+  // Whether a program signed by someone else also raises a desktop notification. Left as it is
+  // when absent.
+  optional bool notify_signer_change = 88;
 }
 
 message SettingsResponse {
@@ -337,6 +341,9 @@ message SettingsResponse {
   // Whether a secret is stored. The secrets themselves are never returned.
   bool ai_api_key_set = 77;
   bool siem_auth_token_set = 78;
+
+  // Whether a program signed by someone else also raises a desktop notification.
+  bool notify_signer_change = 88;
 }
 
 message Empty {}
