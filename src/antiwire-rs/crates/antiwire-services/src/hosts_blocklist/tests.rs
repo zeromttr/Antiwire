@@ -6,12 +6,11 @@ use antiwire_downloader::{DownloadError, HostsDownloadItem, HostsDownloadOutcome
 use antiwire_events::{AlertKind, NotificationSubscription};
 use antiwire_platform::DataPaths;
 use antiwire_policy::{RuleEngine, Verdict};
-use antiwire_store::{DaemonSetting, Store};
+use antiwire_store::{DaemonSetting, SettingsFeed, Store};
 use parking_lot::{Mutex, RwLock};
 
 use super::{HostsBlocklistService, HostsFetcher};
 
-use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::Trigger;
 
 /// Writes `blocked-<name>.test` into each requested cache, or fails the

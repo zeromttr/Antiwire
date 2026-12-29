@@ -13,9 +13,9 @@ use antiwire_geo::GeoIpLookup;
 use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_services::{
-    DomainServices, DomainServicesParts, LookupClients, RuleService, ServiceContext, SettingsFeed,
+    DomainServices, DomainServicesParts, LookupClients, RuleService, ServiceContext,
 };
-use antiwire_store::Store;
+use antiwire_store::{SettingsFeed, Store};
 use antiwire_update::launcher::DetachedLauncher;
 use antiwire_update::service::no_helper;
 use antiwire_update::{Channel, UpdateService, UpdateSupport};

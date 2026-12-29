@@ -191,9 +191,10 @@ impl DnsBlockWorker {
         // The daemon's own lookups are recorded either way; `log_daemon_connections`
         // only decides whether they notify the user. Suppressing the row itself let a
         // process that adopted the daemon's file name erase its blocked-DNS history.
-        let own_lookup = !self.settings.log_daemon_connections.load(Ordering::Relaxed)
+        let settings = self.settings.current();
+        let own_lookup = !settings.log_daemon_connections
             && is_daemon_executable(self.daemon_path.as_deref(), &app.path);
-        if own_lookup || !self.settings.notify_threat_detected.load(Ordering::Relaxed) {
+        if own_lookup || !settings.notify_threat_detected {
             return;
         }
 

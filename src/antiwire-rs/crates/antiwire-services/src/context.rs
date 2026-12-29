@@ -4,10 +4,8 @@ use std::sync::Arc;
 
 use antiwire_events::AlertPublisher;
 use antiwire_platform::DataPaths;
-use antiwire_store::Store;
+use antiwire_store::{SettingsFeed, Store};
 use tokio_util::sync::CancellationToken;
-
-use crate::settings_feed::SettingsFeed;
 
 /// The shared dependencies of the background services.
 ///

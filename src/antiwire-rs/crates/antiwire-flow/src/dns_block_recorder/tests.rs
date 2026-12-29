@@ -9,7 +9,7 @@ use antiwire_policy::AppIdentity;
 
 use crate::test_support;
 use antiwire_platform::{SiemConfig, SiemExporter};
-use antiwire_store::ConnectionLogQuery;
+use antiwire_store::{ConnectionLogQuery, DaemonSetting};
 use netmetrics_core::Timestamp;
 use serde_json::Value;
 use tempfile::tempdir;
@@ -116,6 +116,7 @@ fn block_recorder_fixture(
     let recorder = DnsBlockRecorder::with_delay(
         Arc::clone(&app_resolver),
         Arc::clone(store),
+        SettingsFeed::load(Arc::clone(store)).expect("settings"),
         test_support::history_writer(store, &app_resolver),
         alerts,
         SiemExporter::new(SiemConfig::default()),
@@ -589,27 +590,6 @@ fn readmitted_dns_block_refreshes_its_queue_position() {
     );
 }
 
-#[test]
-fn update_settings_stores_both_flags() {
-    let dir = tempdir().expect("tempdir");
-    let (_store, _hub, recorder, _resolver) = recorder_fixture(dir.path());
-
-    recorder.update_settings(true, false);
-
-    assert!(
-        recorder
-            .settings
-            .log_daemon_connections
-            .load(Ordering::Relaxed)
-    );
-    assert!(
-        !recorder
-            .settings
-            .notify_threat_detected
-            .load(Ordering::Relaxed)
-    );
-}
-
 /// A worker for a test to run on its own thread, and the file its SIEM events go to.
 fn worker_fixture(dir: &Path) -> (Arc<Store>, AlertPublisher, DnsBlockWorker, PathBuf) {
     let store = test_support::open_store(dir);
@@ -626,17 +606,13 @@ fn worker_fixture(dir: &Path) -> (Arc<Store>, AlertPublisher, DnsBlockWorker, Pa
         publisher.clone(),
         SiemExporter::new(SiemConfig::default()),
     ));
-    let settings = Arc::new(RuntimeSettings {
-        log_daemon_connections: AtomicBool::new(true),
-        notify_threat_detected: AtomicBool::new(true),
-    });
     let worker = DnsBlockWorker {
         history: test_support::history_writer(&store, &resolver),
         app_resolver: resolver,
         sightings: DomainSightings::new(Arc::clone(&store), siem.clone()),
         alerts: publisher.clone(),
         siem,
-        settings,
+        settings: SettingsFeed::load(Arc::clone(&store)).expect("settings"),
         reconciliation_delay: Duration::ZERO,
         pending_reconciliations: Arc::default(),
         daemon_path: None,
@@ -716,10 +692,7 @@ fn saturated_queue_drains_and_sustained_load_preserves_every_admitted_event() {
         ),
         alerts: publisher,
         siem: SiemExporter::new(SiemConfig::default()),
-        settings: Arc::new(RuntimeSettings {
-            log_daemon_connections: AtomicBool::new(false),
-            notify_threat_detected: AtomicBool::new(false),
-        }),
+        settings: SettingsFeed::load(Arc::clone(&store)).expect("settings"),
         reconciliation_delay: Duration::ZERO,
         pending_reconciliations: Arc::clone(&pending),
         daemon_path: None,
@@ -1013,6 +986,7 @@ fn recorder_fixture(
     let recorder = DnsBlockRecorder::new(
         Arc::clone(&app_resolver),
         Arc::clone(&store),
+        SettingsFeed::load(Arc::clone(&store)).expect("settings"),
         test_support::history_writer(&store, &app_resolver),
         alerts.clone(),
         SiemExporter::new(SiemConfig::default()),
@@ -1110,6 +1084,48 @@ async fn daemon_blocks_persist_without_notifying_by_default() {
             ),
             Ok(None) | Err(_) => break,
         }
+    }
+}
+
+/// The settings that decide it are read at each block, so a change needs no restart.
+#[tokio::test]
+async fn a_block_notifies_as_the_settings_last_saved_say() {
+    let dir = tempdir().expect("tempdir");
+    let (_store, publisher, mut worker, _siem_path) = worker_fixture(dir.path());
+    let mut notifications = publisher.subscribe();
+    let (daemon, app) = ((5_007_201, "daemon.exe"), (5_007_202, "app.exe"));
+    let path = |name: &str| format!(r"C:\apps\{name}");
+    for (pid, name) in [daemon, app] {
+        let processes = worker.app_resolver.processes();
+        processes.started(pid, &path(name), name, 0);
+    }
+    worker.daemon_path = Some(PathBuf::from(path(daemon.1)));
+    let mut recent = RecentLru::new(8);
+    let mut block = |domain: &str, pid, threats, daemon_too| {
+        let saved = worker.settings.modify(|saved| {
+            Ok(DaemonSetting {
+                notify_threat_detected: threats,
+                log_daemon_connections: daemon_too,
+                ..saved.clone()
+            })
+        });
+        saved.expect("save");
+        let block = socket_owned_test_block(domain, pid, OffsetDateTime::now_utc());
+        worker.record(&block, &worker.asker(&block, true), &mut recent);
+    };
+    block("app-off.example", app.0, false, true);
+    block("daemon-off.example", daemon.0, true, false);
+    block("daemon-on.example", daemon.0, true, true);
+    block("app-on.example", app.0, true, false);
+
+    for told in ["daemon-on.example", "app-on.example"] {
+        let message = loop {
+            let alert = notifications.recv().await.expect("notification");
+            if alert.kind == AlertKind::MaliciousFlow {
+                break alert.message;
+            }
+        };
+        assert!(message.contains(told), "{message}");
     }
 }
 

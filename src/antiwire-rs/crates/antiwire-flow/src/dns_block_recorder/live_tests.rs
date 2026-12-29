@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use antiwire_dns::DnsBlockSink;
 use antiwire_events::TrafficStreamingHub;
-use antiwire_store::ConnectionLogQuery;
+use antiwire_store::{ConnectionLogQuery, SettingsFeed};
 use antiwire_tuning::{DNS_BLOCK_RECONCILIATION_DELAY, FLOW_EVENT_QUEUE_CAPACITY};
 use netmetrics::Ownership;
 use netmetrics_core::Timestamp;
@@ -53,6 +53,7 @@ fn a_blocked_lookup_names_who_asked_while_the_tracker_is_stalled() {
     let recorder = DnsBlockRecorder::new(
         Arc::clone(&fixture.resolver),
         Arc::clone(&fixture.store),
+        SettingsFeed::load(Arc::clone(&fixture.store)).expect("settings"),
         history_writer(&fixture.store, &fixture.resolver),
         fixture.publisher.clone(),
         fixture.siem.clone(),

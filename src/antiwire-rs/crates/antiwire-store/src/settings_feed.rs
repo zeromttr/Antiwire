@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
-use antiwire_store::{DaemonSetting, Store, StoreError};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+
+use crate::{DaemonSetting, Result, Store};
 
 /// The saved settings, and the one way services change them.
 ///
@@ -25,7 +26,7 @@ impl SettingsFeed {
     /// # Errors
     ///
     /// A store failure reading the settings.
-    pub fn load(store: Arc<Store>) -> Result<Self, StoreError> {
+    pub fn load(store: Arc<Store>) -> Result<Self> {
         let settings = store.get_settings()?;
         Ok(Self {
             store,
@@ -49,8 +50,8 @@ impl SettingsFeed {
     /// What `merge` returned, or a store failure; nothing is published.
     pub fn modify(
         &self,
-        merge: impl FnOnce(&DaemonSetting) -> Result<DaemonSetting, StoreError>,
-    ) -> Result<(DaemonSetting, DaemonSetting), StoreError> {
+        merge: impl FnOnce(&DaemonSetting) -> Result<DaemonSetting>,
+    ) -> Result<(DaemonSetting, DaemonSetting)> {
         let _publish = self.publish.lock();
         let (previous, updated) = self.store.modify_settings(merge)?;
         self.current.store(Arc::new(updated.clone()));

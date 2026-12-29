@@ -12,6 +12,7 @@ mod dns_front;
 mod error;
 mod models;
 mod remote_name;
+mod settings_feed;
 mod store;
 
 pub use ai_categories::{
@@ -31,6 +32,7 @@ pub use models::{
     activity_bucket_start, decode_blocklist_names, encode_blocklist_names,
 };
 pub use remote_name::{DomainEvidence, RemoteName};
+pub use settings_feed::SettingsFeed;
 pub use store::{
     DeletionFence, OutcomeRevision, Resident, ResidentDecision, SeenSubdomain, Store, SyncedData,
     normalize_domain_key,

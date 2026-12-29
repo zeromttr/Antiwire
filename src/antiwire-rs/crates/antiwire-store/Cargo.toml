@@ -17,6 +17,7 @@ antiwire-policy = { workspace = true }
 antiwire-secrets = { workspace = true }
 antiwire-tuning = { workspace = true }
 aes = "0.9"
+arc-swap = { workspace = true }
 data-encoding = { workspace = true }
 cbc = "0.2"
 getrandom = "0.4"

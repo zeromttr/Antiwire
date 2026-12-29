@@ -14,9 +14,9 @@ use antiwire_geo::{GeoIpLookup, OuiResolver};
 use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_services::{
-    DomainServices, DomainServicesParts, LookupClients, RuleService, ServiceContext, SettingsFeed,
+    DomainServices, DomainServicesParts, LookupClients, RuleService, ServiceContext,
 };
-use antiwire_store::{DaemonSetting, Store};
+use antiwire_store::{DaemonSetting, SettingsFeed, Store};
 use antiwire_tuning::{DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, UPDATE_CHECK_INTERVAL_HOURS};
 use antiwire_update::launcher::DetachedLauncher;
 use antiwire_update::service::{HelperLock, no_helper};
@@ -128,13 +128,10 @@ pub(crate) fn assemble_daemon_context(
     let dns_block_recorder = DnsBlockRecorder::new(
         app_resolver,
         Arc::clone(&store),
+        settings_feed.clone(),
         history.clone(),
         alerts.clone(),
         siem.clone(),
-    );
-    dns_block_recorder.update_settings(
-        settings.log_daemon_connections,
-        settings.notify_threat_detected,
     );
     let flow_tracker = Arc::new(
         FlowTracker::new(history.clone(), Arc::clone(&flow_processor))

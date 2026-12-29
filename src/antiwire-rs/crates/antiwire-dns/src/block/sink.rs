@@ -19,14 +19,6 @@ pub trait DnsBlockSink: Send + Sync {
         blocklist_names: &[String],
         blocked_at: Timestamp,
     );
-
-    /// Applies daemon settings that affect block recording side effects.
-    fn update_runtime_settings(
-        &self,
-        _log_daemon_connections: bool,
-        _notify_threat_detected: bool,
-    ) {
-    }
 }
 
 /// Receives stub answers so flow accounting can name connections.

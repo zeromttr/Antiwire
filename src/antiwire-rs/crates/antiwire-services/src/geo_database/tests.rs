@@ -6,14 +6,12 @@ use std::sync::Arc;
 use antiwire_events::{AlertKind, NotificationSubscription};
 use antiwire_geo::GeoIpLookup;
 
-use antiwire_store::DaemonSetting;
+use antiwire_store::{DaemonSetting, SettingsFeed};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use time::OffsetDateTime;
 
 use super::{GeoDatabaseService, GeoSource};
-
-use crate::settings_feed::SettingsFeed;
 
 /// Writes `body` as the download, or fails with `error`.
 pub(super) struct FakeSource {

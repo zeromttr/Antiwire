@@ -19,7 +19,7 @@ use antiwire_policy::{
     BlocklistBuilder, RuleEngine, SyncTarget, blocklist_sync_allow_hosts,
     blocklist_sync_interval_hours, is_builtin_list_id, resolve_sync_targets,
 };
-use antiwire_store::{DaemonSetting, StoreError, SyncedData};
+use antiwire_store::{DaemonSetting, SettingsFeed, StoreError, SyncedData};
 use parking_lot::RwLock;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
@@ -27,7 +27,6 @@ use tracing::{info, warn};
 
 use crate::background::BackgroundTasks;
 use crate::context::ServiceContext;
-use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
 
 use cache::{

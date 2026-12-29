@@ -531,6 +531,7 @@ dependencies = [
  "antiwire-policy",
  "antiwire-secrets",
  "antiwire-tuning",
+ "arc-swap",
  "cbc",
  "data-encoding",
  "getrandom 0.4.4",

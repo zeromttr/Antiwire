@@ -12,14 +12,13 @@ use antiwire_downloader::gunzip_file;
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_geo::GeoIpLookup;
 use antiwire_platform::DataPaths;
-use antiwire_store::{DaemonSetting, SyncedData};
+use antiwire_store::{DaemonSetting, SettingsFeed, SyncedData};
 use arc_swap::ArcSwap;
 use time::OffsetDateTime;
 use tracing::{info, warn};
 
 use crate::background::BackgroundTasks;
 use crate::context::ServiceContext;
-use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
 
 use source::{CITY_GZ_FILENAME, GeoSource};

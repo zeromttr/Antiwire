@@ -7,12 +7,11 @@ use std::sync::Arc;
 
 use antiwire_dns::{RecordInspector, UpstreamAddresses};
 use antiwire_lookup::{CertificateSearchResult, Registration};
-use antiwire_store::{DeletionFence, DomainLookup, SeenSubdomain, Store, StoreError};
+use antiwire_store::{DeletionFence, DomainLookup, SeenSubdomain, SettingsFeed, Store, StoreError};
 use time::OffsetDateTime;
 
 use crate::context::ServiceContext;
 use crate::lookup_clients::{CertificateLog, LookupClients, RegistryClient};
-use crate::settings_feed::SettingsFeed;
 
 #[cfg(test)]
 mod tests;

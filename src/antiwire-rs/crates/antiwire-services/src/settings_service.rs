@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use antiwire_dns::{DnsDependencies, DnsInterceptorSlot, apply_dns_settings_change};
 use antiwire_platform::{SiemConfig, SiemExporter};
-use antiwire_store::{DaemonSetting, StoreError};
+use antiwire_store::{DaemonSetting, SettingsFeed, StoreError};
 use antiwire_tuning::UPDATE_CHECK_INTERVAL_HOURS;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
@@ -13,7 +13,6 @@ use tokio_util::task::TaskTracker;
 use crate::geo_database::GeoDatabaseService;
 use crate::hosts_blocklist::HostsBlocklistService;
 use crate::rule_service::{RuleService, RuleServiceError, doh_block_wanted};
-use crate::settings_feed::SettingsFeed;
 
 /// Why a settings update was refused or failed. Nothing was saved.
 #[derive(Debug, thiserror::Error)]
@@ -181,12 +180,6 @@ async fn apply(
     gate: OwnedMutexGuard<()>,
 ) -> Vec<String> {
     let mut not_applied = Vec::new();
-    if let Some(sink) = &parts.dns.block_sink {
-        sink.update_runtime_settings(
-            updated.log_daemon_connections,
-            updated.notify_threat_detected,
-        );
-    }
 
     // First: this starts or stops the firewall, which the `DoH` block below is installed in.
     if previous.uses_packet_rules() != updated.uses_packet_rules()

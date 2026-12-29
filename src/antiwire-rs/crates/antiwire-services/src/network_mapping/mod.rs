@@ -16,7 +16,9 @@ use antiwire_geo::OuiResolver;
 use antiwire_netmap::{
     NetworkDeviceSnapshot, NetworkMappingState, ScanError, canonical_mac, validate_scan_ranges,
 };
-use antiwire_store::{NetworkDevice, NetworkDeviceWatch, NetworkScanRange, Store, StoreError};
+use antiwire_store::{
+    NetworkDevice, NetworkDeviceWatch, NetworkScanRange, SettingsFeed, Store, StoreError,
+};
 use parking_lot::RwLock;
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -26,7 +28,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::background::BackgroundTasks;
 use crate::context::ServiceContext;
-use crate::settings_feed::SettingsFeed;
 
 use scanner::NetworkScanner;
 

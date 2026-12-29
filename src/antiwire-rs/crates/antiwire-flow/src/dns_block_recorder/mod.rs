@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use antiwire_dns::DnsBlockSink;
 use antiwire_events::AlertPublisher;
 use antiwire_platform::SiemExporter;
-use antiwire_store::Store;
+use antiwire_store::{SettingsFeed, Store};
 use antiwire_tuning::{DNS_BLOCK_COLLAPSE_WINDOW, DNS_BLOCK_RECONCILIATION_DELAY};
 use netmetrics::Ownership;
 use netmetrics_core::Timestamp;
@@ -57,17 +57,11 @@ struct DnsBlockKey {
 pub struct DnsBlockRecorder {
     /// The worker's queue, `None` once the recorder has shut down.
     blocks: Mutex<Option<SyncSender<PendingBlock>>>,
-    settings: Arc<RuntimeSettings>,
     worker: Mutex<Option<JoinHandle<()>>>,
     history: HistoryWriter,
     dropped: AtomicU64,
     #[cfg(test)]
     pending_reconciliations: Arc<AtomicU64>,
-}
-
-struct RuntimeSettings {
-    log_daemon_connections: AtomicBool,
-    notify_threat_detected: AtomicBool,
 }
 
 struct DnsBlockWorker {
@@ -76,7 +70,8 @@ struct DnsBlockWorker {
     sightings: DomainSightings,
     alerts: AlertPublisher,
     siem: SiemExporter,
-    settings: Arc<RuntimeSettings>,
+    /// Says which blocks notify the user.
+    settings: SettingsFeed,
     reconciliation_delay: Duration,
     pending_reconciliations: Arc<AtomicU64>,
     /// Canonical path of the running daemon, so its own blocks are identified by
@@ -92,6 +87,7 @@ impl DnsBlockRecorder {
     pub fn new(
         app_resolver: Arc<AppIdResolver>,
         store: Arc<Store>,
+        settings: SettingsFeed,
         history: HistoryWriter,
         alerts: AlertPublisher,
         siem: SiemExporter,
@@ -99,6 +95,7 @@ impl DnsBlockRecorder {
         Self::with_delay(
             app_resolver,
             store,
+            settings,
             history,
             alerts,
             siem,
@@ -109,15 +106,12 @@ impl DnsBlockRecorder {
     fn with_delay(
         app_resolver: Arc<AppIdResolver>,
         store: Arc<Store>,
+        settings: SettingsFeed,
         history: HistoryWriter,
         alerts: AlertPublisher,
         siem: SiemExporter,
         reconciliation_delay: Duration,
     ) -> Arc<Self> {
-        let settings = Arc::new(RuntimeSettings {
-            log_daemon_connections: AtomicBool::new(false),
-            notify_threat_detected: AtomicBool::new(true),
-        });
         let pending_reconciliations = Arc::new(AtomicU64::new(0));
         let (blocks, queued) = mpsc::sync_channel(BLOCK_QUEUE_CAPACITY);
         let state = DnsBlockWorker {
@@ -126,7 +120,7 @@ impl DnsBlockRecorder {
             sightings: DomainSightings::new(store, siem.clone()),
             alerts,
             siem,
-            settings: Arc::clone(&settings),
+            settings,
             reconciliation_delay,
             pending_reconciliations: Arc::clone(&pending_reconciliations),
             daemon_path: daemon_executable_path(),
@@ -145,7 +139,6 @@ impl DnsBlockRecorder {
 
         Arc::new(Self {
             blocks: Mutex::new(blocks),
-            settings,
             worker: Mutex::new(worker),
             history,
             dropped: AtomicU64::new(0),
@@ -159,15 +152,6 @@ impl DnsBlockRecorder {
     #[must_use]
     pub fn pending_reconciliation_count(&self) -> u64 {
         self.pending_reconciliations.load(Ordering::Relaxed)
-    }
-
-    pub fn update_settings(&self, log_daemon_connections: bool, notify_threat_detected: bool) {
-        self.settings
-            .log_daemon_connections
-            .store(log_daemon_connections, Ordering::Relaxed);
-        self.settings
-            .notify_threat_detected
-            .store(notify_threat_detected, Ordering::Relaxed);
     }
 
     /// Hands over the blocks still queued and waits a bounded time for that.
@@ -193,10 +177,6 @@ impl DnsBlockSink for DnsBlockRecorder {
         blocked_at: Timestamp,
     ) {
         self.enqueue(domain, ownership, blocklist_names, blocked_at);
-    }
-
-    fn update_runtime_settings(&self, log_daemon_connections: bool, notify_threat_detected: bool) {
-        self.update_settings(log_daemon_connections, notify_threat_detected);
     }
 }
 
