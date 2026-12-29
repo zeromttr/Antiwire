@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use antiwire_code_signing::{SignatureVerifier, SystemVerifier};
 use antiwire_enforce::EnforcementClient;
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_policy::{RuleEngine, RuleTargetKind};
@@ -19,6 +20,8 @@ pub struct RuleService {
     pub(super) enforce: EnforcementClient,
     pub(super) alerts: AlertPublisher,
     pub(super) health: Mutex<super::load::Health>,
+    /// Tells who signed the program a rule is on.
+    pub(super) signatures: Arc<dyn SignatureVerifier>,
     /// Held for the whole of every change and every listing. A change spans
     /// the store, the engine, and the firewall, each with its own lock;
     /// without this, two changes could interleave between them, and a
@@ -63,6 +66,7 @@ impl RuleService {
             enforce,
             alerts,
             health: Mutex::default(),
+            signatures: Arc::new(SystemVerifier),
             gate: Mutex::new(()),
             domain_rule_changed: Box::new(|| {}),
         }
@@ -77,6 +81,13 @@ impl RuleService {
     #[must_use]
     pub fn on_domain_rule_change(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.domain_rule_changed = Box::new(hook);
+        self
+    }
+
+    /// Has `signatures` tell who signed a program, in place of the operating system.
+    #[cfg(test)]
+    pub(super) fn with_signatures(mut self, signatures: Arc<dyn SignatureVerifier>) -> Self {
+        self.signatures = signatures;
         self
     }
 
@@ -114,8 +125,9 @@ impl RuleService {
         }
     }
 
-    /// Holds the gate for a read, so it never sees a change halfway through.
-    pub(super) fn read_gate(&self) -> MutexGuard<'_, ()> {
+    /// Holds the gate for what changes no rule in effect, such as a read, so it never sees a
+    /// change halfway through.
+    pub(super) fn hold_gate(&self) -> MutexGuard<'_, ()> {
         self.gate.lock()
     }
 

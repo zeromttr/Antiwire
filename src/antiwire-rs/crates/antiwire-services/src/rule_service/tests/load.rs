@@ -1,7 +1,7 @@
 //! Startup: installing the saved rules.
 
 use antiwire_policy::{RuleDirection, RuleTargetKind, TargetType, Verdict};
-use antiwire_store::FirewallRule;
+use antiwire_store::{FirewallRule, RuleSigner};
 use time::OffsetDateTime;
 
 use super::{country, harness, rule};
@@ -14,6 +14,7 @@ fn saved_rule(target_type: RuleTargetKind, target: &str) -> FirewallRule {
         action: Verdict::Block,
         direction: RuleDirection::Outbound,
         created_at: OffsetDateTime::now_utc(),
+        signer: RuleSigner::Unchecked,
     }
 }
 

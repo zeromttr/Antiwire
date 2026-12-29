@@ -10,6 +10,7 @@ mod request;
 mod retarget;
 mod rules;
 mod service;
+mod signer;
 #[cfg(test)]
 mod tests;
 
@@ -21,3 +22,4 @@ pub use request::{
 pub use retarget::RetargetOutcome;
 pub use rules::DomainBlock;
 pub use service::RuleService;
+pub use signer::HeldAllow;

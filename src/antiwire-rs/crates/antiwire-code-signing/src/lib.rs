@@ -1,0 +1,26 @@
+//! Who signed an executable, as the operating system verifies it, and whether two signers
+//! are the same.
+//!
+//! This crate reads, verifies and compares signatures, and nothing else: what a signer is
+//! allowed, and what happens when it changes, is decided by its callers.
+//!
+//! A signature changes with every build, so what is compared is the verified [`Signer`].
+//! Only local files are read, and nothing is fetched to verify one.
+
+mod finding;
+#[cfg(any(windows, target_os = "macos"))]
+mod local_file;
+mod signer;
+mod stamp;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+mod verifier;
+
+#[cfg(windows)]
+mod authenticode;
+#[cfg(target_os = "macos")]
+mod codesign;
+
+pub use finding::{Finding, UnknownReason, Verification};
+pub use signer::{Comparison, Signer};
+pub use verifier::{SignatureVerifier, SystemVerifier};

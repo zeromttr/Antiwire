@@ -179,7 +179,7 @@ fn an_application_rule_follows_its_executable_and_is_installed_there_later() {
 
     let outcome = h
         .service
-        .retarget_app_rules(APP, APP_MOVED, true)
+        .retarget_app_rules(APP, APP_MOVED)
         .expect("retarget");
 
     assert_eq!(outcome.moved, 1);

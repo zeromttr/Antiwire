@@ -311,7 +311,8 @@ export interface SettingsDto {
 
 const IPC_TIMEOUT_MS = 15_000;
 /**
- * Connect, capture, export, blocklist sync, and a settings save can outlive a single 10s RPC.
+ * Connect, capture, export, blocklist sync, a new rule, and a settings save can outlive a
+ * single 10s RPC.
  * Longer than the main process's 120s slow-RPC deadline, so the daemon's own
  * error reaches the user rather than a generic timeout.
  */
@@ -504,7 +505,8 @@ export const api = {
     targetValue: string,
     action: string,
     direction: RuleDirection = 'OUTBOUND',
-  ) => call<boolean>('add_rule', { targetType, targetValue, action, direction }),
+  ) =>
+    call<boolean>('add_rule', { targetType, targetValue, action, direction }, LONG_IPC_TIMEOUT_MS),
   removeRule: (id: number, targetType: string, targetValue: string, action: string) =>
     mutation('remove_rule', { id, targetType, targetValue, action }),
   addCountryRule: (

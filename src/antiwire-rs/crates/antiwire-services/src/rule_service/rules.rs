@@ -1,7 +1,7 @@
 //! Rules on one application, address, or domain; listing; domain explanations.
 
 use antiwire_policy::{DomainBlockSource, RuleTargetKind, TargetType, Verdict};
-use antiwire_store::FirewallRule;
+use antiwire_store::{FirewallRule, RuleSigner};
 use time::OffsetDateTime;
 
 use super::classify::{normalize_target, rule_snapshot};
@@ -9,6 +9,7 @@ use super::country::country_summaries;
 use super::error::{Result, RuleServiceError};
 use super::request::{NewRule, RuleListing, RuleSelector};
 use super::service::RuleService;
+use super::signer::may_have_signer;
 
 /// Why the policy blocks a domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,16 +24,15 @@ impl RuleService {
     /// Saves `rule` and puts it into effect. Returns the rule as saved, with
     /// its id and normalized target.
     ///
+    /// An allow on an application is in effect before its program is read to record who
+    /// signed it, which takes seconds for a large one.
+    ///
     /// # Errors
     ///
     /// [`RuleServiceError::Invalid`](super::RuleServiceError::Invalid) for a
     /// target that does not normalize. Otherwise a store or firewall failure;
     /// the change is then undone.
     pub fn add_rule(&self, rule: &NewRule) -> Result<FirewallRule> {
-        let guard = self.begin_change();
-        if rule.target_type != TargetType::Dns {
-            self.require_packet_rules()?;
-        }
         let mut stored = FirewallRule {
             id: 0,
             target_type: RuleTargetKind::from(rule.target_type),
@@ -40,15 +40,32 @@ impl RuleService {
             action: rule.verdict,
             direction: rule.direction,
             created_at: OffsetDateTime::now_utc(),
+            signer: RuleSigner::Unchecked,
         };
         let mut snapshot = rule_snapshot(&stored)?;
         stored.target_value.clone_from(&snapshot.target);
+
+        let guard = self.begin_change();
+        if rule.target_type != TargetType::Dns {
+            self.require_packet_rules()?;
+        }
         stored.id = self.store.insert_rule(&stored)?;
         snapshot.id = stored.id;
         guard.put_saved_in_effect(snapshot)?;
         drop(guard);
         if rule.target_type == TargetType::Dns {
             self.domain_rule_changed();
+        }
+        if may_have_signer(&stored) {
+            match self.record_signer(&stored) {
+                Ok(signer) => stored.signer = signer,
+                Err(error) => tracing::warn!(
+                    rule_id = stored.id,
+                    %error,
+                    "could not record who signed the program of an allow rule; it is tried again \
+                     when the daemon next starts"
+                ),
+            }
         }
         Ok(stored)
     }
@@ -99,7 +116,7 @@ impl RuleService {
     ///
     /// A store failure.
     pub fn list(&self) -> Result<RuleListing> {
-        let _gate = self.read_gate();
+        let _gate = self.hold_gate();
         let (countries, rules) = self
             .store
             .list_rules()?

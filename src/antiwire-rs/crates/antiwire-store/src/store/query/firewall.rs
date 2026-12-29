@@ -7,13 +7,13 @@ use rusqlite::Row;
 use antiwire_policy::{RuleDirection, RuleTargetKind, Verdict};
 
 use crate::error::{Result, StoreError};
-use crate::models::{FirewallRule, format_timestamp};
+use crate::models::{FirewallRule, RuleSigner, format_timestamp};
 
 use crate::store::{get_timestamp, row_id_to_i32};
 
 macro_rules! select_rules {
     ($clause:literal) => {
-        concat!("SELECT id, target_type, target_value, action, direction, created_at FROM firewall_rules ", $clause)
+        concat!("SELECT id, target_type, target_value, action, direction, created_at, signer_key FROM firewall_rules ", $clause)
     };
 }
 
@@ -75,14 +75,16 @@ impl crate::store::Store {
     pub fn insert_rule_with_cidrs(&self, rule: &FirewallRule, cidrs: &[String]) -> Result<i32> {
         self.db.transaction(|tx| {
             tx.execute(
-                "INSERT INTO firewall_rules (target_type, target_value, action, direction, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO firewall_rules
+                     (target_type, target_value, action, direction, created_at, signer_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 rusqlite::params![
                     rule.target_type.as_str(),
                     rule.target_value,
                     rule.action.as_str(),
                     rule.direction.as_str(),
                     format_timestamp(rule.created_at),
+                    rule.signer.as_stored(),
                 ],
             )?;
             let rule_id = row_id_to_i32(tx.last_insert_rowid())?;
@@ -145,7 +147,8 @@ impl crate::store::Store {
     pub fn update_rule(&self, rule: &FirewallRule) -> Result<()> {
         let updated = self.db.execute(
             "UPDATE firewall_rules
-             SET target_type = ?2, target_value = ?3, action = ?4, direction = ?5, created_at = ?6
+             SET target_type = ?2, target_value = ?3, action = ?4, direction = ?5, created_at = ?6,
+                 signer_key = ?7
              WHERE id = ?1",
             rusqlite::params![
                 rule.id,
@@ -154,12 +157,24 @@ impl crate::store::Store {
                 rule.action.as_str(),
                 rule.direction.as_str(),
                 format_timestamp(rule.created_at),
+                rule.signer.as_stored(),
             ],
         )?;
         if updated == 0 {
             return Err(StoreError::RuleNotFound(rule.id));
         }
         Ok(())
+    }
+
+    /// Records `signer` for `rule`, unless its signer was recorded or its target changed since
+    /// it was read. Returns whether it was recorded.
+    pub fn record_rule_signer(&self, rule: &FirewallRule, signer: &RuleSigner) -> Result<bool> {
+        let recorded = self.db.execute(
+            "UPDATE firewall_rules SET signer_key = ?3
+             WHERE id = ?1 AND target_value = ?2 AND signer_key IS NULL",
+            rusqlite::params![rule.id, rule.target_value, signer.as_stored()],
+        )?;
+        Ok(recorded > 0)
     }
 
     /// Deletes a firewall rule by id.
@@ -204,6 +219,7 @@ fn read_firewall_rule(row: &Row<'_>) -> rusqlite::Result<Result<FirewallRule>> {
         action,
         direction,
         created_at: get_timestamp(row, 5)?,
+        signer: RuleSigner::from_stored(row.get(6)?),
     }))
 }
 

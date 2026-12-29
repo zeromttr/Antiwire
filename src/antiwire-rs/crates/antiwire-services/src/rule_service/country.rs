@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use antiwire_policy::{CountrySnapshot, RuleTargetKind};
-use antiwire_store::{FirewallRule, Store};
+use antiwire_store::{FirewallRule, RuleSigner, Store};
 use ipnet::IpNet;
 use time::OffsetDateTime;
 
@@ -117,6 +117,7 @@ impl RuleService {
             action: block.verdict,
             direction: block.direction,
             created_at: OffsetDateTime::now_utc(),
+            signer: RuleSigner::Unchecked,
         };
         let saved: Vec<String> = networks.iter().map(ToString::to_string).collect();
         let networks = self.effective_networks(networks)?;

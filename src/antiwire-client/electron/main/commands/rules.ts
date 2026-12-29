@@ -30,17 +30,25 @@ export const ruleCommands = {
     };
   }),
 
+  /**
+   * The daemon reads the whole program an allow is for before it answers, and a game can be
+   * close to a gigabyte, so this gets the slow deadline.
+   */
   add_rule: command(
     { targetType: arg.text(32), targetValue: arg.text(4096), action, direction },
     async (a) =>
       (
-        await daemon.unary('AddRule', {
-          id: 0,
-          targetType: a.targetType,
-          targetValue: a.targetValue,
-          action: a.action,
-          direction: a.direction ?? '',
-        })
+        await daemon.unary(
+          'AddRule',
+          {
+            id: 0,
+            targetType: a.targetType,
+            targetValue: a.targetValue,
+            action: a.action,
+            direction: a.direction ?? '',
+          },
+          'slow',
+        )
       ).success,
   ),
 
