@@ -8,8 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
-use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RecordType};
 use hickory_resolver::net::{DnsError as HickoryDnsError, NetError};
 
@@ -21,7 +20,7 @@ use super::endpoint::parse_upstream_endpoints;
 use super::error_kind::{empty_answer_for_error, is_benign_empty_answer, upstream_error_kind};
 use super::*;
 use crate::settings::DnsProtocol;
-use crate::upstream::providers;
+use crate::upstream::{UpstreamError, providers};
 
 fn query(id: u16, name: &str) -> Message {
     let mut message = crate::test_support::a_query(id, name);
@@ -381,7 +380,7 @@ async fn a_cut_short_exchange_still_counts_one_failure() {
     let result = upstream
         .exchange(&query(1, "short.test."), Some(Duration::from_millis(80)))
         .await;
-    assert!(matches!(result, Err(NetError::Timeout)));
+    assert!(matches!(result, Err(UpstreamError::Net(NetError::Timeout))));
     assert!(
         wait_until(DOH_FORWARD_TIMEOUT * 2, || {
             upstream.tiers[0].health.consecutive_failures() == 1
@@ -393,48 +392,6 @@ async fn a_cut_short_exchange_still_counts_one_failure() {
         !upstream.endpoints_degraded(),
         "one failure is below the threshold"
     );
-}
-
-#[tokio::test]
-async fn a_clients_tcp_keepalive_option_is_not_forwarded() {
-    let server = SwitchableUdp::start(true).await;
-    let upstream = tiered(&[&[server.addr]]);
-    let mut request = query(1, "keepalive.test.");
-    let mut edns = Edns::new();
-    edns.options_mut().insert(EdnsOption::Unknown(
-        u16::from(EdnsCode::Keepalive),
-        Vec::new(),
-    ));
-    edns.options_mut()
-        .insert(EdnsOption::Subnet("192.168.1.0/24".parse().unwrap()));
-    edns.options_mut().insert(EdnsOption::Unknown(
-        u16::from(EdnsCode::Padding),
-        vec![0; 32],
-    ));
-    request.set_edns(edns);
-
-    upstream.exchange(&request, None).await.expect("answer");
-    let forwarded = server
-        .last_query
-        .lock()
-        .clone()
-        .expect("query reached the server");
-    assert!(
-        forwarded
-            .edns
-            .as_ref()
-            .and_then(|edns| edns.option(EdnsCode::Keepalive))
-            .is_none()
-    );
-    for code in [EdnsCode::Subnet, EdnsCode::Padding] {
-        assert!(
-            forwarded
-                .edns
-                .as_ref()
-                .and_then(|edns| edns.option(code))
-                .is_none()
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -633,7 +590,10 @@ async fn truncated_answers_do_not_take_a_tier_down() {
             .await
             .err()
             .expect("truncated on both transports");
-        assert!(matches!(error, NetError::Truncated), "{error}");
+        assert!(
+            matches!(error, UpstreamError::Net(NetError::Truncated)),
+            "{error}"
+        );
     }
     assert!(!upstream.endpoints_degraded());
     assert_eq!(upstream.tiers[0].health.consecutive_failures(), 0);
@@ -985,7 +945,7 @@ fn empty_answer_for_error_preserves_query() {
         Name::from_ascii("example.test.").expect("name"),
         RecordType::HTTPS,
     ));
-    let error = resolve_error_msg("no records found");
+    let error = NetError::from("no records found");
     let response = empty_answer_for_error(&query, &error);
     assert_eq!(
         response.metadata.response_code,
@@ -1045,7 +1005,7 @@ fn empty_answer_for_error_keeps_the_authority_section() {
     assert_eq!(response.authorities.len(), 1);
     assert_eq!(
         crate::response_cache::ResponseCache::message_ttl_seconds(&response),
-        12,
+        Some(12),
         "SOA-derived negative TTL reaches the cache"
     );
 }
@@ -1073,7 +1033,7 @@ fn empty_answer_for_error_falls_back_to_the_bare_soa() {
     assert_eq!(response.authorities.len(), 1);
     assert_eq!(
         crate::response_cache::ResponseCache::message_ttl_seconds(&response),
-        9
+        Some(9)
     );
 }
 

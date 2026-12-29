@@ -276,12 +276,11 @@ fn rejects_multi_question_and_non_query_messages_and_ignores_responses() {
 }
 
 #[test]
-fn cache_key_separates_edns_dnssec_and_checking_disabled_variants() {
+fn cache_key_separates_recursion_dnssec_and_checking_disabled_variants() {
     let plain = CacheKey::from_query("example.example", RecordType::A);
     let variants = [
         QueryFlags::RECURSION_DESIRED,
-        QueryFlags::EDNS,
-        QueryFlags::EDNS | QueryFlags::DNSSEC_OK,
+        QueryFlags::DNSSEC_OK,
         QueryFlags::CHECKING_DISABLED,
     ];
     for flags in variants {
@@ -307,7 +306,7 @@ fn parsed_flags_follow_the_client_query() {
     assert_eq!(key.domain, "example.example");
     assert_eq!(
         key.flags,
-        QueryFlags::EDNS | QueryFlags::DNSSEC_OK | QueryFlags::CHECKING_DISABLED
+        QueryFlags::DNSSEC_OK | QueryFlags::CHECKING_DISABLED
     );
 
     // A reconstructed prefetch query must carry the same terms.
@@ -315,74 +314,25 @@ fn parsed_flags_follow_the_client_query() {
     assert_eq!(QueryFlags::from_request(&refreshed), key.flags);
 }
 
+/// Records outside the question and EDNS options never reach the upstream, so
+/// a query that carries them still asks what its cache key says.
 #[test]
-fn records_outside_the_question_bypass_the_shared_cache() {
+fn only_a_signed_query_bypasses_the_shared_cache() {
     use hickory_proto::rr::rdata::tsig::{TSIG, TsigAlgorithm};
 
     let mut query = hint_answer(std::net::Ipv4Addr::LOCALHOST, 60);
     query.metadata.message_type = MessageType::Query;
+    let mut edns = Edns::new();
+    edns.flags_mut().z = 1;
+    edns.options_mut()
+        .insert(EdnsOption::Unknown(3, Vec::new()));
+    query.set_edns(edns);
     let eligible = |request: &Message| parse_query(request).expect("parse").cache_eligible;
-    assert!(!eligible(&query));
-    query.authorities = std::mem::take(&mut query.answers);
-    assert!(!eligible(&query));
-    query.additionals = std::mem::take(&mut query.authorities);
-    assert!(!eligible(&query));
-    query.additionals.clear();
     assert!(eligible(&query));
+
     let tsig = TSIG::new(TsigAlgorithm::HmacSha256, 0, 300, vec![], 1, None, vec![]);
     query.signature = Some(Box::new(Record::from_rdata(Name::root(), 0, tsig)));
     assert!(!eligible(&query));
-}
-
-#[test]
-fn edns_options_and_nonstandard_fields_bypass_the_cache() {
-    let request_with = |edns: Edns| {
-        let mut request = Message::new(0, MessageType::Query, OpCode::Query);
-        request.set_edns(edns);
-        request.add_query(Query::query(
-            Name::from_ascii("example.example.").expect("name"),
-            RecordType::A,
-        ));
-        parse_query(&request).expect("parse").cache_eligible
-    };
-
-    let standard = Edns::new();
-    assert!(request_with(standard));
-
-    for code in [8, 11, 12] {
-        let mut harmless = Edns::new();
-        harmless
-            .options_mut()
-            .insert(EdnsOption::Unknown(code, Vec::new()));
-        assert!(request_with(harmless));
-    }
-    // A cookie and an unrecognised option are never forwarded, so they
-    // cannot change the upstream answer either.
-    let mut cookie = Edns::new();
-    cookie
-        .options_mut()
-        .insert(EdnsOption::Unknown(10, vec![0; 8]));
-    assert!(request_with(cookie));
-
-    let mut unknown = Edns::new();
-    unknown
-        .options_mut()
-        .insert(EdnsOption::Unknown(65_001, vec![1]));
-    assert!(request_with(unknown));
-
-    // NSID is forwarded and changes the answer's OPT.
-    let mut nsid = Edns::new();
-    nsid.options_mut()
-        .insert(EdnsOption::Unknown(3, Vec::new()));
-    assert!(!request_with(nsid));
-
-    let mut with_version = Edns::new();
-    with_version.set_version(1);
-    assert!(!request_with(with_version));
-
-    let mut with_z_flag = Edns::new();
-    with_z_flag.flags_mut().z = 1;
-    assert!(!request_with(with_z_flag));
 }
 
 #[test]

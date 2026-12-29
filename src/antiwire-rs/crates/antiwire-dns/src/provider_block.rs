@@ -15,9 +15,8 @@
 
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::RData;
-use hickory_proto::rr::rdata::opt::EdnsOption;
 
-use crate::ede::{EDE_BLOCKED, EDE_FILTERED, EDNS_OPTION_CODE_EDE};
+use crate::ede::{self, EDE_BLOCKED, EDE_FILTERED};
 use crate::upstream::{WithholdShape, upstream_host, withhold_shape};
 
 /// Stored blocked-by value when the configured resolver withheld the name.
@@ -67,21 +66,14 @@ fn upstream_answer_is_provider_block(endpoints: &[String], message: &Message) ->
 }
 
 fn ede_is_policy_block(message: &Message) -> bool {
-    let Some(edns) = message.edns.as_ref() else {
-        return false;
-    };
-    let Some(option) = edns.option(hickory_proto::rr::rdata::opt::EdnsCode::from(
-        EDNS_OPTION_CODE_EDE,
-    )) else {
-        return false;
-    };
-    match option {
-        EdnsOption::Unknown(_, data) if data.len() >= 2 => {
-            let info = u16::from_be_bytes([data[0], data[1]]);
-            info == EDE_BLOCKED || info == EDE_FILTERED
-        }
-        _ => false,
-    }
+    message.edns.as_ref().is_some_and(|edns| {
+        // RFC 8914 §3: a response may carry more than one.
+        edns.options()
+            .as_ref()
+            .iter()
+            .filter_map(|(_, option)| ede::info_code(option))
+            .any(|code| matches!(code, EDE_BLOCKED | EDE_FILTERED))
+    })
 }
 
 fn answers_are_unspecified(message: &Message) -> bool {
@@ -229,6 +221,17 @@ mod tests {
             &google,
             &with_ede(EDE_BLOCKED)
         ));
+    }
+
+    #[test]
+    fn a_block_is_found_behind_another_extended_error() {
+        let mut message = with_ede(crate::ede::EDE_STALE_ANSWER);
+        let endpoints = endpoints(&["https://dns.google/dns-query"]);
+        assert!(!upstream_answer_is_provider_block(&endpoints, &message));
+        let edns = message.edns.as_mut().expect("an OPT record");
+        edns.options_mut()
+            .insert(build_ede_option(EDE_FILTERED, None));
+        assert!(upstream_answer_is_provider_block(&endpoints, &message));
     }
 
     #[test]

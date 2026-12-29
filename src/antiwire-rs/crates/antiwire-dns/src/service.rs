@@ -524,8 +524,7 @@ fn encode(
 
 /// Response OPT record, or `None` when the client sent none.
 ///
-/// RFC 6891 forbids returning an OPT record to a client that did not send one —
-/// which is also why [`crate::response_cache::QueryFlags`] keys the cache on it.
+/// RFC 6891 §7 forbids returning an OPT record to a client that did not send one.
 /// The advertised payload size is the client's, so the encoder truncates at
 /// exactly what the client said it can receive.
 ///

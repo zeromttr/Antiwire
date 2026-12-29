@@ -5,12 +5,15 @@
 //! tiers, while a plain `DoH` list is one. Each tier is a single Hickory
 //! `NameServerPool`, which races its servers and orders them by observed
 //! round-trip time. [`exchange`] tries the tiers in order, [`tier`] tracks
-//! which of them are down, [`endpoint`] parses the configuration, and
-//! [`error_kind`] labels transport failures for logs.
+//! which of them are down, [`message`] builds the query they send,
+//! [`endpoint`] parses the configuration, and [`error_kind`] labels transport
+//! failures for logs.
 
+mod connections;
 mod endpoint;
 mod error_kind;
 mod exchange;
+mod message;
 mod runtime;
 #[cfg(test)]
 mod tests;
@@ -31,8 +34,8 @@ use antiwire_tuning::{DNS_TRANSPORT_RETRY_ATTEMPTS, DNS_TRANSPORT_TIMEOUT};
 use crate::Result;
 use crate::settings::DnsProtocol;
 
+use self::connections::UpstreamConnections;
 use self::endpoint::{UpstreamEndpoint, collect_upstream_endpoints};
-use self::runtime::UpstreamRuntime;
 use self::tier::Tier;
 
 pub(super) use self::error_kind::is_dns_level_error;
@@ -199,7 +202,7 @@ fn build_from_tiers(
         .flat_map(|endpoints| endpoints.iter())
         .any(|endpoint| endpoint.protocol.is_encrypted());
     let pool_context = Arc::new(PoolContext::new(opts, tls::upstream_tls_config(encrypted)?));
-    let provider = UpstreamRuntime::new();
+    let provider = UpstreamConnections::new();
     let tiers: Vec<Arc<Tier>> = groups
         .iter()
         .map(|endpoints| {
@@ -246,8 +249,4 @@ fn transport_tag(protocol: DnsProtocol) -> &'static str {
         DnsProtocol::Tcp => "TCP",
         DnsProtocol::Udp => "UDP",
     }
-}
-
-pub(super) fn resolve_error_msg(message: impl Into<String>) -> hickory_resolver::net::NetError {
-    hickory_resolver::net::NetError::Msg(message.into())
 }

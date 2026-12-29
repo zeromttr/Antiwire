@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use hickory_proto::op::Message;
-use hickory_resolver::net::NetError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
@@ -16,7 +15,8 @@ use antiwire_tuning::{
     DNS_UPSTREAM_ADMISSION_TIMEOUT,
 };
 
-use super::resolver::{UpstreamAnswer, UpstreamDns, resolve_error_msg};
+use super::error::{NotSent, UpstreamError};
+use super::resolver::{UpstreamAnswer, UpstreamDns};
 
 /// Whether upstream work is client-visible or speculative refresh/prefetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +140,7 @@ impl UpstreamAdmission {
         &self,
         request: &Message,
         permits: AdmissionPermits,
-    ) -> Result<UpstreamAnswer, NetError> {
+    ) -> Result<UpstreamAnswer, UpstreamError> {
         self.inner
             .exchange_guarded(request, None, Some(Arc::new(permits)))
             .await
@@ -152,12 +152,12 @@ impl UpstreamAdmission {
         request: &Message,
         class: AdmissionClass,
         remaining_budget: Option<std::time::Duration>,
-    ) -> Result<UpstreamAnswer, NetError> {
+    ) -> Result<UpstreamAnswer, UpstreamError> {
         let acquire_started = std::time::Instant::now();
         let permits = self
             .acquire(class, remaining_budget)
             .await
-            .ok_or_else(|| resolve_error_msg(super::ADMISSION_DENIED))?;
+            .ok_or(NotSent::AdmissionDenied)?;
         let leftover =
             remaining_budget.map(|budget| budget.saturating_sub(acquire_started.elapsed()));
         self.inner

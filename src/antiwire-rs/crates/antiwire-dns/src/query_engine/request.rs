@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use hickory_proto::op::{Edns, Message, OpCode, ResponseCode};
+use hickory_proto::op::{Message, OpCode, ResponseCode};
 use hickory_proto::rr::{DNSClass, RecordType};
 
 use crate::dns_name::is_at_or_below;
@@ -17,10 +17,9 @@ use crate::{DnsError, Result};
 pub(crate) struct PreparedQuery {
     pub(super) qtype: RecordType,
     pub(super) cache_key: CacheKey,
-    /// Options whose response semantics are not represented by the cache key
-    /// bypass caching. Options never forwarded upstream (see
-    /// `upstream::forwards_edns_option`) do not make an otherwise standard
-    /// query miss.
+    /// False only for a signed query, which goes upstream as the client sent
+    /// it. The upstream query for any other is built from what the cache key
+    /// holds, so nothing else in it can change the answer.
     pub(super) cache_eligible: bool,
     /// Explicit user allow rule matched: automatic AI blocking must not
     /// override it. Retained so AI integration never discards an allow.
@@ -82,26 +81,8 @@ pub(super) fn parse_query(request: &Message) -> Result<PreparedQuery> {
     Ok(PreparedQuery {
         qtype,
         cache_key,
-        cache_eligible: request.signature.is_none()
-            && request.answers.is_empty()
-            && request.authorities.is_empty()
-            && request.additionals.is_empty()
-            && request.edns.as_ref().is_none_or(cache_safe_edns),
+        cache_eligible: request.signature.is_none(),
         explicit_allow: false,
         ai_domain_valid: OnceLock::new(),
     })
-}
-
-/// Returns whether an EDNS request can be reconstructed exactly from the
-/// compact cache key. Payload size is deliberately excluded: it affects
-/// transport truncation, not the upstream answer semantics.
-fn cache_safe_edns(edns: &Edns) -> bool {
-    edns.version() == 0
-        && edns.rcode_high() == 0
-        && edns.flags().z == 0
-        && edns
-            .options()
-            .as_ref()
-            .iter()
-            .all(|(code, _)| !crate::upstream::forwards_edns_option(*code))
 }

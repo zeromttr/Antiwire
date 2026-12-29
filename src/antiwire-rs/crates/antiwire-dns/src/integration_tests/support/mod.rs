@@ -106,6 +106,8 @@ pub struct MockUpstreamConfig {
     pub servfail: bool,
     /// Set AD on every reply, as a validating resolver would.
     pub authentic_data: bool,
+    /// The RFC 8914 error on every reply: its info code and text.
+    pub extended_error: Option<(u16, &'static str)>,
     /// When set, reply with only a CNAME to this name and no address, as a
     /// resolver does when it will not resolve the target itself.
     pub alias_to: Option<&'static str>,
@@ -122,6 +124,7 @@ impl Default for MockUpstreamConfig {
             negative: None,
             servfail: false,
             authentic_data: false,
+            extended_error: None,
             alias_to: None,
         }
     }
@@ -150,6 +153,12 @@ fn mock_response(config: &MockUpstreamConfig, request: &Message) -> Message {
         None => build_a_response(request, config.ttl, config.answer_ipv4, config.answer_count),
     };
     response.metadata.authentic_data = config.authentic_data;
+    if let Some((info_code, text)) = config.extended_error {
+        let mut edns = hickory_proto::op::Edns::new();
+        edns.options_mut()
+            .insert(crate::ede::build_ede_option(info_code, Some(text)));
+        response.set_edns(edns);
+    }
     response
 }
 

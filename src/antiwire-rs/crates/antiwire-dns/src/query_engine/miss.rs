@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use antiwire_policy::PolicyEngine;
 use antiwire_tuning::{
-    DNS_QUERY_DEADLINE, DNS_STALE_ANSWER_TIMER, DNS_STALE_ANSWER_TIMER_WHILE_FAILING,
+    DNS_NEGATIVE_ANSWER_TTL_SECONDS, DNS_QUERY_DEADLINE, DNS_STALE_ANSWER_TIMER,
+    DNS_STALE_ANSWER_TIMER_WHILE_FAILING,
 };
 use hickory_proto::op::Message;
 use hickory_proto::rr::RecordType;
@@ -14,7 +15,7 @@ use tracing::{debug, info, warn};
 use super::QueryEngine;
 use super::request::PreparedQuery;
 use super::response::{PreparedResponse, prepare_cached_message, prepare_uncached_message};
-use crate::messages::{build_lookup_failure_response, build_nodata_response};
+use crate::messages::{build_lookup_failure_response, build_nodata_response, synthetic_soa};
 use crate::port_mapper::QueryClient;
 use crate::query_context::DnsQueryContext;
 use crate::rebinding::message_find_rebinding_address;
@@ -298,11 +299,11 @@ where
                 );
                 // Recorded here, once per fetch, rather than by every waiter
                 // coalesced onto it.
-                if miss.cache_eligible && !crate::upstream::query_never_sent(&error) {
+                if miss.cache_eligible && !error.never_sent() {
                     self.response_cache
                         .record_failure(miss.cache_key, generation);
                 }
-                LookupFailure::of(&error)
+                LookupFailure::from(error)
             })?;
         let message = &answer.message;
         // Decided before rebinding protection looks at the answer: a filtering
@@ -403,9 +404,16 @@ pub(super) enum Withheld {
 }
 
 /// NODATA in place of an upstream answer that rebinding protection withholds,
-/// with an RFC 8914 error that says why.
+/// with an RFC 8914 error that says why. Its SOA lets the client cache it (RFC
+/// 2308 §5) for as long as this resolver does.
 pub(super) fn withheld_answer(request: &Message, dnssec_ok: bool, reason: Withheld) -> Message {
     let mut nodata = build_nodata_response(request);
+    if let Some(question) = request.queries.first() {
+        nodata.add_authority(synthetic_soa(
+            question.name().clone(),
+            DNS_NEGATIVE_ANSWER_TTL_SECONDS,
+        ));
+    }
     // This answer is cached and replayed to every client sharing the key, so
     // none of this client's options (its ECS subnet, padding, keepalive) may
     // ride along. `response_edns` sets the payload size per client on the way

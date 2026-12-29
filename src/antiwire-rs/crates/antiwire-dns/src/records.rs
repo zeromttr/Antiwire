@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use antiwire_store::DaemonSetting;
 use futures_util::stream::{self, StreamExt};
-use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::SVCB;
 use hickory_proto::rr::{Name, RData, RecordType};
 
@@ -369,12 +369,7 @@ fn request(query: &PlannedQuery) -> Option<Message> {
     let name = Name::from_ascii(format!("{}.", query.name)).ok()?;
     let mut message = Message::new(0, MessageType::Query, OpCode::Query);
     message.metadata.recursion_desired = true;
-    // AD in a query asks a validating resolver to report validation (RFC 6840 §5.7).
-    message.metadata.authentic_data = true;
     message.add_query(Query::query(name, query.record_type));
-    let mut edns = Edns::new();
-    edns.set_max_payload(1232);
-    message.edns = Some(edns);
     Some(message)
 }
 
