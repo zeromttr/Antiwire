@@ -1020,13 +1020,12 @@ async fn a_block_notifies_as_the_settings_last_saved_say() {
     let dir = tempdir().expect("tempdir");
     let (_store, publisher, mut worker, _siem_path) = worker_fixture(dir.path());
     let mut notifications = publisher.subscribe();
-    let (daemon, app) = ((5_007_201, "daemon.exe"), (5_007_202, "app.exe"));
-    let path = |name: &str| format!(r"C:\apps\{name}");
+    let (daemon, app) = ((5_007_201, "daemon"), (5_007_202, "app"));
     for (pid, name) in [daemon, app] {
         let processes = worker.app_resolver.processes();
-        processes.started(pid, &path(name), name, 0);
+        processes.started(pid, &test_support::app_path(name), name, 0);
     }
-    worker.daemon_path = Some(PathBuf::from(path(daemon.1)));
+    worker.daemon_path = Some(PathBuf::from(test_support::app_path(daemon.1)));
     let mut recent = RecentLru::new(8);
     let mut block = |domain: &str, pid, threats, daemon_too| {
         let saved = worker.settings.modify(|saved| {
