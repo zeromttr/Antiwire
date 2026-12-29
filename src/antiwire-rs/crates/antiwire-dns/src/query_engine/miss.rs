@@ -9,29 +9,24 @@ use antiwire_tuning::{
 };
 use hickory_proto::op::Message;
 use hickory_proto::rr::RecordType;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::QueryEngine;
 use super::request::PreparedQuery;
 use super::response::{PreparedResponse, prepare_cached_message, prepare_uncached_message};
-use crate::block::DnsQueryContext;
-use crate::messages::{build_nodata_response, build_servfail_response};
+use crate::messages::build_lookup_failure_response;
 use crate::port_mapper::QueryClient;
-use crate::rebinding::message_find_rebinding_address;
+use crate::query_context::DnsQueryContext;
 use crate::response_cache::{
-    CacheKey, CacheProbe, CachedAnswer, FETCH_GENERATION_ATTEMPTS, QueryFlags, ResponseCache,
-    SharedOutcome,
+    CacheKey, CacheProbe, CachedAnswer, FETCH_GENERATION_ATTEMPTS, FetchResult, SharedOutcome,
 };
-use crate::upstream::{AdmissionClass, SharedUpstreamAdmission};
-use crate::{DnsError, Result};
+use crate::upstream::{AdmissionClass, LookupFailure, SharedUpstreamAdmission};
 
 /// One miss's upstream work, borrowed by every attempt of its
 /// generation-retry loop.
 struct MissFetch<'a> {
     request: &'a Message,
     cache_key: &'a CacheKey,
-    qtype: RecordType,
-    context: Option<&'a DnsQueryContext>,
     cache_eligible: bool,
 }
 
@@ -57,38 +52,36 @@ where
         }
         let learn = self.ai_for(&prepared).is_some();
         match self
-            .resolve_miss_entry(request, context, &prepared, enqueued_at)
+            .resolve_miss_entry(request, &prepared, enqueued_at)
             .await
         {
-            Some(entry) => {
+            Ok(entry) => {
                 let post_ai = prepared.post_work_for_answer(&entry, learn);
                 // The serve reads the clock here, after the upstream wait.
-                let served = self.serve(
-                    context.map(QueryClient::scanned_here),
-                    &prepared.cache_key.domain,
-                    entry,
-                );
+                let served = self.serve(context.map(QueryClient::scanned_here), &prepared, entry);
                 prepare_cached_message(served, request, post_ai)
             }
             // Locally generated SERVFAIL is excluded from AI learning.
-            None => prepare_uncached_message(build_servfail_response(request), None),
+            Err(failure) => {
+                prepare_uncached_message(build_lookup_failure_response(request, failure), None)
+            }
         }
     }
 
     async fn resolve_miss_entry(
         &self,
         request: &Message,
-        context: Option<&DnsQueryContext>,
         prepared: &PreparedQuery,
         enqueued_at: Instant,
-    ) -> Option<CachedAnswer> {
+    ) -> FetchResult {
         let remaining = remaining_deadline(enqueued_at);
         let cache_key = &prepared.cache_key;
         let cache_eligible = prepared.cache_eligible;
         let qtype = prepared.qtype;
         if remaining.is_zero() {
+            // Spent before any upstream was asked, so none is to blame.
             note_query_timeout(&cache_key.domain, qtype, enqueued_at);
-            return self.stale_fallback(cache_key, cache_eligible);
+            return self.stale_or(cache_key, cache_eligible, LookupFailure::Other);
         }
         // RFC 8767 §5: with a stale answer to fall back on, the client waits
         // no longer than the client response timer, and the refresh goes on
@@ -103,7 +96,7 @@ where
             .filter(|timer| *timer < remaining);
         tokio::select! {
             biased;
-            result = self.handle_miss(request, context, prepared, enqueued_at) => result,
+            result = self.handle_miss(request, prepared, enqueued_at) => result,
             () = sleep_or_pending(stale_timer) => {
                 note_query_timeout(&cache_key.domain, qtype, enqueued_at);
                 let stale = self.stale_fallback(cache_key, cache_eligible);
@@ -113,7 +106,7 @@ where
                 {
                     self.spawn_prefetch(cache_key.clone(), reservation);
                 }
-                stale
+                stale.ok_or(LookupFailure::NoAnswer)
             }
             () = tokio::time::sleep(remaining) => {
                 // Inner exchange uses the leftover budget so its timeout
@@ -121,7 +114,7 @@ where
                 // when both fire in the same tick; this branch is the safety
                 // net for admission waits and coalesced in-flight joins.
                 note_query_timeout(&cache_key.domain, qtype, enqueued_at);
-                self.stale_fallback(cache_key, cache_eligible)
+                self.stale_or(cache_key, cache_eligible, LookupFailure::NoAnswer)
             }
         }
     }
@@ -142,10 +135,9 @@ where
     async fn handle_miss(
         &self,
         request: &Message,
-        context: Option<&DnsQueryContext>,
         prepared: &PreparedQuery,
         enqueued_at: Instant,
-    ) -> Option<CachedAnswer> {
+    ) -> FetchResult {
         let cache_key = &prepared.cache_key;
         let cache_eligible = prepared.cache_eligible;
         let qtype = prepared.qtype;
@@ -155,11 +147,11 @@ where
         // coalesces in-flight fetches.
         if cache_eligible {
             if let CacheProbe::Fresh(entry) = self.probe_cache(cache_key) {
-                return Some(entry);
+                return Ok(entry);
             }
             // The name failed while this query was queued; see `process_core`.
             if self.response_cache.failure_held(cache_key) {
-                return self.stale_fallback(cache_key, cache_eligible);
+                return self.stale_or(cache_key, cache_eligible, LookupFailure::Held);
             }
         }
 
@@ -174,14 +166,12 @@ where
         if let Some(stale) =
             self.serve_stale_while_degraded(&upstream, cache_key, qtype, cache_eligible)
         {
-            return Some(stale);
+            return Ok(stale);
         }
 
         let miss = MissFetch {
             request,
             cache_key,
-            qtype,
-            context,
             cache_eligible,
         };
         self.fetch_with_generation_retries(&miss, enqueued_at).await
@@ -221,7 +211,7 @@ where
         &self,
         miss: &MissFetch<'_>,
         enqueued_at: Instant,
-    ) -> Option<CachedAnswer> {
+    ) -> FetchResult {
         let cache_key = miss.cache_key;
         let mut attempts_remaining = FETCH_GENERATION_ATTEMPTS;
         let mut fetched_for_itself = false;
@@ -231,8 +221,7 @@ where
             if !miss.cache_eligible {
                 return self
                     .fetch_upstream(miss, &attempt_upstream, attempt_generation, enqueued_at)
-                    .await
-                    .ok();
+                    .await;
             }
             match self
                 .response_cache
@@ -241,7 +230,7 @@ where
                 })
                 .await
             {
-                SharedOutcome::Ready(Ok(entry)) => return Some(entry),
+                SharedOutcome::Ready(Ok(entry)) => return Ok(entry),
                 // The network was retired under this attempt: its fetch was
                 // dropped or its result discarded. Loop around and retry with
                 // a freshly acquired pair.
@@ -255,24 +244,28 @@ where
                 }
                 // Genuine upstream errors are never retried; like any other
                 // failure they fall back to a stale answer when one exists.
-                SharedOutcome::Ready(Err(_)) | SharedOutcome::Withdrawn => {
-                    return self.stale_fallback(cache_key, miss.cache_eligible);
+                SharedOutcome::Ready(Err(failure)) => {
+                    return self.stale_or(cache_key, miss.cache_eligible, failure);
+                }
+                SharedOutcome::Withdrawn => {
+                    return self.stale_or(cache_key, miss.cache_eligible, LookupFailure::Other);
                 }
             }
         }
 
-        self.stale_fallback(cache_key, miss.cache_eligible)
+        // The network changed under every attempt.
+        self.stale_or(cache_key, miss.cache_eligible, LookupFailure::NoAnswer)
     }
 
-    /// One upstream attempt for a miss, including rebinding filtering and
-    /// resolution recording.
+    /// One upstream attempt for a miss, and what [`super::filter`] makes of its
+    /// answer.
     async fn fetch_upstream(
         &self,
         miss: &MissFetch<'_>,
         upstream: &SharedUpstreamAdmission,
         generation: u64,
         enqueued_at: Instant,
-    ) -> Result<CachedAnswer> {
+    ) -> FetchResult {
         let domain = &miss.cache_key.domain;
         let answer = upstream
             .exchange(
@@ -293,79 +286,13 @@ where
                 );
                 // Recorded here, once per fetch, rather than by every waiter
                 // coalesced onto it.
-                if miss.cache_eligible && !crate::upstream::query_never_sent(&error) {
+                if miss.cache_eligible && !error.never_sent() {
                     self.response_cache
                         .record_failure(miss.cache_key, generation);
                 }
-                DnsError::Upstream(error.to_string())
+                LookupFailure::from(error)
             })?;
-        let message = &answer.message;
-        // Decided before rebinding protection looks at the answer: a filtering
-        // resolver's `0.0.0.0` is also an address that protection withholds,
-        // and it must be reported as the provider's block, not as an attack.
-        let provider_block = self.provider_filter().is_block(message);
-        if let Some(withheld) = self.withhold_rebinding(miss, message, provider_block) {
-            return ResponseCache::entry_from_message(&withheld, true);
-        }
-        if provider_block {
-            self.record_block_resolution(domain, message);
-            self.signal_provider_block(miss);
-        }
-        ResponseCache::entry_from_upstream(answer)
-    }
-
-    fn signal_provider_block(&self, miss: &MissFetch<'_>) {
-        self.block_signals.signal_block(
-            &miss.cache_key.domain,
-            miss.qtype,
-            Some("dns_provider"),
-            self.block_mode,
-            miss.context.map(QueryClient::scanned_here),
-            || vec![crate::provider_block::DNS_PROVIDER_BLOCK_LABEL.to_owned()],
-        );
-    }
-
-    /// Replaces an answer that rebinding protection withholds with NODATA.
-    ///
-    /// A provider block is withheld like any other answer naming such an
-    /// address: an attacker's `0.0.0.0` looks the same as a provider's, so
-    /// passing it on would open the hole the protection closes. Only what is
-    /// reported differs.
-    fn withhold_rebinding(
-        &self,
-        miss: &MissFetch<'_>,
-        message: &Message,
-        provider_block: bool,
-    ) -> Option<Message> {
-        if !self.rebinding_protection_enabled {
-            return None;
-        }
-        let domain = &miss.cache_key.domain;
-        let ip = message_find_rebinding_address(message)?;
-        let reason = if provider_block {
-            self.signal_provider_block(miss);
-            Withheld::ProviderBlock
-        } else {
-            warn!(
-                domain = %domain,
-                %ip,
-                "dns rebinding protection blocked upstream answer"
-            );
-            self.block_signals.signal_block(
-                domain,
-                miss.qtype,
-                Some("dns_rebinding"),
-                self.block_mode,
-                miss.context.map(QueryClient::scanned_here),
-                Vec::new,
-            );
-            Withheld::Rebinding
-        };
-        Some(withheld_answer(
-            miss.request,
-            miss.cache_key.flags.contains(QueryFlags::DNSSEC_OK),
-            reason,
-        ))
+        Ok(self.answer_filter().entry(miss.request, answer)?)
     }
 
     /// Falls back to a stale answer within its grace window, when eligible.
@@ -374,36 +301,17 @@ where
             .then(|| self.response_cache.stale_after_failure(cache_key))
             .flatten()
     }
-}
 
-/// Why rebinding protection withheld an upstream answer.
-#[derive(Clone, Copy)]
-pub(super) enum Withheld {
-    /// It resolves a public name into the local network.
-    Rebinding,
-    /// It is the configured resolver's own block, answered with an address
-    /// the protection withholds.
-    ProviderBlock,
-}
-
-/// NODATA in place of an upstream answer that rebinding protection withholds,
-/// with an RFC 8914 error that says why.
-pub(super) fn withheld_answer(request: &Message, dnssec_ok: bool, reason: Withheld) -> Message {
-    let mut nodata = build_nodata_response(request);
-    // This answer is cached and replayed to every client sharing the key, so
-    // none of this client's options (its ECS subnet, padding, keepalive) may
-    // ride along. `response_edns` sets the payload size per client on the way
-    // out.
-    let mut edns = hickory_proto::op::Edns::new();
-    edns.set_dnssec_ok(dnssec_ok);
-    let (code, text) = match reason {
-        Withheld::Rebinding => (crate::ede::EDE_FILTERED, "Antiwire: DNS Rebinding Filtered"),
-        Withheld::ProviderBlock => (crate::ede::EDE_BLOCKED, "Antiwire: Blocked by DNS Provider"),
-    };
-    edns.options_mut()
-        .insert(crate::ede::build_ede_option(code, Some(text)));
-    nodata.set_edns(edns);
-    nodata
+    /// [`Self::stale_fallback`], or `failure` when there is none.
+    fn stale_or(
+        &self,
+        cache_key: &CacheKey,
+        cache_eligible: bool,
+        failure: LookupFailure,
+    ) -> FetchResult {
+        self.stale_fallback(cache_key, cache_eligible)
+            .ok_or(failure)
+    }
 }
 
 fn note_query_timeout(domain: &str, qtype: RecordType, enqueued_at: Instant) {

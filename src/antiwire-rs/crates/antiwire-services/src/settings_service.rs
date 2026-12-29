@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use antiwire_dns::{
-    DnsDependencies, DnsInterceptorSlot, apply_dns_settings_change, doh_block_targets,
-};
+use antiwire_dns::{DnsDependencies, DnsInterceptorSlot, apply_dns_settings_change};
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_store::{DaemonSetting, StoreError};
 use antiwire_tuning::UPDATE_CHECK_INTERVAL_HOURS;
@@ -224,21 +222,15 @@ async fn apply(
         antiwire_dns::apply_windivert_setting,
     ));
 
-    let doh_changed = doh_blocking_changed(&previous, &updated);
-    if doh_changed && doh_block_wanted(&updated) {
-        // Spare both resolvers until the switch below completes, so neither
-        // the old nor the new upstream is cut off mid-change.
-        if let Err(error) = reconcile_doh(&parts.doh, Some(previous.clone())).await {
-            not_applied.push(format!("DNS-over-HTTPS blocking: {error}"));
-        }
-    }
     if let Err(error) =
         apply_dns_settings_change(&parts.dns_interceptor, &parts.dns, &previous, &updated).await
     {
         tracing::warn!(%error, "dns settings apply failed");
         not_applied.push(format!("DNS: {error}"));
     }
-    if doh_changed && let Err(error) = reconcile_doh(&parts.doh, None).await {
+    if doh_block_wanted(&previous) != doh_block_wanted(&updated)
+        && let Err(error) = reconcile_doh(&parts.doh).await
+    {
         not_applied.push(format!("DNS-over-HTTPS blocking: {error}"));
     }
     if let Err(error) = parts
@@ -282,14 +274,10 @@ async fn reinstall_rules(rules: &Arc<crate::RuleService>) -> Result<(), String> 
         .map_err(|error| error.to_string())
 }
 
-/// Brings the `DoH` block in line with the saved settings, also sparing the
-/// resolver of `still_in_use` while a switch away from it completes.
-async fn reconcile_doh(
-    doh: &Arc<DohBlocker>,
-    still_in_use: Option<DaemonSetting>,
-) -> Result<(), String> {
+/// Brings the `DoH` block in line with the saved settings.
+async fn reconcile_doh(doh: &Arc<DohBlocker>) -> Result<(), String> {
     let doh = Arc::clone(doh);
-    tokio::task::spawn_blocking(move || doh.reconcile(still_in_use.as_ref().as_slice()))
+    tokio::task::spawn_blocking(move || doh.reconcile())
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| {
@@ -308,38 +296,9 @@ async fn apply_siem_config(siem: &SiemExporter, settings: &DaemonSetting) -> std
         .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())))
 }
 
-/// Whether the `DoH` block for `next` differs from the one installed for `prev`.
-fn doh_blocking_changed(prev: &DaemonSetting, next: &DaemonSetting) -> bool {
-    doh_block_wanted(prev) != doh_block_wanted(next)
-        || (doh_block_wanted(next) && doh_block_targets(&[prev]) != doh_block_targets(&[next]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn settings(enabled: bool, provider: &str) -> DaemonSetting {
-        DaemonSetting {
-            doh_blocking_enabled: enabled,
-            dns_protocol: "doh".to_owned(),
-            doh_provider: provider.to_owned(),
-            ..DaemonSetting::default()
-        }
-    }
-
-    #[test]
-    fn the_doh_block_follows_the_toggle_and_the_upstream() {
-        let on = settings(true, "cloudflare");
-        assert!(!doh_blocking_changed(&on, &on.clone()));
-        assert!(doh_blocking_changed(&on, &settings(false, "cloudflare")));
-        assert!(doh_blocking_changed(&settings(false, "cloudflare"), &on));
-        assert!(doh_blocking_changed(&on, &settings(true, "google")));
-        // Off on both sides: a provider change installs nothing.
-        assert!(!doh_blocking_changed(
-            &settings(false, "cloudflare"),
-            &settings(false, "google")
-        ));
-    }
 
     /// `SettingsUpdate::not_applied` is how Settings learns that a saved change did not
     /// take: `WinDivert` that could not be turned on is one, and names its reason.
@@ -360,25 +319,6 @@ mod tests {
         // A change to another setting leaves the driver's switch alone.
         let untouched = |_: &DaemonSetting| panic!("the setting did not change");
         assert_eq!(windivert_not_applied(&on, &on.clone(), untouched), None);
-    }
-
-    #[test]
-    fn switching_packet_rules_off_or_on_takes_the_doh_block_with_it() {
-        let on = settings(true, "cloudflare");
-        let compatible = DaemonSetting {
-            private_relay_compatibility: true,
-            ..on.clone()
-        };
-        assert!(doh_blocking_changed(&on, &compatible));
-        assert!(doh_blocking_changed(&compatible, &on));
-        // No block either way while packet rules are off.
-        assert!(!doh_blocking_changed(
-            &compatible,
-            &DaemonSetting {
-                doh_provider: "google".to_owned(),
-                ..compatible.clone()
-            }
-        ));
     }
 
     #[tokio::test]

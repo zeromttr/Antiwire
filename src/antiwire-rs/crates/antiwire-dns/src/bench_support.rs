@@ -16,9 +16,8 @@ use antiwire_policy::RuleEngine;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
-use crate::block::DnsQueryContext;
-use crate::listener::Transport;
 use crate::port_mapper::Scans;
+use crate::query_context::{DnsQueryContext, Transport};
 use crate::query_engine::{EngineServices, QueryEngine};
 use crate::response_cache::{CacheKey, QueryFlags, ResponseCache, SentSection};
 use crate::service::{Reply, answer_locally, parse};
@@ -285,7 +284,7 @@ fn time_cache_hits(
     response.edns.clone_from(&query.edns);
     let answer_count = answers.len();
     response.answers = answers;
-    let key = CacheKey::from_query("cache.perf.example", RecordType::A, 1)
+    let key = CacheKey::from_query("cache.perf.example", RecordType::A)
         .with_flags(QueryFlags::from_request(&query));
     let seed = || -> Instant {
         let mut cached = ResponseCache::entry_from_message(&response, false).expect("cache entry");

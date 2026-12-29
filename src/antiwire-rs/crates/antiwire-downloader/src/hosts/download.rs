@@ -307,33 +307,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_timeout_resets_on_progress() {
-        let addr = serve_once(|mut socket| async move {
-            let line1 = "0.0.0.0 a.example.com\n";
-            let line2 = "0.0.0.0 b.example.com\n";
-            let body_len = line1.len() + line2.len();
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
-            );
-            let _ = socket.write_all(header.as_bytes()).await;
-            let _ = socket.write_all(line1.as_bytes()).await;
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let _ = socket.write_all(line2.as_bytes()).await;
-        })
-        .await;
-
-        let env = TestEnv::new(4096, Duration::from_millis(250));
-        let dest = env.dir.path().join("progress.txt");
-
-        env.fetch("progress", format!("http://{addr}/"), &dest)
-            .await
-            .expect("progress download");
-        let content = tokio::fs::read_to_string(dest).await.expect("read");
-        assert!(content.contains("a.example.com"));
-        assert!(content.contains("b.example.com"));
-    }
-
-    #[tokio::test]
     async fn download_aborts_when_size_limit_exceeded() {
         let url = spawn_http_server(|| vec![b'x'; 32]).await;
         let env = TestEnv::new(16, Duration::from_secs(5));

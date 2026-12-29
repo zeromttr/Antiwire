@@ -59,6 +59,14 @@ settings. The system resolver itself and Antiwire are let through, and Windows r
 by itself if Antiwire stops unexpectedly. With neither WinDivert nor the block, such queries
 reach the resolver they were sent to, unfiltered.
 
+The DNS-over-HTTPS block covers known resolver addresses on TCP and UDP port 443,
+including the selected provider. User-created rules still apply to the daemon.
+Windows exempts the daemon executable by path. Linux with nftables requires both
+a root-owned socket and the resolver's socket mark. A network capability that lets
+a non-root program set a mark is insufficient on its own. The iptables fallback
+and macOS exempt all root-owned sockets. Existing macOS connections tracked by
+PF can continue until their state expires.
+
 The iptables fallback is for a Linux system without `nft`. Its firewall rules cover IPv4 only:
 a rule on an IPv6 address is refused there, and the blocks Antiwire builds itself, on public
 DNS-over-HTTPS resolvers and on countries, leave their IPv6 addresses out and say so in the log.
@@ -281,6 +289,7 @@ These are the only connections Antiwire makes to the internet.
 
 | What | Where to | What is sent | Why |
 | --- | --- | --- | --- |
+| Custom DNS resolver entered by hostname | Cloudflare (`1.1.1.1`), over encrypted DNS | The resolver's hostname | Looks up the resolver when Antiwire connects to it and has no address for it yet, the last known one has expired, or that one fails. An address that expires is not looked up until the next connection, which uses the last known address while the lookup runs. The resolver must prove its name with its certificate. Entering an IP address skips this lookup |
 | WinDivert download (Windows x64 only) | `reqrypt.org` | Nothing | Downloads the official signed driver once, checks its hash, and keeps it locally. A download that fails is tried again the next time DNS redirection starts: when Antiwire starts, or when you change its DNS settings |
 | Blocklists | The list's host (GitHub, jsDelivr, GitLab, or the URL you add) | Nothing | Downloads ad, tracker, and malware block lists, daily by default |
 | GeoIP | `cdn.jsdelivr.net` | Nothing | Downloads a country/city database about every 90 days. Lookups then happen locally |

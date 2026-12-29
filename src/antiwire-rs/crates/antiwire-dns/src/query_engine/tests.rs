@@ -60,8 +60,8 @@ use super::prefetch::*;
 use super::request::*;
 use super::response::prepare_cached_message;
 use super::*;
-use crate::block::DnsQueryContext;
 use crate::port_mapper::QueryClient;
+use crate::query_context::DnsQueryContext;
 use crate::response_cache::{CacheKey, QueryFlags};
 use crate::service::testing::{respond, respond_locally};
 use crate::test_support::a_query;
@@ -276,12 +276,11 @@ fn rejects_multi_question_and_non_query_messages_and_ignores_responses() {
 }
 
 #[test]
-fn cache_key_separates_edns_dnssec_and_checking_disabled_variants() {
-    let plain = CacheKey::from_query("example.example", RecordType::A, 1);
+fn cache_key_separates_recursion_dnssec_and_checking_disabled_variants() {
+    let plain = CacheKey::from_query("example.example", RecordType::A);
     let variants = [
         QueryFlags::RECURSION_DESIRED,
-        QueryFlags::EDNS,
-        QueryFlags::EDNS | QueryFlags::DNSSEC_OK,
+        QueryFlags::DNSSEC_OK,
         QueryFlags::CHECKING_DISABLED,
     ];
     for flags in variants {
@@ -297,95 +296,43 @@ fn parsed_flags_follow_the_client_query() {
     let mut edns = Edns::new();
     edns.set_dnssec_ok(true);
     request.set_edns(edns);
-    let mut question = Query::query(
+    request.add_query(Query::query(
         Name::from_ascii("Example.example.").expect("name"),
         RecordType::A,
-    );
-    question.set_query_class(DNSClass::CH);
-    request.add_query(question);
+    ));
 
     let prepared = parse_query(&request).expect("parse");
     let key = prepared.cache_key;
     assert_eq!(key.domain, "example.example");
     assert_eq!(
         key.flags,
-        QueryFlags::EDNS | QueryFlags::DNSSEC_OK | QueryFlags::CHECKING_DISABLED
+        QueryFlags::DNSSEC_OK | QueryFlags::CHECKING_DISABLED
     );
 
     // A reconstructed prefetch query must carry the same terms.
     let refreshed = build_query_from_key(&key).expect("prefetch query");
     assert_eq!(QueryFlags::from_request(&refreshed), key.flags);
-    assert_eq!(refreshed.queries[0].query_class(), DNSClass::CH);
 }
 
+/// Records outside the question and EDNS options never reach the upstream, so
+/// a query that carries them still asks what its cache key says.
 #[test]
-fn records_outside_the_question_bypass_the_shared_cache() {
+fn only_a_signed_query_bypasses_the_shared_cache() {
     use hickory_proto::rr::rdata::tsig::{TSIG, TsigAlgorithm};
 
     let mut query = hint_answer(std::net::Ipv4Addr::LOCALHOST, 60);
     query.metadata.message_type = MessageType::Query;
+    let mut edns = Edns::new();
+    edns.flags_mut().z = 1;
+    edns.options_mut()
+        .insert(EdnsOption::Unknown(3, Vec::new()));
+    query.set_edns(edns);
     let eligible = |request: &Message| parse_query(request).expect("parse").cache_eligible;
-    assert!(!eligible(&query));
-    query.authorities = std::mem::take(&mut query.answers);
-    assert!(!eligible(&query));
-    query.additionals = std::mem::take(&mut query.authorities);
-    assert!(!eligible(&query));
-    query.additionals.clear();
     assert!(eligible(&query));
+
     let tsig = TSIG::new(TsigAlgorithm::HmacSha256, 0, 300, vec![], 1, None, vec![]);
     query.signature = Some(Box::new(Record::from_rdata(Name::root(), 0, tsig)));
     assert!(!eligible(&query));
-}
-
-#[test]
-fn edns_options_and_nonstandard_fields_bypass_the_cache() {
-    let request_with = |edns: Edns| {
-        let mut request = Message::new(0, MessageType::Query, OpCode::Query);
-        request.set_edns(edns);
-        request.add_query(Query::query(
-            Name::from_ascii("example.example.").expect("name"),
-            RecordType::A,
-        ));
-        parse_query(&request).expect("parse").cache_eligible
-    };
-
-    let standard = Edns::new();
-    assert!(request_with(standard));
-
-    for code in [8, 11, 12] {
-        let mut harmless = Edns::new();
-        harmless
-            .options_mut()
-            .insert(EdnsOption::Unknown(code, Vec::new()));
-        assert!(request_with(harmless));
-    }
-    // A cookie and an unrecognised option are never forwarded, so they
-    // cannot change the upstream answer either.
-    let mut cookie = Edns::new();
-    cookie
-        .options_mut()
-        .insert(EdnsOption::Unknown(10, vec![0; 8]));
-    assert!(request_with(cookie));
-
-    let mut unknown = Edns::new();
-    unknown
-        .options_mut()
-        .insert(EdnsOption::Unknown(65_001, vec![1]));
-    assert!(request_with(unknown));
-
-    // NSID is forwarded and changes the answer's OPT.
-    let mut nsid = Edns::new();
-    nsid.options_mut()
-        .insert(EdnsOption::Unknown(3, Vec::new()));
-    assert!(!request_with(nsid));
-
-    let mut with_version = Edns::new();
-    with_version.set_version(1);
-    assert!(!request_with(with_version));
-
-    let mut with_z_flag = Edns::new();
-    with_z_flag.flags_mut().z = 1;
-    assert!(!request_with(with_z_flag));
 }
 
 #[test]
@@ -434,7 +381,7 @@ fn hint_context() -> DnsQueryContext {
         tcp: None,
         client_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         client_port: 0,
-        transport: crate::listener::Transport::Udp,
+        transport: crate::query_context::Transport::Udp,
         received_at: Instant::now(),
     }
 }
@@ -601,13 +548,23 @@ fn cached_provider_block_does_not_create_a_hint() {
     let hints = Arc::new(RecordingHints::default());
     engine.set_hint_sink(hints.clone());
     let message = hint_answer(std::net::Ipv4Addr::UNSPECIFIED, 60);
-    let answer = ResponseCache::entry_from_message(&message, false).expect("entry");
+    let request = a_query(1, "hint.example.");
+    let answer = crate::upstream::UpstreamAnswer {
+        message,
+        encoded_len: None,
+    };
+    let answer = engine
+        .answer_filter()
+        .entry(&request, answer)
+        .expect("entry");
+    let prepared = parse_query(&request).expect("prepared");
 
-    engine.note_client_hint(
+    engine.serve(
         Some(QueryClient::scanned_here(&hint_context())),
-        "hint.example",
-        &answer.serve_at(Instant::now()),
+        &prepared,
+        answer,
     );
+    engine.owner_worker.settle();
 
     assert!(hints.0.lock().is_empty());
 }
@@ -694,6 +651,62 @@ fn an_any_query_is_answered_here_with_the_rfc_8482_record() {
             panic!("an ANY query went on to the cache or an upstream")
         }
     }
+}
+
+#[test]
+fn zone_transfers_and_other_classes_are_refused_here() {
+    let engine = spy_engine();
+    let refused = |change: &dyn Fn(&mut Query)| {
+        let mut request = a_query(1, "example.example.");
+        change(&mut request.queries[0]);
+        matches!(
+            engine.process_core(&request, None),
+            CoreSyncOutcome::Response(message, None)
+                if message.metadata.response_code == ResponseCode::Refused
+        )
+    };
+    for qtype in [RecordType::AXFR, RecordType::IXFR] {
+        assert!(
+            refused(&|question| {
+                question.set_query_type(qtype);
+            }),
+            "{qtype}"
+        );
+    }
+    for class in [DNSClass::CH, DNSClass::HS, DNSClass::ANY] {
+        assert!(
+            refused(&|question| {
+                question.set_query_class(class);
+            }),
+            "{class}"
+        );
+    }
+    assert!(!refused(&|_| ()));
+}
+
+/// RFC 8375 §4 and RFC 9665 §8.4: only a validating client's DS query for the
+/// zone itself is forwarded.
+#[test]
+fn a_local_arpa_zone_is_asked_upstream_only_for_its_delegation_proof() {
+    let engine = spy_engine();
+    let forwarded = |name: &str, qtype, dnssec_ok| {
+        let mut request = crate::test_support::query(1, name, qtype);
+        request.set_edns(crate::test_support::edns_with(dnssec_ok, 1232));
+        matches!(
+            engine.process_core(&request, None),
+            CoreSyncOutcome::Miss(_)
+        )
+    };
+    for zone in ["home.arpa.", "service.arpa."] {
+        assert!(forwarded(zone, RecordType::DS, true), "{zone}");
+        assert!(!forwarded(zone, RecordType::DS, false), "{zone} without DO");
+        assert!(!forwarded(zone, RecordType::NS, true), "{zone} NS");
+        assert!(
+            !forwarded(&format!("lamp.{zone}"), RecordType::DS, true),
+            "below {zone}"
+        );
+    }
+    assert!(!forwarded("local.", RecordType::DS, true));
 }
 
 #[tokio::test]
@@ -994,7 +1007,7 @@ mod ai_gate {
         ));
         let entry = ResponseCache::entry_from_message(&answer, false).expect("entry");
         engine.response_cache().insert(
-            CacheKey::from_query("cached.example", RecordType::A, 1)
+            CacheKey::from_query("cached.example", RecordType::A)
                 .with_flags(QueryFlags::from_request(&query_for("cached.example."))),
             entry,
         );
@@ -1049,7 +1062,7 @@ mod ai_gate {
             hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A(resolved)),
         ));
         engine.response_cache().insert(
-            CacheKey::from_query("late.example", RecordType::A, 1)
+            CacheKey::from_query("late.example", RecordType::A)
                 .with_flags(QueryFlags::from_request(&query_for("late.example."))),
             ResponseCache::entry_from_message(&answer, false).expect("entry"),
         );
@@ -1333,6 +1346,37 @@ mod ai_gate {
         }
 
         let _ = respond(&engine, &query_for("_dmarc.example."), Instant::now()).await;
+        assert_eq!(classifier.call_count(), 0);
+        ai.shutdown().await;
+    }
+
+    /// Judging one tells nothing, and a block would break reverse lookups and the proof that
+    /// `home.arpa` is unsigned.
+    #[tokio::test]
+    async fn names_under_arpa_are_never_classified() {
+        let engine = spy_engine();
+        let classifier = MockClassifier::failing("names under arpa must not be classified");
+        let ai = AiCoordinator::new(
+            test_store(),
+            Some(classifier.clone()),
+            &proactive_block_policy(),
+            None,
+        );
+        engine.set_ai(Some(ai.clone()));
+
+        let reverse = crate::test_support::query(1, "8.8.8.8.in-addr.arpa.", RecordType::PTR);
+        let mut proof = crate::test_support::query(2, "home.arpa.", RecordType::DS);
+        proof.set_edns(crate::test_support::edns_with(true, 1232));
+        for request in [reverse, proof] {
+            assert!(
+                matches!(
+                    engine.process_core(&request, None),
+                    CoreSyncOutcome::Miss(_)
+                ),
+                "it is still asked upstream"
+            );
+            let _ = respond(&engine, &request, Instant::now()).await;
+        }
         assert_eq!(classifier.call_count(), 0);
         ai.shutdown().await;
     }

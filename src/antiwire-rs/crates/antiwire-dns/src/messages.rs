@@ -1,7 +1,10 @@
 //! DNS response message builders shared by the resolver.
 
-use hickory_proto::op::{Edns, Message, Metadata, Query, ResponseCode};
-use hickory_proto::rr::{Name, RData, Record, rdata};
+use hickory_proto::op::{Edns, Message, MessageType, Metadata, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
+
+use crate::ede;
+use crate::upstream::LookupFailure;
 
 /// NOERROR with the original question and no answers.
 ///
@@ -17,12 +20,8 @@ pub(crate) fn build_servfail_response(request: &Message) -> Message {
     build_empty_response(request, ResponseCode::ServFail)
 }
 
-/// Empty response with an arbitrary rcode for request validation failures.
-pub(crate) fn build_error_response(request: &Message, rcode: ResponseCode) -> Message {
-    build_empty_response(request, rcode)
-}
-
-fn build_empty_response(request: &Message, rcode: ResponseCode) -> Message {
+/// Empty response with the original question and the given rcode.
+pub(crate) fn build_empty_response(request: &Message, rcode: ResponseCode) -> Message {
     empty_response(&request.metadata, request.queries.iter().cloned(), rcode)
 }
 
@@ -43,29 +42,53 @@ pub(crate) fn empty_response(
     response
 }
 
-/// Local responses copy only DO. The service sets the payload size per client.
+/// A recursive query this resolver asks for itself. `name` has no trailing
+/// dot. `None` when it is not a domain name.
+pub(crate) fn own_query(name: &str, record_type: RecordType) -> Option<Message> {
+    let name = Name::from_ascii(format!("{name}.")).ok()?;
+    let mut message = Message::new(0, MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    message.add_query(Query::query(name, record_type));
+    Some(message)
+}
+
+/// An OPT record of this resolver's own, which copies only DO from
+/// `request_edns`. The service sets the payload size per client.
 pub(crate) fn synthetic_edns(request_edns: Option<&Edns>) -> Edns {
     let mut edns = Edns::new();
     edns.set_dnssec_ok(request_edns.is_some_and(|edns| edns.flags().dnssec_ok));
     edns
 }
 
-/// SERVFAIL for a name whose last resolution failed and is still held
-/// (RFC 9520 §3.2), marked EDE 13 so a client can tell it was not re-asked.
+/// SERVFAIL for a lookup that failed, with the RFC 8914 error that says why if
+/// there is one to give: EDE 13 for a failure still held (RFC 9520 §3.2), 22
+/// or 23 when no upstream answered, and what the upstream said when one did.
 ///
 /// The OPT reaches only a client that sent one; `service::response_edns`
 /// drops it otherwise.
-pub(crate) fn build_cached_failure_response(
-    request: &Metadata,
-    question: Option<Query>,
-    request_edns: Option<&Edns>,
-) -> Message {
-    let mut response = empty_response(request, question, ResponseCode::ServFail);
-    let mut edns = synthetic_edns(request_edns);
-    edns.options_mut().insert(crate::ede::build_ede_option(
-        crate::ede::EDE_CACHED_ERROR,
-        None,
-    ));
+pub(crate) fn build_lookup_failure_response(request: &Message, failure: LookupFailure) -> Message {
+    let mut response = build_servfail_response(request);
+    let errors = match failure {
+        LookupFailure::Held => vec![ede::build_ede_option(ede::EDE_CACHED_ERROR, None)],
+        LookupFailure::Unreachable => vec![ede::build_ede_option(
+            ede::EDE_NO_REACHABLE_AUTHORITY,
+            Some("Antiwire: No DNS provider is reachable"),
+        )],
+        LookupFailure::NoAnswer => vec![ede::build_ede_option(
+            ede::EDE_NETWORK_ERROR,
+            Some("Antiwire: The DNS provider did not answer"),
+        )],
+        LookupFailure::Answered(failure) if failure.extended_errors.is_empty() => {
+            let text = format!("Antiwire: The DNS provider answered: {}", failure.code);
+            vec![ede::build_ede_option(ede::EDE_OTHER, Some(&text))]
+        }
+        LookupFailure::Answered(failure) => failure.extended_errors,
+        LookupFailure::Other => return response,
+    };
+    let mut edns = synthetic_edns(request.edns.as_ref());
+    for error in errors {
+        edns.options_mut().insert(error);
+    }
     response.set_edns(edns);
     response
 }

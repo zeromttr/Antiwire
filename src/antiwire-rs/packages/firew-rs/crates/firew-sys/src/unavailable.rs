@@ -107,7 +107,7 @@ macro_rules! unavailable_backend {
 /// Items [`unavailable_backend!`] expands to; not part of the API.
 #[doc(hidden)]
 pub mod __private {
-    pub use firew_core::{Action, Direction, Error, PortRange, Protocol, Rule, RuleKey};
+    pub use firew_core::{Action, Direction, Error, Exemption, PortRange, Protocol, Rule, RuleKey};
     pub use ipnet::IpNet;
 
     use firew_core::ErrorKind;

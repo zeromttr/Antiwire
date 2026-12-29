@@ -16,6 +16,9 @@
 //!   which asks whatever the adapters' DNS settings name. Those name the stub once they are
 //!   redirected. Until then, or where that failed, the host keeps resolving.
 //!
+//! [`DohBlock`] runs independently of that policy. It covers just the configured
+//! addresses, and only this executable has a permit in its sublayer.
+//!
 //! The filters authorize connections at `FWPM_LAYER_ALE_AUTH_CONNECT_V4` and `_V6`, which
 //! see a TCP `connect` and the first UDP packet to each remote address and port
 //! (<https://learn.microsoft.com/windows/win32/fwp/ale-layers>). Adding them makes Windows
@@ -27,6 +30,7 @@
 //! DNS, and this one cannot be.
 
 use std::ffi::OsString;
+use std::net::IpAddr;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
@@ -53,6 +57,7 @@ enum Family {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FilterSpec<'a> {
     family: Family,
+    remote: Option<IpAddr>,
     protocol: Protocol,
     port: u16,
     /// The WFP id of the program this filter lets through. `None` is the block itself.
@@ -68,6 +73,7 @@ fn filter_plan(exempt: &[Vec<u8>]) -> Vec<FilterSpec<'_>> {
             for port in [DNS_PORT, ENCRYPTED_DNS_PORT] {
                 let spec = |permitted_app| FilterSpec {
                     family,
+                    remote: None,
                     protocol,
                     port,
                     permitted_app,
@@ -101,11 +107,15 @@ fn system_directory() -> Result<PathBuf, String> {
 }
 
 /// The WFP ids of the programs the block lets through: this one, and the service host.
-fn exempt_programs() -> Result<Vec<Vec<u8>>, String> {
+fn current_app() -> Result<Vec<u8>, String> {
     let this = std::env::current_exe()
         .map_err(|error| format!("this program's path is not known: {error}"))?;
+    wfp::app_id(&this)
+}
+
+fn exempt_programs() -> Result<Vec<Vec<u8>>, String> {
     let service_host = system_directory()?.join(SERVICE_HOST);
-    Ok(vec![wfp::app_id(&this)?, wfp::app_id(&service_host)?])
+    Ok(vec![current_app()?, wfp::app_id(&service_host)?])
 }
 
 /// The block's filters, and the session that holds them.
@@ -120,24 +130,106 @@ struct Installed {
     filters: Vec<u64>,
 }
 
+impl Installed {
+    fn new(plan: &[FilterSpec<'_>]) -> Result<Self, String> {
+        let engine = wfp::Engine::open()?;
+        let filters = engine.add(plan)?;
+        Ok(Self { engine, filters })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        self.filters
+            .iter()
+            .try_for_each(|id| self.engine.filter_is_there(*id))
+    }
+}
+
+/// A separate dynamic WFP sublayer for known DNS-over-HTTPS endpoints.
+/// Only this executable receives a permit, scoped to the same endpoints.
+/// Other sublayers can still block it. Dropping the session removes both rules.
+pub struct DohBlock {
+    addresses: Vec<IpAddr>,
+    port: u16,
+    installed: Installed,
+}
+
+fn doh_plan<'a>(addresses: &[IpAddr], port: u16, app: &'a [u8]) -> Vec<FilterSpec<'a>> {
+    let mut plan = Vec::new();
+    for &remote in addresses {
+        let family = if remote.is_ipv4() {
+            Family::V4
+        } else {
+            Family::V6
+        };
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            for permitted_app in [None, Some(app)] {
+                plan.push(FilterSpec {
+                    family,
+                    remote: Some(remote),
+                    port,
+                    protocol,
+                    permitted_app,
+                });
+            }
+        }
+    }
+    plan
+}
+
+impl DohBlock {
+    /// Commits the new filters together before releasing the old session.
+    ///
+    /// # Errors
+    /// Returns an error if Windows cannot identify this executable or install the filters.
+    pub fn replace(
+        active: &mut Option<Self>,
+        addresses: Vec<IpAddr>,
+        port: u16,
+    ) -> Result<(), String> {
+        if addresses.is_empty() {
+            *active = None;
+            return Ok(());
+        }
+        if let Some(block) = active
+            && block.addresses == addresses
+            && block.port == port
+        {
+            return block.repair().map(|_| ());
+        }
+        let installed = Installed::new(&doh_plan(&addresses, port, &current_app()?))?;
+        *active = Some(Self {
+            addresses,
+            port,
+            installed,
+        });
+        Ok(())
+    }
+
+    /// Checks the session and returns whether filters needed reinstalling.
+    ///
+    /// # Errors
+    /// Returns an error if the damaged session could not be replaced.
+    pub fn repair(&mut self) -> Result<bool, String> {
+        if self.installed.check().is_ok() {
+            return Ok(false);
+        }
+        self.installed = Installed::new(&doh_plan(&self.addresses, self.port, &current_app()?))?;
+        Ok(true)
+    }
+}
+
 impl DivertRules for BlockRules {
     fn check(&mut self) -> Result<(), String> {
-        let installed = self
-            .installed
+        self.installed
             .as_ref()
-            .ok_or("the DNS block is not installed")?;
-        installed
-            .filters
-            .iter()
-            .try_for_each(|filter| installed.engine.filter_is_there(*filter))
+            .ok_or("the DNS block is not installed")?
+            .check()
     }
 
     fn install(&mut self) -> Result<(), String> {
         // Ends the old session first, which deletes whatever is left of its filters.
         self.installed = None;
-        let engine = wfp::Engine::open()?;
-        let filters = engine.add(&filter_plan(&self.exempt))?;
-        self.installed = Some(Installed { engine, filters });
+        self.installed = Some(Installed::new(&filter_plan(&self.exempt))?);
         Ok(())
     }
 }

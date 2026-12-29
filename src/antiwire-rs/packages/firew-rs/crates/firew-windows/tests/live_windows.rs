@@ -542,6 +542,11 @@ fn live_inetfw_remove_deletes_the_surviving_half_of_a_bidirectional_rule() {
     let key = "frag-remove";
     let id = install_half_deleted_rule(&mut fw, key, "203.0.113.91");
 
+    let prefix = RuleKey::try_from("frag-").unwrap();
+    assert_eq!(
+        fw.rule_ids_with_prefix(&prefix).unwrap(),
+        std::slice::from_ref(&id)
+    );
     fw.remove_rule(&id)
         .expect("removing a damaged rule removes what is left");
     assert_eq!(native_row_count(key), 0, "the outbound row must be gone");
@@ -649,4 +654,68 @@ fn live_wfp_filters_of_every_shape_read_back_as_their_rules() {
         report.items
     );
     fw.close().expect("close wfp");
+}
+
+#[test]
+#[ignore = "requires Administrator; native INetFw access"]
+fn live_inetfw_account_restriction_is_not_reported_unchanged() {
+    let mut fw = test_firewall();
+    let key = "account-drift";
+    let rule = Rule::builder(key, Action::Block, Direction::Outbound)
+        .remote_address(host_net("203.0.113.96"))
+        .build()
+        .expect("rule");
+    fw.add_rule(rule.clone()).expect("add");
+
+    powershell(&format!(
+        "{} | Set-NetFirewallRule -LocalUser 'D:(A;;CC;;;S-1-5-19)'",
+        native_rows(key)
+    ));
+
+    let report = fw
+        .reconcile(std::slice::from_ref(&rule))
+        .expect("reconcile");
+    assert!(!report.has_errors(), "{:?}", report.items);
+    assert!(
+        !matches!(report.items[0].status, ReconcileStatus::Unchanged),
+        "a rule restricted to one account does not block the others"
+    );
+    let accounts = powershell(&format!(
+        "({} | Get-NetFirewallSecurityFilter).LocalUser",
+        native_rows(key)
+    ));
+    assert_eq!(accounts, "Any", "reconcile must restore every account");
+    fw.close().expect("close");
+}
+
+#[test]
+#[ignore = "requires Administrator; native INetFw access"]
+fn live_inetfw_interface_restriction_is_repaired() {
+    let mut fw = test_firewall();
+    let key = "interface-drift";
+    let rule = Rule::builder(key, Action::Block, Direction::Outbound)
+        .remote_address(host_net("203.0.113.94"))
+        .build()
+        .unwrap();
+    fw.add_rule(rule.clone()).unwrap();
+    // Set-NetFirewallRule -InterfaceAlias scopes the rule to a single adapter.
+    // https://learn.microsoft.com/powershell/module/netsecurity/set-netfirewallrule
+    powershell(&format!(
+        "$nic = Get-NetAdapter | Where-Object Status -eq Up | Select-Object -First 1; {} | Set-NetFirewallRule -InterfaceAlias $nic.Name -ErrorAction Stop",
+        native_rows(key)
+    ));
+    let report = fw
+        .reconcile(std::slice::from_ref(&rule))
+        .unwrap()
+        .into_result()
+        .unwrap();
+    assert!(matches!(report.items[0].status, ReconcileStatus::Created));
+    assert_eq!(
+        powershell(&format!(
+            "({} | Get-NetFirewallInterfaceFilter).InterfaceAlias",
+            native_rows(key)
+        )),
+        "Any"
+    );
+    fw.close().unwrap();
 }

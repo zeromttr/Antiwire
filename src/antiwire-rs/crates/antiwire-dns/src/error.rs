@@ -3,7 +3,6 @@ pub(crate) type Result<T> = std::result::Result<T, DnsError>;
 
 /// Errors returned by the DNS resolver.
 #[derive(Debug, thiserror::Error)]
-#[cfg_attr(test, derive(Clone))]
 pub enum DnsError {
     /// An upstream resolver returned an error or could not be reached.
     #[error("upstream resolver error: {0}")]

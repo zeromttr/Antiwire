@@ -1,24 +1,24 @@
 //! Upstream resolver construction, provider tables, and admission.
 
+mod address_cache;
 mod admission;
 mod doh_block;
+mod error;
 mod providers;
 mod resolver;
 
+pub(crate) use address_cache::AddressCache;
+pub use address_cache::UpstreamAddresses;
 pub(crate) use admission::{AdmissionClass, SharedUpstreamAdmission, UpstreamAdmission};
 pub use doh_block::{DOH_PORT, doh_block_targets};
+pub(crate) use error::{LookupFailure, NotSent, ServerFailure, UpstreamError};
 #[cfg(any(test, feature = "bench-internals"))]
 pub(crate) use providers::resolve_upstream_urls;
 pub(crate) use providers::upstreams_for_settings;
 pub(crate) use providers::{WithholdShape, withhold_shape};
 #[cfg(test)]
-pub(crate) use resolver::{MAX_IN_FLIGHT_PER_TIER, RecoveryHold};
-pub(crate) use resolver::{
-    UpstreamAnswer, UpstreamDns, build_upstream_dns, check_upstream_endpoints, dialled_addresses,
-};
-
-use hickory_proto::rr::rdata::opt::EdnsCode;
-use hickory_resolver::net::NetError;
+pub(crate) use resolver::{MAX_IN_FLIGHT_PER_TIER, RecoveryHold, build_upstream_dns};
+pub(crate) use resolver::{UpstreamAnswer, UpstreamDns, check_upstream_endpoints};
 
 /// The lowercase host of a configured upstream: a URL, a bare host or IP
 /// address, `host:port`, or a bracketed `[IPv6]:port`, each optionally
@@ -44,56 +44,38 @@ pub(crate) fn upstream_host(upstream: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-/// Whether a client's EDNS option goes upstream with its query.
-///
-/// Options about the client's own connection to this resolver stay here:
-/// keepalive (RFC 7828; RFC 9250 forbids it on QUIC), padding, which each
-/// transport adds for itself, and cookies, which RFC 7873 §5 ties to one
-/// client-server pair. The client's subnet is not disclosed upstream. Options
-/// this resolver does not recognise are dropped too, as it cannot tell what
-/// they would reveal or change. A query whose options are all dropped asks
-/// upstream the same thing as one without them, so it shares their cache.
-pub(crate) fn forwards_edns_option(code: EdnsCode) -> bool {
-    !matches!(
-        code,
-        EdnsCode::Keepalive
-            | EdnsCode::Padding
-            | EdnsCode::Cookie
-            | EdnsCode::Subnet
-            | EdnsCode::Unknown(_)
-    )
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Whether an option in an upstream answer describes the upstream's
-/// connection to this resolver. Cached, it would reach every client.
-pub(crate) fn is_upstream_transport_option(code: EdnsCode) -> bool {
-    matches!(
-        code,
-        EdnsCode::Cookie | EdnsCode::Keepalive | EdnsCode::Padding
-    )
-}
-
-/// No admission permit was free for the query.
-const ADMISSION_DENIED: &str = "upstream admission denied";
-/// This tier could not admit the query to its pooled connections in time.
-const TIER_BUSY: &str = "upstream tier busy";
-/// This tier went down while the query waited its turn on it.
-const TIER_WENT_DOWN: &str = "upstream tier went down";
-/// Every tier is down and its one recovery attempt is already running.
-const EVERY_TIER_DOWN: &str = "every upstream tier is down";
-/// The exchange ran out of time while each of its attempts still waited its
-/// turn: behind the attempt opening a tier's connection, or for a slot.
-const NOT_SENT_IN_TIME: &str = "upstream query not sent in time";
-
-/// True for errors raised before the query left this host.
-///
-/// They say nothing about the name, so they are not resolution failures in
-/// the RFC 9520 §2 sense and must not hold the name.
-pub(crate) fn query_never_sent(error: &NetError) -> bool {
-    matches!(
-        error,
-        NetError::Msg(message)
-            if [ADMISSION_DENIED, TIER_BUSY, TIER_WENT_DOWN, EVERY_TIER_DOWN, NOT_SENT_IN_TIME]
-                .contains(&message.as_str())
-    )
+    #[test]
+    fn hosts_are_extracted_from_every_upstream_shape() {
+        assert_eq!(
+            upstream_host("https://Dns.Quad9.net/dns-query").as_deref(),
+            Some("dns.quad9.net")
+        );
+        assert_eq!(
+            upstream_host("dns.quad9.net").as_deref(),
+            Some("dns.quad9.net")
+        );
+        assert_eq!(upstream_host("1.1.1.1:853").as_deref(), Some("1.1.1.1"));
+        // The endpoint parser reads a scheme-less `host/path` as `DoH`.
+        assert_eq!(
+            upstream_host("Dns.Quad9.net/dns-query").as_deref(),
+            Some("dns.quad9.net")
+        );
+        assert_eq!(
+            upstream_host("[2620:fe::fe]/dns-query").as_deref(),
+            Some("2620:fe::fe")
+        );
+        assert_eq!(upstream_host("2620:fe::fe").as_deref(), Some("2620:fe::fe"));
+        assert_eq!(
+            upstream_host("[2620:fe::fe]:853").as_deref(),
+            Some("2620:fe::fe")
+        );
+        assert_eq!(
+            upstream_host("https://[2620:fe::fe]/dns-query").as_deref(),
+            Some("2620:fe::fe")
+        );
+    }
 }

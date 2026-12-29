@@ -267,7 +267,7 @@ impl AntiwireRuntime {
         // After the rules: installing them clears every managed rule, this
         // block included. A failure leaves the saved rules enforced.
         let doh = Arc::clone(&self.context.services.doh);
-        match run_blocking("apply DoH blocking", move || doh.reconcile(&[])).await? {
+        match run_blocking("apply DoH blocking", move || doh.reconcile()).await? {
             Ok(()) => {}
             Err(error) => warn!(%error, "could not apply DoH blocking"),
         }
@@ -369,18 +369,15 @@ impl AntiwireRuntime {
         }
     }
 
-    /// Saves the blocked queries, DNS answers and alerts still queued, by
-    /// `deadline`.
+    /// Saves the blocked queries and alerts still queued, by `deadline`.
     ///
     /// After the revert and the drain, because both feed these: the resolver
-    /// records blocked queries and answers until it stops, the collector
-    /// records answers until the drain stops it, and the revert and the final
+    /// records blocked queries until it stops, and the revert and the final
     /// flow window raise alerts. Each is bounded on its own; the deadline
     /// only keeps a stuck store write from holding the stop past it.
     async fn save_final_records(&self, deadline: tokio::time::Instant) {
         let saved = tokio::time::timeout_at(deadline, async {
             self.context.dns_block_recorder.shutdown().await;
-            self.context.flow_processor.shutdown().await;
             let alerts = self.context.alerts.clone();
             if let Err(error) = run_blocking("flush alerts", move || alerts.flush()).await {
                 warn!(error = %error, "alert flush task failed");
@@ -390,7 +387,7 @@ impl AntiwireRuntime {
         if saved.is_err() {
             warn!(
                 timeout = ?SHUTDOWN_DRAIN_TIMEOUT,
-                "blocked queries, dns answers or alerts were still being saved at the shutdown deadline"
+                "blocked queries or alerts were still being saved at the shutdown deadline"
             );
         }
     }
@@ -570,16 +567,16 @@ async fn drain_flows(
         None => Ok(()),
     };
 
-    purge_connection_logs_best_effort(store, &settings).await;
+    purge_expired_history_best_effort(store, &settings).await;
     joined
 }
 
-/// Purges connection logs past the retention period the saved settings give;
+/// Purges history past the retention period the saved settings give;
 /// a failure is logged.
-async fn purge_connection_logs_best_effort(store: Arc<Store>, settings: &SettingsFeed) {
+async fn purge_expired_history_best_effort(store: Arc<Store>, settings: &SettingsFeed) {
     let policy = RetentionPolicy::from_settings(&settings.current());
     let purged: Result<u64> = run_blocking("retention purge", move || {
-        antiwire_platform::purge_connection_logs(&store, &policy)
+        antiwire_platform::purge_expired_history(&store, &policy)
     })
     .await
     .and_then(|purged| purged.context("retention purge"));

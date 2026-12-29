@@ -9,6 +9,8 @@ use hickory_proto::rr::rdata::opt::EdnsOption;
 /// RFC 8914 Option Code for Extended DNS Error.
 pub(crate) const EDNS_OPTION_CODE_EDE: u16 = 15;
 
+/// EDE 0: Other (RFC 8914 §4.1 asks for text that says what it was).
+pub(crate) const EDE_OTHER: u16 = 0;
 /// EDE 3: Stale Answer (served from cache past its TTL, RFC 8767).
 pub(crate) const EDE_STALE_ANSWER: u16 = 3;
 /// EDE 13: Cached Error (a SERVFAIL answered from a cached failure, RFC 9520).
@@ -17,6 +19,11 @@ pub(crate) const EDE_CACHED_ERROR: u16 = 13;
 pub(crate) const EDE_BLOCKED: u16 = 15;
 /// EDE 17: Filtered (The request was filtered by content/security filter, e.g. rebinding).
 pub(crate) const EDE_FILTERED: u16 = 17;
+
+/// EDE 22: No Reachable Authority (no upstream could be asked).
+pub(crate) const EDE_NO_REACHABLE_AUTHORITY: u16 = 22;
+/// EDE 23: Network Error (an upstream was asked and did not answer).
+pub(crate) const EDE_NETWORK_ERROR: u16 = 23;
 
 /// Builds an RFC 8914 Extended DNS Error [`EdnsOption`].
 #[must_use]
@@ -29,38 +36,43 @@ pub(crate) fn build_ede_option(info_code: u16, extra_text: Option<&str>) -> Edns
     EdnsOption::Unknown(EDNS_OPTION_CODE_EDE, bytes)
 }
 
-/// EXTRA-TEXT attached to every policy block response.
-const BLOCKED_BY_POLICY_TEXT: &str = "Antiwire: Blocked by policy";
-
-/// Pre-encoded EDE 15 payload for policy blocks: the info code followed by
-/// [`BLOCKED_BY_POLICY_TEXT`]. Encoded once at compile time so the block path
-/// only copies it into the option.
-static BLOCKED_BY_POLICY_PAYLOAD: [u8; 2 + BLOCKED_BY_POLICY_TEXT.len()] =
-    ede_payload(EDE_BLOCKED, BLOCKED_BY_POLICY_TEXT);
-
-/// EDE 15 (Blocked) option for policy block responses.
-///
-/// Hickory's [`EdnsOption::Unknown`] owns its bytes, so one `Vec` copy of the
-/// static payload is the floor; nothing is formatted or re-encoded per call.
+/// The RFC 8914 info code of `option`, or `None` when it is not an extended
+/// error.
 #[must_use]
-pub(crate) fn blocked_by_policy_option() -> EdnsOption {
-    EdnsOption::Unknown(EDNS_OPTION_CODE_EDE, BLOCKED_BY_POLICY_PAYLOAD.to_vec())
+pub(crate) fn info_code(option: &EdnsOption) -> Option<u16> {
+    match option {
+        EdnsOption::Unknown(EDNS_OPTION_CODE_EDE, data) => {
+            Some(u16::from_be_bytes(*data.first_chunk()?))
+        }
+        _ => None,
+    }
 }
 
-/// Const encoder for an EDE payload; `N` must equal `2 + text.len()`.
-const fn ede_payload<const N: usize>(info_code: u16, text: &str) -> [u8; N] {
-    let text = text.as_bytes();
-    assert!(N == 2 + text.len(), "EDE payload length mismatch");
-    let mut out = [0u8; N];
-    let code = info_code.to_be_bytes();
-    out[0] = code[0];
-    out[1] = code[1];
-    let mut i = 0;
-    while i < text.len() {
-        out[2 + i] = text[i];
-        i += 1;
-    }
-    out
+/// The extended error an upstream sent, as this resolver passes it on, or
+/// `None` when `option` is not one.
+///
+/// RFC 8914 §3: to the client the error appears to come from this resolver, so
+/// its text says whose it is.
+#[must_use]
+pub(crate) fn from_upstream(option: &EdnsOption) -> Option<EdnsOption> {
+    let info_code = info_code(option)?;
+    let EdnsOption::Unknown(_, data) = option else {
+        return None;
+    };
+    // The text may be null terminated (RFC 8914 §2).
+    let text = String::from_utf8_lossy(&data[2..]);
+    let text = text.trim_end_matches('\0');
+    Some(if text.is_empty() {
+        build_ede_option(info_code, Some("DNS provider"))
+    } else {
+        build_ede_option(info_code, Some(&format!("DNS provider: {text}")))
+    })
+}
+
+/// EDE 15 (Blocked) option for policy block responses.
+#[must_use]
+pub(crate) fn blocked_by_policy_option() -> EdnsOption {
+    build_ede_option(EDE_BLOCKED, Some("Antiwire: Blocked by policy"))
 }
 
 #[cfg(test)]
@@ -84,11 +96,21 @@ mod tests {
     }
 
     #[test]
-    fn blocked_by_policy_option_matches_dynamic_encoding() {
-        assert_eq!(
-            blocked_by_policy_option(),
-            build_ede_option(EDE_BLOCKED, Some(BLOCKED_BY_POLICY_TEXT))
-        );
+    fn an_upstreams_error_is_passed_on_under_its_name() {
+        let named = |text| build_ede_option(EDE_FILTERED, Some(text));
+        for (sent, passed_on) in [
+            (named("on a list"), named("DNS provider: on a list")),
+            (named("on a list\0"), named("DNS provider: on a list")),
+            (build_ede_option(EDE_FILTERED, None), named("DNS provider")),
+        ] {
+            assert_eq!(from_upstream(&sent), Some(passed_on));
+        }
+        for not_an_error in [
+            EdnsOption::Unknown(EDNS_OPTION_CODE_EDE, vec![0]),
+            EdnsOption::Unknown(10, vec![0; 8]),
+        ] {
+            assert_eq!(from_upstream(&not_an_error), None);
+        }
     }
 
     #[test]

@@ -30,7 +30,8 @@ use antiwire_tuning::{
     DNS_TCP_ACCEPT_ERROR_BACKOFF, DNS_TCP_IO_TIMEOUT, DNS_TCP_MAX_CONNECTION_LIFETIME,
 };
 
-use crate::listener::Transport;
+use crate::listener_tasks::{join_tasks, reap_tasks};
+use crate::query_context::Transport;
 use crate::service::{Answer, Query, Reply};
 use crate::{DnsError, Result};
 
@@ -64,7 +65,7 @@ where
     loop {
         // At the top, so finished connections are reaped while every new one
         // is being turned away at the cap too.
-        reap_tasks(&mut tasks);
+        reap_tasks(&mut tasks, "tcp connection", None);
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
             () = shutdown.cancelled() => break,
@@ -121,11 +122,7 @@ where
     // timeouts.
     connection_shutdown.cancel();
 
-    while let Some(result) = tasks.join_next().await {
-        if let Err(error) = result {
-            warn!(%error, "dns tcp connection task failed during shutdown");
-        }
-    }
+    join_tasks(&mut tasks, "tcp connection", None).await;
 
     if shutdown.is_cancelled() {
         Ok(())
@@ -182,7 +179,7 @@ async fn serve_connection<F, M, R, A>(
     tokio::pin!(lifetime);
 
     loop {
-        reap_request_tasks(&mut tasks, src);
+        reap_tasks(&mut tasks, "tcp request", Some(src));
         let next = tokio::select! {
             // In this order, so a client that keeps sending cannot hold off
             // shutdown or the lifetime. Queued replies go out before another
@@ -273,9 +270,7 @@ async fn serve_connection<F, M, R, A>(
     // A client that stopped reading gets no more; closing the queue fails the
     // remaining sends so their tasks end.
     drop(outbox);
-    while let Some(result) = tasks.join_next().await {
-        log_request_task_result(result, src);
-    }
+    join_tasks(&mut tasks, "tcp request", Some(src)).await;
 }
 
 /// When an I/O operation starting now times out.
@@ -304,29 +299,6 @@ async fn write_reply(
         Err(_) => {
             debug!(%src, "dns tcp client stopped reading; closing");
             false
-        }
-    }
-}
-
-fn reap_request_tasks(tasks: &mut JoinSet<()>, src: SocketAddr) {
-    while let Some(result) = tasks.try_join_next() {
-        log_request_task_result(result, src);
-    }
-}
-
-fn log_request_task_result(
-    result: std::result::Result<(), tokio::task::JoinError>,
-    src: SocketAddr,
-) {
-    if let Err(error) = result {
-        warn!(%src, %error, "dns tcp request task failed");
-    }
-}
-
-fn reap_tasks(tasks: &mut JoinSet<()>) {
-    while let Some(result) = tasks.try_join_next() {
-        if let Err(error) = result {
-            warn!(%error, "dns tcp connection task failed");
         }
     }
 }

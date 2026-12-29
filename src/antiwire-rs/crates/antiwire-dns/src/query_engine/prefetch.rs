@@ -4,51 +4,14 @@ use std::sync::Arc;
 
 use antiwire_policy::PolicyEngine;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
-use hickory_proto::rr::DNSClass;
-use tracing::warn;
 
 use super::QueryEngine;
-use super::miss::{Withheld, withheld_answer};
-use crate::provider_block::ProviderFilter;
-use crate::rebinding::message_find_rebinding_address;
 use crate::response_cache::{
-    CacheKey, FETCH_GENERATION_ATTEMPTS, Fetched, PrefetchReservation, QueryFlags, ResponseCache,
-    SharedOutcome,
+    CacheKey, FETCH_GENERATION_ATTEMPTS, Fetched, PrefetchReservation, QueryFlags, SharedOutcome,
+    Withheld,
 };
-use crate::upstream::AdmissionClass;
+use crate::upstream::{AdmissionClass, LookupFailure};
 use crate::{DnsError, Result};
-
-/// EDNS advertised payload size for reconstructed prefetch queries.
-const DNS_EDNS_MAX_PAYLOAD: u16 = 1232;
-
-/// What a refresh makes of an answer rebinding protection withholds, or `None`
-/// when the answer passes.
-///
-/// A refresh that sees a private/hint address must not replace the still-fresh
-/// public entry with NODATA. It withdraws, so the existing answer stays until
-/// it expires, and a query waiting on the refresh resolves the name itself and
-/// is answered as the miss path answers it. The configured resolver's own block
-/// is the exception: it is what the miss path caches for the name too, so the
-/// refresh takes it, and a blocked name is not fetched again in the foreground
-/// every time its entry runs out.
-fn withheld_refresh(
-    request: &Message,
-    cache_key: &CacheKey,
-    message: &Message,
-    provider_filter: ProviderFilter,
-) -> Option<Fetched> {
-    let ip = message_find_rebinding_address(message)?;
-    if provider_filter.is_block(message) {
-        let withheld = withheld_answer(
-            request,
-            cache_key.flags.contains(QueryFlags::DNSSEC_OK),
-            Withheld::ProviderBlock,
-        );
-        return Some(ResponseCache::entry_from_message(&withheld, true).into());
-    }
-    warn!(%ip, "prefetch discarded rebinding answer; keeping cached entry");
-    Some(Fetched::Withdrawn)
-}
 
 impl<P> QueryEngine<P>
 where
@@ -57,8 +20,7 @@ where
     pub(super) fn spawn_prefetch(&self, cache_key: CacheKey, reservation: PrefetchReservation) {
         let cache = Arc::clone(&self.response_cache);
         let upstream_holder = Arc::clone(&self.upstream);
-        let rebinding_protection_enabled = self.rebinding_protection_enabled;
-        let provider_filter = self.provider_filter();
+        let filter = self.answer_filter();
         let cancellation = self.prefetch_cancel.clone();
 
         self.prefetch_tasks.spawn(async move {
@@ -100,29 +62,28 @@ where
                                     .await
                                 {
                                     Ok(answer) => answer,
-                                    Err(error) if crate::upstream::query_never_sent(&error) => {
+                                    Err(error) if error.never_sent() => {
                                         return Fetched::Withdrawn;
                                     }
                                     Err(error) => {
                                         cache.record_failure(cache_key, attempt_generation);
-                                        return Fetched::Done(Err(DnsError::Upstream(
-                                            error.to_string(),
-                                        )));
+                                        return Fetched::Done(Err(LookupFailure::from(error)));
                                     }
                                 };
-                                let withheld = rebinding_protection_enabled
-                                    .then(|| {
-                                        withheld_refresh(
-                                            request.as_ref(),
-                                            cache_key,
-                                            &answer.message,
-                                            provider_filter,
-                                        )
-                                    })
-                                    .flatten();
-                                withheld.unwrap_or_else(|| {
-                                    ResponseCache::entry_from_upstream(answer).into()
-                                })
+                                match filter.entry(request.as_ref(), answer) {
+                                    // A refresh that sees a private address
+                                    // must not replace the still-fresh public
+                                    // entry with NODATA. That entry stays until
+                                    // it expires, and a query waiting on the
+                                    // refresh resolves the name itself. The
+                                    // provider's own block is what the miss
+                                    // path caches for the name too, so the
+                                    // refresh takes it.
+                                    Ok(entry) if entry.withheld == Some(Withheld::Rebinding) => {
+                                        Fetched::Withdrawn
+                                    }
+                                    entry => entry.into(),
+                                }
                             }
                         })
                         .await;
@@ -153,16 +114,11 @@ pub(super) fn build_query_from_key(key: &CacheKey) -> Result<Message> {
     let mut query = Message::new(0, MessageType::Query, OpCode::Query);
     query.metadata.recursion_desired = key.flags.contains(QueryFlags::RECURSION_DESIRED);
     query.metadata.checking_disabled = key.flags.contains(QueryFlags::CHECKING_DISABLED);
-    // Refresh under the same EDNS terms the entry was cached under, so the
-    // prefetched answer stays valid for the key it replaces.
-    if key.flags.contains(QueryFlags::EDNS) {
+    if key.flags.contains(QueryFlags::DNSSEC_OK) {
         let mut edns = Edns::new();
-        edns.set_dnssec_ok(key.flags.contains(QueryFlags::DNSSEC_OK));
-        edns.set_max_payload(DNS_EDNS_MAX_PAYLOAD);
+        edns.set_dnssec_ok(true);
         query.set_edns(edns);
     }
-    let mut rebuilt = Query::query(fqdn, key.qtype);
-    rebuilt.set_query_class(DNSClass::from(key.qclass));
-    query.add_query(rebuilt);
+    query.add_query(Query::query(fqdn, key.qtype));
     Ok(query)
 }

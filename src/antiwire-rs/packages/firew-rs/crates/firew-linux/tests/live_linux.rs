@@ -4,7 +4,8 @@
 use std::net::IpAddr;
 
 use firew_core::{
-    Action, BulkOperation, BulkOutcome, BulkRequest, Direction, Protocol, Rule, RuleKey,
+    Action, BulkOperation, BulkOutcome, BulkRequest, Direction, Exemption, PortRange, Protocol,
+    Rule, RuleKey,
 };
 use firew_rs::{Firewall, RuleFilter};
 use firew_sys::BackendPreference;
@@ -200,4 +201,55 @@ fn live_nftables_fresh_process_removes_crashed_rules() {
 #[ignore = "requires CAP_NET_ADMIN and iptables; run in docker with --cap-add=NET_ADMIN"]
 fn live_iptables_fresh_process_removes_crashed_rules() {
     fresh_process_removes_rules_left_by_another(BackendPreference::Iptables);
+}
+
+/// The test process has no socket mark and runs as root in CI.
+/// Whether a rule with this exemption lets the test, which runs as root, send.
+fn check_socket_exemption(preference: BackendPreference, exemption: Exemption, sends: bool) {
+    let mut fw = Firewall::builder()
+        .name_prefix("firew_live_exempt")
+        .prefer_backend(preference)
+        .memory_mode(true)
+        .build()
+        .expect("open");
+    let rule = Rule::builder("exempt-mark", Action::Block, Direction::Outbound)
+        .remote_address(host_net("203.0.113.94"))
+        .protocol(Protocol::Udp)
+        .remote_port(PortRange::single(443).expect("port"))
+        .exempt(exemption)
+        .build()
+        .expect("rule");
+    let id = fw.add_rule(rule.clone()).expect("add");
+    assert_eq!(fw.get_rule(&id).expect("read back"), rule);
+
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind");
+    let sent = socket.send_to(b"x", "203.0.113.94:443");
+    let expected = if sends {
+        Ok(1)
+    } else {
+        Err(std::io::ErrorKind::PermissionDenied)
+    };
+    assert_eq!(sent.map_err(|error| error.kind()), expected, "{rule:?}");
+    fw.close().expect("close");
+}
+
+#[test]
+#[ignore = "requires CAP_NET_ADMIN; run in docker with --cap-add=NET_ADMIN"]
+fn live_nftables_exempt_mark() {
+    if !firew_linux::detect::nftables_available() {
+        eprintln!("skipping: nftables not operational");
+        return;
+    }
+    let nftables = BackendPreference::Nftables;
+    check_socket_exemption(nftables, Exemption::SocketMark(0x2035), false);
+    check_socket_exemption(nftables, Exemption::UnixUser(501), false);
+    check_socket_exemption(nftables, Exemption::UnixUser(0), true);
+}
+
+#[test]
+#[ignore = "requires CAP_NET_ADMIN and iptables; run in docker with --cap-add=NET_ADMIN"]
+fn live_iptables_exempt_user() {
+    let iptables = BackendPreference::Iptables;
+    check_socket_exemption(iptables, Exemption::UnixUser(501), false);
+    check_socket_exemption(iptables, Exemption::UnixUser(0), true);
 }

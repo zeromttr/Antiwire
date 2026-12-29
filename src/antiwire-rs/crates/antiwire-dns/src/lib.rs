@@ -1,7 +1,6 @@
 //! DNS resolver stub with policy-aware blocking and upstream caching.
 
 pub(crate) mod ai;
-pub(crate) mod ai_support;
 mod answers;
 mod block;
 mod bounded_worker;
@@ -12,6 +11,7 @@ mod error;
 mod interceptor;
 mod lifecycle;
 mod listener;
+mod listener_tasks;
 mod messages;
 mod network_watch;
 mod new_domain;
@@ -19,6 +19,7 @@ mod policy_adapter;
 mod port53_divert;
 mod port_mapper;
 mod provider_block;
+mod query_context;
 mod query_engine;
 mod query_guard;
 mod rebinding;
@@ -45,7 +46,7 @@ mod integration_tests;
 mod test_support;
 
 pub use ai::decision::canonical_ai_key;
-pub use ai_support::{advanced_decision, apply_verdict_change, refreshed_decision};
+pub use ai::settings::{advanced_decision, apply_verdict_change, refreshed_decision};
 pub use block::DnsBlockSink;
 pub use block::DnsHintSink;
 pub use block::forget_cached_answers;
@@ -56,10 +57,9 @@ pub use lifecycle::{
     bootstrap_dns_interceptor, shutdown_dns_interceptor,
 };
 pub use new_domain::{NEW_DOMAIN_MAX_AGE_DAYS, RegistrationDates, is_supported_new_domain_max_age};
-pub use records::{
-    RecordAnswer, RecordLookup, RecordPurpose, RecordSet, find_domain, lookup_records,
-};
+pub use records::{RecordAnswer, RecordInspector, RecordLookup, RecordPurpose, RecordSet};
 pub use settings::{check_upstream_settings, is_known_dns_protocol};
+pub use upstream::UpstreamAddresses;
 
 /// Removes a port-53 divert left behind by a process that did not shut down.
 ///
@@ -117,7 +117,6 @@ pub use upstream::{DOH_PORT, doh_block_targets};
 pub(crate) use block::BlockResponseMode;
 #[cfg(test)]
 pub(crate) use listener::DnsListener;
-#[cfg(test)]
 #[cfg(test)]
 pub(crate) use query_engine::QueryEngine;
 #[cfg(test)]

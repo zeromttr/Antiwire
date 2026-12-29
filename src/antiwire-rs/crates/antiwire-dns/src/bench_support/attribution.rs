@@ -15,9 +15,9 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
 use crate::DnsHintSink;
-use crate::block::{DnsBlockSink, DnsQueryContext};
-use crate::listener::Transport;
+use crate::block::DnsBlockSink;
 use crate::port_mapper::Scans;
+use crate::query_context::{DnsQueryContext, Transport};
 use crate::query_engine::{EngineServices, QueryEngine};
 use crate::response_cache::{CacheKey, QueryFlags, ResponseCache};
 use crate::service::{answer_locally, parse};
@@ -108,7 +108,7 @@ fn hit_engine(sink: bool) -> QueryEngine<RuleEngine> {
         RData::A(rdata::A(std::net::Ipv4Addr::new(192, 0, 2, 1))),
     ));
     engine.response_cache().insert(
-        CacheKey::from_query("attr.perf.example", RecordType::A, 1)
+        CacheKey::from_query("attr.perf.example", RecordType::A)
             .with_flags(QueryFlags::from_request(&query)),
         ResponseCache::entry_from_message(&response, false).expect("cache entry"),
     );

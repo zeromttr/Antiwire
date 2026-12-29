@@ -8,6 +8,7 @@ use crate::action::Action;
 use crate::direction::Direction;
 use crate::domain::normalize_domain;
 use crate::error::Error;
+use crate::exemption::Exemption;
 use crate::port_range::PortRange;
 use crate::protocol::Protocol;
 use crate::rule_key::RuleKey;
@@ -54,6 +55,7 @@ impl<K> RuleInner<K> {
             package_sid: self.package_sid,
             remote_domains: self.remote_domains,
             address_set_mode: self.address_set_mode,
+            exemption: self.exemption,
         }
     }
 }
@@ -75,6 +77,7 @@ impl RuleBuilder {
             package_sid: None,
             remote_domains: Vec::new(),
             address_set_mode: AddressSetMode::Cartesian,
+            exemption: None,
         })
     }
 
@@ -170,6 +173,16 @@ impl RuleBuilder {
     #[must_use]
     pub fn package_sid(mut self, sid: impl Into<String>) -> Self {
         self.0.package_sid = Some(sid.into());
+        self
+    }
+
+    /// Leaves traffic of `exemption` alone although the matchers cover it.
+    ///
+    /// Only an outbound rule can have one: the sender of an inbound packet is
+    /// on another host.
+    #[must_use]
+    pub fn exempt(mut self, exemption: Exemption) -> Self {
+        self.0.exemption = Some(exemption);
         self
     }
 

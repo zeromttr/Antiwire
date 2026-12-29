@@ -10,6 +10,7 @@ use netmetrics::dns_divert::DivertEvent;
 use parking_lot::Mutex;
 use tracing::{error, info, warn};
 
+use crate::ai::settings::AiRuntimeConfig;
 use crate::block::DnsHintSink;
 use crate::lifecycle::DnsDependencies;
 use crate::listener::DnsListener;
@@ -103,7 +104,7 @@ impl DnsInterceptor {
     pub(crate) async fn update_ai_config(
         &self,
         store: &Arc<Store>,
-        runtime: crate::ai_support::AiRuntimeConfig,
+        runtime: AiRuntimeConfig,
     ) -> Result<()> {
         if let Some(stub) = self.stub.as_ref() {
             let stub = Arc::clone(stub);
@@ -187,9 +188,9 @@ impl DnsInterceptor {
         Ok(blocking("settings read", move || store.get_settings()).await??)
     }
 
-    /// Builds the query engine for `settings`, on a blocking thread: the
-    /// engine loads the OS trust store, and reads the store to build the AI
-    /// client. A restart builds it while the resolver it replaces still serves.
+    /// Builds the query engine for `settings`, on a blocking thread: that
+    /// loads the OS trust store and constructs the AI client. A restart builds
+    /// it while the resolver it replaces still serves.
     async fn build_engine(
         &self,
         settings: &DaemonSetting,
@@ -198,14 +199,15 @@ impl DnsInterceptor {
         let dependencies = self.dependencies.clone();
         let protocol = settings.dns_protocol.clone();
         let provider = settings.doh_provider.clone();
+        let settings = settings.clone();
         let stub = blocking("dns engine build", move || {
-            QueryEngine::try_new(
+            let engine = QueryEngine::try_new(
                 EnginePolicy::from_engine_lock(&dependencies.engine),
                 &config,
                 EngineServices {
-                    store: Some(Arc::clone(&dependencies.store)),
                     block_sink: dependencies.block_sink.clone(),
                     registration_dates: dependencies.registration_dates.clone(),
+                    upstream_addresses: dependencies.upstream_addresses.clone(),
                 },
             )
             .inspect_err(|error| {
@@ -215,7 +217,12 @@ impl DnsInterceptor {
                     %provider,
                     "dns interceptor: upstream resolver build failed"
                 );
-            })
+            })?;
+            engine.update_ai_config(
+                &dependencies.store,
+                AiRuntimeConfig::from_settings(&settings),
+            );
+            Ok::<_, DnsError>(engine)
         })
         .await??;
         self.report_skipped_upstreams(stub.upstream_config_warnings());
@@ -737,6 +744,7 @@ mod tests {
             block_sink: None,
             alerts,
             registration_dates: None,
+            upstream_addresses: crate::UpstreamAddresses::default(),
         }
     }
 
@@ -757,6 +765,24 @@ mod tests {
         interceptor.dns_divert =
             Port53Divert::installing_with(Arc::new(|_, _| Err("no divert in tests".to_owned())));
         interceptor
+    }
+
+    /// The regression this guards: the engine read the settings again for AI,
+    /// and when that read failed it ran without enforcing saved verdicts.
+    #[tokio::test]
+    async fn the_engine_takes_ai_from_the_settings_it_is_built_for() {
+        let (_dir, store) = crate::test_support::temp_store();
+        let interceptor = interceptor(&store);
+        let mut settings = store.get_settings().expect("settings");
+        assert!(!settings.ai_enabled, "AI is off in the store");
+
+        let engine = interceptor.build_engine(&settings).await.expect("engine");
+        assert!(engine.ai_coordinator().is_none());
+
+        settings.ai_enabled = true;
+        let engine = interceptor.build_engine(&settings).await.expect("engine");
+        assert!(engine.ai_coordinator().is_some());
+        engine.shutdown_async().await;
     }
 
     /// Reports the thread its destructor ran on.

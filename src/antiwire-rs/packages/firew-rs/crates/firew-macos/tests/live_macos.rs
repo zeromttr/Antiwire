@@ -4,8 +4,8 @@
 use std::net::IpAddr;
 
 use firew_core::{
-    Action, BulkOperation, BulkOutcome, BulkRequest, Direction, ExecutionAtomicity, Rule,
-    TransactionMode,
+    Action, BulkOperation, BulkOutcome, BulkRequest, Direction, ExecutionAtomicity, Exemption,
+    PortRange, Protocol, Rule, TransactionMode,
 };
 use firew_rs::{Firewall, RuleFilter};
 use ipnet::IpNet;
@@ -82,5 +82,43 @@ fn live_pf_transaction_commit() {
         .0;
     assert_eq!(fw.get_rule(&id).expect("get"), rule);
     fw.remove_rule(&id).expect("remove");
+    fw.close().expect("close");
+}
+
+/// The test runs as root, so a rule that exempts root lets its datagram arrive,
+/// and one that exempts another user does not. PF drops a blocked datagram and
+/// still reports it sent, so the send itself proves nothing.
+#[test]
+#[ignore = "requires root; native PF ioctl access"]
+fn live_pf_block_spares_only_the_exempt_user() {
+    let mut fw = test_firewall();
+    let server = std::net::UdpSocket::bind("127.0.0.1:0").expect("listen");
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .expect("timeout");
+    let address = server.local_addr().expect("address");
+    let rule = |user: u32| {
+        Rule::builder("pf-exempt", Action::Block, Direction::Outbound)
+            .remote_address(IpNet::from(address.ip()))
+            .protocol(Protocol::Udp)
+            .remote_port(PortRange::single(address.port()).expect("port"))
+            .exempt(Exemption::UnixUser(user))
+            .build()
+            .expect("rule")
+    };
+    let id = fw.add_rule(rule(0)).expect("add");
+    for (user, arrives) in [(0, true), (501, false)] {
+        let wanted = rule(user);
+        fw.update_rule(&id, wanted.clone()).expect("update");
+        assert_eq!(fw.get_rule(&id).expect("read back"), wanted);
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind");
+        let sent = socket.send_to(b"x", address);
+        let received = server.recv(&mut [0]);
+        assert_eq!(
+            received.is_ok(),
+            arrives,
+            "exempt user {user}: sent {sent:?}, received {received:?}"
+        );
+    }
     fw.close().expect("close");
 }

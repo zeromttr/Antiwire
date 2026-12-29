@@ -32,6 +32,7 @@ mod windivert_opt_in;
 mod windivert_package;
 mod windows;
 
+pub use dns_block::DohBlock;
 pub use dns_bypass::{
     DnsDivert, install as install_dns_divert, original_endpoint as dns_divert_original_endpoint,
 };

@@ -2,7 +2,9 @@ use antiwire_policy::{EnforcementOp, RuleDirection, Verdict};
 use firew_rs::AddressSetMode;
 
 use crate::country::{BackendCaps, plan_country_chunks};
-use firew_rs::{Action, Direction, PortRange, Protocol, Rule};
+use firew_rs::{Action, Direction, Rule};
+#[cfg(not(windows))]
+use firew_rs::{Exemption, PortRange, Protocol};
 use ipnet::IpNet;
 
 use crate::EnforceError;
@@ -46,19 +48,10 @@ pub(crate) fn apply_op(
             let rule = app_policy_rule(&key, app_path, *verdict, *direction)?;
             Ok(vec![(key, rule)])
         }
-        EnforcementOp::AddDohBlock { doh_ips, port } => {
-            let mut rules = Vec::with_capacity(doh_ips.len() * 2);
-            for ip in doh_ips {
-                let net = network(ip)?;
-                let suffix = encode_ip_suffix(net);
-                for (protocol, tag) in [(Protocol::Tcp, 't'), (Protocol::Udp, 'u')] {
-                    let key = format!("{DOH_KEY_PREFIX}{suffix}{port:05}{tag}");
-                    let rule = doh_block_rule(&key, net, *port, protocol)?;
-                    rules.push((key, rule));
-                }
-            }
-            Ok(rules)
-        }
+        // DoH needs the active backend's socket matchers or a Windows WFP session.
+        EnforcementOp::AddDohBlock { .. } => Err(EnforceError::InvalidOp(
+            "DoH requires a backend-specific block".into(),
+        )),
         // Country blocks are expanded by `apply_country_op`, which needs the
         // backend's capabilities to decide how many rules to emit.
         EnforcementOp::AddCountryBlock { .. }
@@ -351,11 +344,47 @@ fn app_policy_rule(
         .map_err(|error| EnforceError::InvalidOp(error.to_string()))
 }
 
+/// A socket must pass every block. Root owns the installed service on Unix.
+/// nftables also checks `SO_MARK` directly, so a non-root process with
+/// `CAP_NET_RAW` cannot qualify, nor can an unrelated unmarked root socket.
+/// iptables and PF can check only the owner.
+#[cfg(not(windows))]
+pub(crate) fn doh_rules(
+    ips: &[String],
+    port: u16,
+    #[cfg(target_os = "linux")] backend: &str,
+) -> Result<Vec<(String, Rule)>, EnforceError> {
+    let mut rules = Vec::new();
+    for ip in ips {
+        let net = network(ip)?;
+        let suffix = encode_ip_suffix(net);
+        for (protocol, tag) in [(Protocol::Tcp, 't'), (Protocol::Udp, 'u')] {
+            let key = format!("{DOH_KEY_PREFIX}{suffix}{port:05}{tag}");
+            let mut add = |key: String, exemption| -> Result<(), EnforceError> {
+                let rule = doh_block_rule(&key, net, port, protocol, exemption)?;
+                rules.push((key, rule));
+                Ok(())
+            };
+            #[cfg(target_os = "linux")]
+            if backend == "nftables" {
+                add(
+                    format!("{key}m"),
+                    Exemption::SocketMark(netmetrics::dns_divert::EXEMPT_SOCKET_MARK),
+                )?;
+            }
+            add(key, Exemption::UnixUser(0))?;
+        }
+    }
+    Ok(rules)
+}
+
+#[cfg(not(windows))]
 fn doh_block_rule(
     key: &str,
     net: IpNet,
     port: u16,
     protocol: Protocol,
+    daemon: Exemption,
 ) -> Result<Rule, EnforceError> {
     let port_range =
         PortRange::single(port).map_err(|error| EnforceError::InvalidOp(error.to_string()))?;
@@ -363,6 +392,7 @@ fn doh_block_rule(
         .protocol(protocol)
         .remote_address(net)
         .remote_port(port_range)
+        .exempt(daemon)
         .build()
         .map_err(|error| EnforceError::InvalidOp(error.to_string()))
 }
@@ -506,19 +536,38 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn maps_doh_block_to_tcp_and_udp_rules() {
-        let rules = apply_op(
-            &EnforcementOp::AddDohBlock {
-                doh_ips: vec!["1.1.1.1".to_owned(), "8.8.8.8".to_owned()],
-                port: 443,
-            },
-            BackendCaps::default(),
+        let addresses = ["1.1.1.1".to_owned(), "8.8.8.8".to_owned()];
+        let rules = doh_rules(
+            &addresses,
+            443,
+            #[cfg(target_os = "linux")]
+            "iptables",
         )
-        .expect("valid doh block");
-
+        .unwrap();
         assert_eq!(rules.len(), 4);
-        assert!(rules.iter().all(|(_, rule)| rule.action() == Action::Block));
+        assert!(rules.iter().all(|(_, rule)| rule.action() == Action::Block
+            && rule.exemption() == Some(&Exemption::UnixUser(0))));
         assert!(rules.iter().any(|(key, _)| key == "dh0010010010013200443t"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn nftables_requires_both_the_owner_and_the_socket_mark() {
+        let rules = doh_rules(&["2001:db8::1".into()], 443, "nftables").unwrap();
+        assert_eq!(rules.len(), 4);
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            let exemptions: Vec<_> = rules
+                .iter()
+                .filter(|(_, r)| r.protocol() == protocol)
+                .map(|(_, r)| r.exemption().unwrap())
+                .collect();
+            assert!(exemptions.contains(&&Exemption::UnixUser(0)));
+            assert!(exemptions.contains(&&Exemption::SocketMark(
+                netmetrics::dns_divert::EXEMPT_SOCKET_MARK
+            )));
+        }
     }
 
     #[test]

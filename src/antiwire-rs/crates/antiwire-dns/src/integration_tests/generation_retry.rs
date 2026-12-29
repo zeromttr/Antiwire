@@ -101,7 +101,7 @@ async fn foreground_retry_after_network_reset_uses_the_new_pool() {
         "the first fetch must start against the old pool"
     );
 
-    let key = CacheKey::from_query("retry-pool.example", RecordType::A, 1);
+    let key = CacheKey::from_query("retry-pool.example", RecordType::A);
     let CacheProbe::Fresh(entry) = engine.response_cache().probe(&key) else {
         panic!("the retried answer must be cached under the new generation");
     };
@@ -180,7 +180,7 @@ async fn a_reset_wakes_queries_waiting_on_a_blackholed_upstream() {
     };
     let leader = query(1);
     wait_for_calls(&old, 1, "the first foreground fetch").await;
-    let key = CacheKey::from_query("blackholed.example", RecordType::A, 1);
+    let key = CacheKey::from_query("blackholed.example", RecordType::A);
     assert!(engine.response_cache().fetch_in_flight(&key));
     let follower = query(2);
     // Give the follower time to join the in-flight fetch. Had it not joined
@@ -227,7 +227,7 @@ async fn prefetch_after_network_reset_uses_the_new_pool() {
 
     // Seed a fresh entry whose answer predates the reset and whose prefetch is
     // already due, so the next hit schedules a background refresh.
-    let key = CacheKey::from_query("prefetch-pool.example", RecordType::A, 1);
+    let key = CacheKey::from_query("prefetch-pool.example", RecordType::A);
     let mut entry = positive_cache_entry("prefetch-pool.example", OLD_MARKER, 30);
     entry.prefetch_at = Instant::now()
         .checked_sub(Duration::from_secs(1))

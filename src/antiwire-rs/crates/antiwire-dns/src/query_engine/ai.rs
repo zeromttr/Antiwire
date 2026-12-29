@@ -32,8 +32,8 @@ where
     P: PolicyEngine + Send + Sync,
 {
     /// The coordinator, when AI applies to the query: one is attached, AI is
-    /// enabled, the classifier accepts the name, and it is not the AI
-    /// endpoint's own host, whose resolution must never wait on AI.
+    /// enabled, it can judge the name, and that is not the AI endpoint's own
+    /// host, whose resolution must never wait on AI.
     pub(super) fn ai_for(&self, prepared: &PreparedQuery) -> Option<Arc<AiCoordinator>> {
         let ai = self.ai.load();
         let ai = ai.as_ref()?;
@@ -48,8 +48,7 @@ where
     /// decision that needs the store or the classifier defers to the async
     /// gate: proactive mode may classify before answering, and retroactive
     /// mode must look for a saved score it does not have in memory.
-    /// Explicitly allowed names skip AI enforcement, and special-use names never reach
-    /// here.
+    /// Explicitly allowed names skip AI enforcement.
     pub(super) fn ai_local(&self, prepared: &PreparedQuery) -> AiLocal {
         let Some(ai) = self.ai_for(prepared) else {
             return AiLocal::Pass { learn: false };

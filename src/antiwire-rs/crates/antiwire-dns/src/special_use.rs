@@ -6,7 +6,8 @@
 //! public upstream resolvers.
 //!
 //! Also answers the RFC 6303 / RFC 7793 locally-served reverse zones (private,
-//! link-local, shared-address and ULA PTR space) and the `onion` (RFC 7686),
+//! link-local, shared-address, documentation and ULA PTR space), the
+//! `service.arpa` (RFC 9665) registration zone, and the `onion` (RFC 7686),
 //! `alt` (RFC 9476) and `local` (RFC 6762) top-level names, and the RFC 9462
 //! `resolver.arpa` discovery zone. A public upstream cannot answer any of
 //! these; forwarding them only leaks LAN addressing, host names, or Tor service
@@ -30,11 +31,21 @@ const SUDN_TTL: u32 = 3600;
 /// transition or an mDNS announcement.
 const SUDN_NEGATIVE_TTL: u32 = 60;
 
-/// Reserved zones that must never reach a public upstream. `home.arpa` is a
-/// real locally-served zone, so its apex takes the empty-zone path and only
-/// names below it are NXDOMAIN.
-const RESERVED_NXDOMAIN_ZONES: [&str; 6] =
-    ["invalid", "test", "home.arpa", "onion", "alt", "local"];
+/// Reserved zones that must never reach a public upstream. Those in
+/// [`LOCAL_ARPA_ZONES`] are real zones, so their apex takes the empty-zone path
+/// and only names below it are NXDOMAIN.
+const RESERVED_NXDOMAIN_ZONES: [&str; 7] = [
+    "invalid",
+    "test",
+    "home.arpa",
+    "service.arpa",
+    "onion",
+    "alt",
+    "local",
+];
+
+/// Zones each site serves for itself, which `arpa` delegates unsigned.
+const LOCAL_ARPA_ZONES: [&str; 2] = ["home.arpa", "service.arpa"];
 
 /// Locally-served zones where every name, apex included, is NODATA.
 ///
@@ -55,6 +66,18 @@ const SPECIAL_USE_TLDS: [&str; 7] = [
     "onion",
     "alt",
     "local",
+];
+
+/// The nibbles of `2001:db8::/32`, root first.
+const DOCUMENTATION_PREFIX: [Option<u8>; 8] = [
+    Some(b'2'),
+    Some(b'0'),
+    Some(b'0'),
+    Some(b'1'),
+    Some(b'0'),
+    Some(b'd'),
+    Some(b'b'),
+    Some(b'8'),
 ];
 
 const IPV6_LOOPBACK_PTR: &str =
@@ -78,7 +101,7 @@ static RESOLVER_NAME: LazyLock<Name> = LazyLock::new(|| {
 /// The zone names a synthesized answer carries, built once.
 static LOCALHOST: LazyLock<Name> = LazyLock::new(|| fqdn("localhost"));
 static IPV4_LOOPBACK_ZONE: LazyLock<Name> = LazyLock::new(|| fqdn("127.in-addr.arpa"));
-static RESERVED_NXDOMAIN_ZONE_NAMES: LazyLock<[Name; 6]> =
+static RESERVED_NXDOMAIN_ZONE_NAMES: LazyLock<[Name; 7]> =
     LazyLock::new(|| RESERVED_NXDOMAIN_ZONES.map(fqdn));
 static NODATA_ZONE_NAMES: LazyLock<[Name; 1]> = LazyLock::new(|| NODATA_ZONES.map(fqdn));
 
@@ -162,17 +185,36 @@ pub(crate) fn classify_special_use_with(
         return Some(SpecialUse::new(SpecialUseKind::NoData));
     }
     if is_reserved_nxdomain(domain, answer_local_names) {
-        // `home.arpa` is a locally-served zone, not a guaranteed-missing name:
-        // its apex is NODATA, and only names below it are NXDOMAIN.
-        return Some(SpecialUse::new(
-            if domain.eq_ignore_ascii_case("home.arpa") {
-                SpecialUseKind::EmptyZoneApex
-            } else {
-                SpecialUseKind::NxDomain
-            },
-        ));
+        // A locally-served zone is not a guaranteed-missing name: its apex is
+        // NODATA, and only names below it are NXDOMAIN.
+        return Some(SpecialUse::new(if is_local_arpa_zone(domain) {
+            SpecialUseKind::EmptyZoneApex
+        } else {
+            SpecialUseKind::NxDomain
+        }));
     }
     locally_served_reverse_zone(domain)
+}
+
+/// Whether a query for a special-use name still goes upstream.
+///
+/// RFC 8375 §4 and RFC 9665 §8.4: DS with DO set asks `arpa` whether it signs
+/// the delegation. Its answer proves that it does not, without which a
+/// validating client rejects whatever the site serves there. Only the zone's
+/// own name is let through, so no name below it leaves this host.
+#[must_use]
+pub(crate) fn asks_for_delegation_proof(
+    normalized_domain: &str,
+    qtype: RecordType,
+    dnssec_ok: bool,
+) -> bool {
+    qtype == RecordType::DS && dnssec_ok && is_local_arpa_zone(normalized_domain)
+}
+
+fn is_local_arpa_zone(domain: &str) -> bool {
+    LOCAL_ARPA_ZONES
+        .iter()
+        .any(|zone| domain.eq_ignore_ascii_case(zone))
 }
 
 /// Builds the local authoritative response for a classified special-use query.
@@ -292,9 +334,9 @@ fn is_reverse_loopback(domain: &str) -> bool {
     labels.len() == 3 && labels.iter().all(|label| label.parse::<u8>().is_ok())
 }
 
-/// RFC 6761 `invalid` and `test`, RFC 8375 `home.arpa`, RFC 7686 `onion` (MUST
-/// NOT be forwarded), RFC 9476 `alt`, RFC 6762 `local` (mDNS only; a unicast
-/// resolver can never answer it).
+/// RFC 6761 `invalid` and `test`, RFC 8375 `home.arpa`, RFC 9665 `service.arpa`
+/// and RFC 7686 `onion` (MUST NOT be forwarded), RFC 9476 `alt`, RFC 6762
+/// `local` (mDNS only; a unicast resolver can never answer it).
 fn is_reserved_nxdomain(domain: &str, answer_local_names: bool) -> bool {
     zone_index(domain, &RESERVED_NXDOMAIN_ZONES)
         .and_then(|index| RESERVED_NXDOMAIN_ZONES.get(index))
@@ -352,6 +394,8 @@ fn locally_served_reverse_zone(domain: &str) -> Option<SpecialUse> {
             (Some(b'f'), Some(b'd'), _) => (2, true),
             // fe80::/10 link-local.
             (Some(b'f'), Some(b'e'), Some(b'8'..=b'b')) => (3, true),
+            // 2001:db8::/32 documentation prefix.
+            _ if labels.starts_with(&DOCUMENTATION_PREFIX) => (DOCUMENTATION_PREFIX.len(), true),
             // The unspecified address `::` (RFC 6303), symmetric with the
             // IPv4 0/8 arm. Its whole 32-nibble reverse name is the zone.
             (Some(b'0'), Some(b'0'), Some(b'0'))
@@ -656,6 +700,7 @@ mod tests {
             "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa",
             "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa",
             "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.B.E.F.IP6.ARPA.",
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
         ];
         for name in below {
             assert_eq!(
@@ -678,6 +723,7 @@ mod tests {
             "255.255.255.255.in-addr.arpa",
             "d.f.ip6.arpa",
             "a.e.f.ip6.arpa",
+            "8.B.D.0.1.0.0.2.IP6.ARPA",
             "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa",
         ];
         for name in apex {
@@ -706,6 +752,8 @@ mod tests {
             "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.c.f.ip6.arpa",
             "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.c.e.f.ip6.arpa",
             "ff.f.ip6.arpa",
+            "9.b.d.0.1.0.0.2.ip6.arpa",
+            "b.d.0.1.0.0.2.ip6.arpa",
         ];
         for name in forwarded {
             assert!(classify_special_use(name).is_none(), "{name}");
@@ -909,6 +957,26 @@ mod tests {
     fn public_domain_returns_none() {
         let q = make_query("google.com.", RecordType::A);
         assert!(match_special_use_domain(&q, "google.com", RecordType::A).is_none());
+    }
+
+    #[test]
+    fn service_arpa_is_served_like_home_arpa() {
+        assert_eq!(
+            classify_special_use("service.arpa"),
+            Some(SpecialUseKind::EmptyZoneApex)
+        );
+        for name in ["default.service.arpa", "_srp._tcp.default.SERVICE.ARPA."] {
+            assert_eq!(
+                classify_special_use(name),
+                Some(SpecialUseKind::NxDomain),
+                "{name}"
+            );
+        }
+        let query = make_query("lamp.default.service.arpa.", RecordType::A);
+        let resp = match_special_use_domain(&query, "lamp.default.service.arpa", RecordType::A)
+            .expect("match");
+        assert_eq!(resp.authorities[0].name.to_utf8(), "service.arpa.");
+        assert!(classify_special_use("myservice.arpa").is_none());
     }
 
     #[test]

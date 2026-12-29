@@ -5,6 +5,7 @@ mod bulk;
 mod direction;
 mod domain;
 mod error;
+mod exemption;
 mod port_range;
 mod protocol;
 mod registry;
@@ -19,6 +20,7 @@ pub use bulk::{
 pub use direction::Direction;
 pub use domain::normalize_domain;
 pub use error::{Error, ErrorKind};
+pub use exemption::Exemption;
 pub use port_range::PortRange;
 pub use protocol::Protocol;
 pub use registry::RuleRegistry;

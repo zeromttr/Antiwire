@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use antiwire_secrets::{DB_KEY_LEN, KeyStore, KeyStoreError, SecretBytes};
 use parking_lot::Mutex;
@@ -9,7 +8,7 @@ use time::OffsetDateTime;
 
 use crate::db::Db;
 use crate::error::{Result, StoreError};
-use crate::models::parse_timestamp;
+use crate::models::{from_unix_nanos, parse_timestamp};
 
 mod query;
 
@@ -46,6 +45,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
         6,
         include_str!("../migrations/006_update_check_interval.sql"),
     ),
+    (7, include_str!("../migrations/007_drop_dns_cache.sql")),
+    (
+        8,
+        include_str!("../migrations/008_integer_history_times.sql"),
+    ),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.
@@ -65,13 +69,9 @@ pub struct Store {
     path: PathBuf,
     db: Db,
     db_key: Option<SecretBytes>,
-    dns_front: crate::dns_front::DnsFrontCache,
     decision_cache: crate::store::query::domain_decisions::DecisionCache,
     /// Orders decision writes and cache-miss fills without blocking cache hits.
     decision_write_lock: Mutex<()>,
-    /// Serializes DNS database commits with front-cache publication. This
-    /// keeps commit order and publication order identical for equal timestamps.
-    dns_write_lock: Mutex<()>,
     /// Serializes writes to the settings row, so a read-merge-write cannot
     /// overwrite a column saved in between.
     settings_write_lock: Mutex<()>,
@@ -80,12 +80,7 @@ pub struct Store {
     /// a row is active only when it is unclosed *and* its triple is present
     /// here. Never persisted — a fresh `Store` starts empty so historical
     /// rows are `unknown`, never `active`.
-    active_conns: Mutex<HashSet<(i64, i32, String)>>,
-    #[cfg(test)]
-    dns_after_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Last retention-purge attempt for `dns_cache_entries`. Starts unset so
-    /// the first write pass purges immediately and bounds restart growth.
-    dns_purge_at: Mutex<Option<Instant>>,
+    active_conns: Mutex<HashSet<query::ConnTriple>>,
 }
 
 impl Store {
@@ -128,15 +123,10 @@ impl Store {
             path: path.to_path_buf(),
             db,
             db_key,
-            dns_front: crate::dns_front::DnsFrontCache::new(),
             decision_cache: crate::store::query::domain_decisions::DecisionCache::new(),
             decision_write_lock: Mutex::new(()),
-            dns_write_lock: Mutex::new(()),
             settings_write_lock: Mutex::new(()),
             active_conns: Mutex::new(HashSet::new()),
-            #[cfg(test)]
-            dns_after_commit: Mutex::new(None),
-            dns_purge_at: Mutex::new(None),
         }
     }
 
@@ -234,7 +224,7 @@ impl Store {
             if version <= current {
                 continue;
             }
-            self.db.transaction_with(|tx| {
+            self.db.transaction(|tx| {
                 tx.execute_batch(sql)?;
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1)",
@@ -272,6 +262,11 @@ fn random_key_bytes() -> std::result::Result<Vec<u8>, KeyStoreError> {
 fn get_timestamp(row: &Row<'_>, index: usize) -> rusqlite::Result<OffsetDateTime> {
     let raw: String = row.get(index)?;
     parse_timestamp(&raw).map_err(|_| rusqlite::Error::InvalidColumnIndex(index))
+}
+
+/// Reads a time stored by [`to_unix_nanos`](crate::models::to_unix_nanos).
+fn get_unix_nanos(row: &Row<'_>, index: usize) -> rusqlite::Result<OffsetDateTime> {
+    row.get(index).map(from_unix_nanos)
 }
 
 #[cfg(test)]

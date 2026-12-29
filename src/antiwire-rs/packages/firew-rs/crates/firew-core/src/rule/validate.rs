@@ -3,11 +3,12 @@
 use crate::direction::Direction;
 use crate::domain::normalize_domain;
 use crate::error::{Error, ErrorKind};
+use crate::exemption::Exemption;
 use crate::protocol::Protocol;
 
 use super::{
     AddressSetMode, Rule, MAX_ADDRESS_SET_ENTRIES, MAX_MATCHERS_PER_FIELD, MAX_NATIVE_EXPANSION,
-    MAX_PACKAGE_SID_LEN, MAX_RULE_LABEL_LEN,
+    MAX_RULE_LABEL_LEN, MAX_SID_LEN,
 };
 
 /// Whether a rule with these matcher counts would break the Cartesian caps
@@ -48,6 +49,7 @@ impl Rule {
         self.validate_matchers()?;
         self.validate_protocol()?;
         self.validate_address_families()?;
+        self.validate_exemption()?;
         self.validate_metadata()?;
         let expansion = self.native_expansion()?;
         if expansion > MAX_NATIVE_EXPANSION {
@@ -127,6 +129,27 @@ impl Rule {
         Ok(())
     }
 
+    /// An exemption only on outbound traffic, naming an owner that can exist.
+    fn validate_exemption(&self) -> Result<(), Error> {
+        let Some(exemption) = self.exemption() else {
+            return Ok(());
+        };
+        if self.direction() != Direction::Outbound {
+            return Err(self.error(
+                ErrorKind::InvalidRule,
+                "only an outbound rule can exempt a local sender",
+            ));
+        }
+        match exemption {
+            // Unmarked sockets have mark 0.
+            Exemption::SocketMark(0) => Err(self.error(
+                ErrorKind::InvalidRule,
+                "socket mark 0 exempts every unmarked socket",
+            )),
+            Exemption::SocketMark(_) | Exemption::UnixUser(_) => Ok(()),
+        }
+    }
+
     /// The application path, package SID, and label.
     fn validate_metadata(&self) -> Result<(), Error> {
         let inner = &self.inner;
@@ -143,8 +166,7 @@ impl Rule {
             }
         }
         if let Some(sid) = &inner.package_sid {
-            validate_package_sid(sid)
-                .map_err(|error| error.with_logical_key(&inner.logical_key))?;
+            self.validate_package_sid(sid)?;
         }
         if let Some(label) = &inner.label {
             if label.len() > MAX_RULE_LABEL_LEN {
@@ -156,6 +178,26 @@ impl Rule {
             if label.contains('\0') {
                 return Err(self.error(ErrorKind::InvalidRule, "rule label contains a NUL"));
             }
+        }
+        Ok(())
+    }
+
+    fn validate_package_sid(&self, sid: &str) -> Result<(), Error> {
+        if sid.is_empty() || sid.len() > MAX_SID_LEN || !sid.is_ascii() {
+            return Err(self.error(
+                ErrorKind::InvalidRule,
+                "package SID has an invalid size or encoding",
+            ));
+        }
+        let mut parts = sid.split('-');
+        if parts.next() != Some("S")
+            || parts.clone().count() < 3
+            || parts.any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return Err(self.error(
+                ErrorKind::InvalidRule,
+                "package SID must use canonical S-1-... notation",
+            ));
         }
         Ok(())
     }
@@ -237,26 +279,6 @@ fn validate_matcher_count(name: &str, count: usize) -> Result<(), Error> {
         return Err(Error::new(
             ErrorKind::LimitExceeded,
             format!("{name} count {count} exceeds {MAX_MATCHERS_PER_FIELD}"),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_package_sid(sid: &str) -> Result<(), Error> {
-    if sid.is_empty() || sid.len() > MAX_PACKAGE_SID_LEN || !sid.is_ascii() {
-        return Err(Error::new(
-            ErrorKind::InvalidRule,
-            "package SID has an invalid size or encoding",
-        ));
-    }
-    let mut parts = sid.split('-');
-    if parts.next() != Some("S")
-        || parts.clone().count() < 3
-        || parts.any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        return Err(Error::new(
-            ErrorKind::InvalidRule,
-            "package SID must use canonical S-1-... notation",
         ));
     }
     Ok(())

@@ -22,7 +22,7 @@ use crate::answers::{AnswerHint, answered_addresses};
 /// instant.
 pub(crate) struct ServedAnswer {
     pub(crate) cached: CachedAnswer,
-    /// Served past its TTL, which the reply marks EDE 3.
+    /// Served from the cache past its TTL, which the reply marks EDE 3.
     pub(crate) stale: bool,
     /// Whole seconds spent in the cache, which its TTLs are counted down by.
     elapsed_secs: u32,
@@ -41,7 +41,9 @@ impl CachedAnswer {
     #[must_use]
     pub(crate) fn serve_at(self, now: Instant) -> ServedAnswer {
         ServedAnswer {
-            stale: now >= self.fresh_until,
+            // An answer that is not kept was fetched for this serve, however
+            // short its lifetime.
+            stale: self.cacheable && now >= self.fresh_until,
             elapsed_secs: u32::try_from(now.saturating_duration_since(self.cached_at).as_secs())
                 .unwrap_or(u32::MAX),
             cached: self,
@@ -191,7 +193,7 @@ impl BinEncodable for SentRecord<'_> {
 
 impl super::ResponseCache {
     #[cfg(test)]
-    pub(crate) fn message_ttl_seconds(message: &Message) -> u32 {
+    pub(crate) fn message_ttl_seconds(message: &Message) -> Option<u32> {
         Self::ttl_seconds(message, is_negative(message))
     }
 
@@ -203,18 +205,21 @@ impl super::ResponseCache {
     /// that publishes a shorter negative TTL than the limit here is not
     /// over-cached. Either kind is held no longer than [`ttl_ceiling`] allows,
     /// which is also how long an answer that names no lifetime is held.
+    ///
+    /// `None` for a lifetime of zero, which allows the answer to be used only
+    /// for the queries it was fetched for (RFC 1035 §3.2.1, RFC 8767 §4).
     #[must_use]
-    pub(super) fn ttl_seconds(message: &Message, negative: bool) -> u32 {
+    pub(super) fn ttl_seconds(message: &Message, negative: bool) -> Option<u32> {
         let ceiling = ttl_ceiling(negative);
         let negative_ttl = negative.then(|| negative_ttl_seconds(message)).flatten();
-        message
+        let ttl = message
             .answers
             .iter()
             .map(|record| record.ttl)
             .chain(negative_ttl)
             .min()
-            .unwrap_or(ceiling)
-            .clamp(DNS_MIN_UPSTREAM_TTL_SECONDS as u32, ceiling)
+            .unwrap_or(ceiling);
+        (ttl > 0).then(|| ttl.clamp(DNS_MIN_UPSTREAM_TTL_SECONDS as u32, ceiling))
     }
 }
 
@@ -282,7 +287,8 @@ enum Expired {
     /// section, which determines the entry's lifetime, is still fresh.
     Drop,
     /// Keeps it at one second: it is held past its TTL by the configured
-    /// minimum cache TTL, and the entry is still fresh.
+    /// minimum cache TTL, and the entry is still fresh. A TTL of zero asks not
+    /// to be cached at all, so it stays zero.
     Floor,
     /// Keeps it at the RFC 8767 §4 stale TTL. The RFC requires more than
     /// zero and recommends 30 s, so clients do not re-ask every second.
@@ -298,9 +304,7 @@ impl Expired {
         }
         match (ttl.saturating_sub(elapsed), self) {
             (0, Self::Drop) => None,
-            // TTL 0 asks not to be cached at all, so it stays 0.
-            (0, _) if ttl == 0 => Some(0),
-            (0, Self::Floor) => Some(1),
+            (0, Self::Floor) => Some(ttl.min(1)),
             (0, Self::Stale) => Some(DNS_STALE_ANSWER_TTL_SECONDS),
             (remaining, _) => Some(remaining),
         }

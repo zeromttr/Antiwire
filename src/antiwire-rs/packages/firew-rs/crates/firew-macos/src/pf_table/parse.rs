@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use firew_core::{Action, Direction, Error, ErrorKind, PortRange, Protocol, Rule, RuleKey};
+use firew_core::{
+    Action, Direction, Error, ErrorKind, Exemption, PortRange, Protocol, Rule, RuleKey,
+};
 use firew_sys::{parse_native_net, ManagedMarker, ManagedNamespace};
 use ipnet::IpNet;
 
@@ -95,6 +97,7 @@ where
         }))
     });
     match rebuilt {
+        Ok(rule) if super::validate_exemption(&rule).is_err() => Ok(None),
         Ok(rule) => Ok(rows
             .iter()
             .all(|row| row.addr_family == expected_addr_family(&rule, row))
@@ -142,6 +145,7 @@ struct ParsedPfRow {
     local_address: Option<IpNet>,
     remote_port: Option<PortRange>,
     local_port: Option<PortRange>,
+    exemption: Option<Exemption>,
     remote_table: Option<String>,
     /// `inet` or `inet6` when the line names an address family.
     addr_family: Option<&'static str>,
@@ -230,6 +234,15 @@ fn parse_pf_rule_body(body: &str, marker: ManagedMarker) -> Option<ParsedPfRow> 
     }
     let to_target = tokens.next()?;
     let to_port = tokens.port().ok()?;
+    // `pfctl` lists a user as its numeric id, however the rule named it.
+    let exemption = if tokens.eat("user") {
+        if !tokens.eat("!=") {
+            return None;
+        }
+        Some(Exemption::UnixUser(tokens.next()?.parse().ok()?))
+    } else {
+        None
+    };
     // `pfctl` adds `flags S/SA keep state` to a `pass` rule loaded without
     // state options. Anything else after the endpoints, such as `user = 501`,
     // narrows what the rule matches.
@@ -269,6 +282,7 @@ fn parse_pf_rule_body(body: &str, marker: ManagedMarker) -> Option<ParsedPfRow> 
         local_address,
         remote_port,
         local_port,
+        exemption,
         remote_table,
         addr_family,
     })

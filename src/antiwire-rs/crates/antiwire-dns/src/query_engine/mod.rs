@@ -3,12 +3,14 @@
 //! - `request`: validating and parsing an incoming query.
 //! - `local`: answers that need no upstream I/O.
 //! - `miss`: the asynchronous miss path and its upstream fetch.
+//! - `filter`: what an upstream's answer becomes before it is cached.
 //! - `prefetch`: background refresh of entries nearing expiry.
 //! - `ai`: the AI gate and post-response classification work.
 //! - `hints`: reporting answered addresses to the flow tracker.
 //! - `response`: the parsed response a reply is encoded from.
 
 mod ai;
+mod filter;
 mod gates;
 mod hints;
 #[cfg(all(test, windows, feature = "bench-internals"))]
@@ -32,14 +34,16 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::ai::AiCoordinator;
+use crate::ai::settings::AiRuntimeConfig;
 use crate::block::{BlockResponseMode, BlockSignalLogger, DnsBlockSink};
 use crate::new_domain::{NewDomainGuard, RegistrationDates};
 use crate::provider_block::ProviderFilter;
 use crate::response_cache::ResponseCache;
 use crate::settings::{DnsConfig, DnsProtocol};
-use crate::upstream::{SharedUpstreamAdmission, UpstreamAdmission, build_upstream_dns};
+use crate::upstream::{SharedUpstreamAdmission, UpstreamAddresses, UpstreamAdmission};
 use crate::{DnsError, Result};
 
+use self::filter::AnswerFilter;
 use self::local::FailFastBudget;
 pub(crate) use self::request::PreparedQuery;
 pub(crate) use self::response::PreparedResponse;
@@ -63,6 +67,7 @@ pub(crate) struct QueryEngine<P> {
     /// current pool together with the generation on every retry attempt,
     /// instead of reusing the pool captured when they were spawned.
     upstream: Arc<RwLock<SharedUpstreamAdmission>>,
+    upstream_addresses: UpstreamAddresses,
     upstream_protocol: DnsProtocol,
     upstream_endpoints: RwLock<Vec<String>>,
     /// Derived from `upstream_endpoints`. Fixed for the engine's life; only
@@ -87,33 +92,35 @@ pub(crate) struct QueryEngine<P> {
 /// optional: tests and benchmarks give only what they exercise.
 #[derive(Default)]
 pub(crate) struct EngineServices {
-    /// Saved AI decisions; with it the engine starts the AI coordinator the
-    /// settings ask for.
-    pub(crate) store: Option<Arc<Store>>,
     /// Receives every blocked query.
     pub(crate) block_sink: Option<Arc<dyn DnsBlockSink>>,
     /// Needed to block newly registered domains.
     pub(crate) registration_dates: Option<RegistrationDates>,
+    pub(crate) upstream_addresses: UpstreamAddresses,
 }
 
 impl<P> QueryEngine<P>
 where
     P: PolicyEngine + Send + Sync,
 {
-    /// Builds the engine. With a store, it also starts the AI coordinator the
-    /// saved settings ask for. Skipped upstreams are kept for the caller to
-    /// report; see [`Self::upstream_config_warnings`].
+    /// Builds the engine, without AI until [`Self::update_ai_config`]. Skipped
+    /// upstreams are kept for the caller to report; see
+    /// [`Self::upstream_config_warnings`].
     pub(crate) fn try_new(policy: P, config: &DnsConfig, services: EngineServices) -> Result<Self> {
         let EngineServices {
-            store,
             block_sink,
             registration_dates,
+            upstream_addresses,
         } = services;
-        let upstream_dns = Arc::new(build_upstream_dns(config.protocol, &config.upstreams)?);
+        let upstream_dns = Arc::new(
+            upstream_addresses
+                .current()
+                .build(config.protocol, &config.upstreams)?,
+        );
         let upstream_config_warnings = upstream_dns.config_warnings().to_vec();
         let upstream = UpstreamAdmission::new(upstream_dns);
 
-        let engine = Self {
+        Ok(Self {
             policy,
             ai: ArcSwapOption::empty(),
             response_cache: Arc::new(ResponseCache::new()),
@@ -128,6 +135,7 @@ where
                 registration_dates.map(|dates| NewDomainGuard::new(days, dates.0))
             }),
             upstream: Arc::new(RwLock::new(Arc::new(upstream))),
+            upstream_addresses,
             upstream_protocol: config.protocol,
             upstream_endpoints: RwLock::new(config.upstreams.clone()),
             #[cfg(not(test))]
@@ -141,13 +149,7 @@ where
             prefetch_tasks: TaskTracker::new(),
             prefetch_cancel: CancellationToken::new(),
             upstream_config_warnings,
-        };
-        if let Some(store) = store
-            && let Some(ai) = crate::ai_support::build_coordinator_from_store(store)
-        {
-            engine.set_ai(Some(ai));
-        }
-        Ok(engine)
+        })
     }
 
     /// Configured upstreams that were skipped when the engine was built.
@@ -175,26 +177,12 @@ where
     }
 
     /// Publishes updated AI configuration without restarting the engine.
-    pub(crate) fn update_ai_config(
-        &self,
-        store: &Arc<Store>,
-        runtime: crate::ai_support::AiRuntimeConfig,
-    ) {
-        let crate::ai_support::AiRuntimeConfig {
-            policy,
-            classifier,
-            bootstrap_host,
-        } = runtime;
+    pub(crate) fn update_ai_config(&self, store: &Arc<Store>, runtime: AiRuntimeConfig) {
         if let Some(ai) = self.ai_coordinator() {
             // The coordinator advances the generation, which invalidates all
             // work started under the previous configuration.
-            ai.update_config(&policy, classifier, bootstrap_host);
-        } else if policy.enabled {
-            // Keep a coordinator alive even when the provider client is
-            // unavailable so saved decisions remain enforceable. Unknown
-            // domains fail open until a valid client is supplied by a later
-            // settings update.
-            let ai = AiCoordinator::new(Arc::clone(store), classifier, &policy, bootstrap_host);
+            ai.update_config(&runtime.policy, runtime.classifier, runtime.bootstrap_host);
+        } else if let Some(ai) = runtime.into_coordinator(Arc::clone(store)) {
             self.set_ai(Some(ai));
         }
     }
@@ -227,16 +215,14 @@ where
         self.ai.load_full()
     }
 
-    /// The block shapes of the configured upstreams.
-    #[cfg(not(test))]
-    fn provider_filter(&self) -> ProviderFilter {
-        self.provider_filter
-    }
-
-    /// The block shapes of the configured upstreams.
-    #[cfg(test)]
-    fn provider_filter(&self) -> ProviderFilter {
-        *self.provider_filter.read()
+    fn answer_filter(&self) -> AnswerFilter {
+        AnswerFilter {
+            #[cfg(not(test))]
+            provider: self.provider_filter,
+            #[cfg(test)]
+            provider: *self.provider_filter.read(),
+            rebinding_protection: self.rebinding_protection_enabled,
+        }
     }
 
     /// Stops the block-signal and attribution workers and cancels remaining
@@ -260,22 +246,26 @@ where
     pub(crate) async fn reset_after_network_change(&self) -> Result<()> {
         let protocol = self.upstream_protocol;
         let endpoints = self.upstream_endpoints.read().clone();
-        let rebuilt =
-            match tokio::task::spawn_blocking(move || build_upstream_dns(protocol, &endpoints))
-                .await
-            {
-                Ok(Ok(rebuilt)) => rebuilt,
-                Ok(Err(error)) => {
-                    self.response_cache.bump_generation();
-                    return Err(error);
-                }
-                Err(error) => {
-                    self.response_cache.bump_generation();
-                    return Err(DnsError::Upstream(format!(
-                        "upstream rebuild task failed: {error}"
-                    )));
-                }
-            };
+        // The retired pool keeps its own cache, so a query still using it cannot
+        // leave a failed or hanging lookup for the new pool.
+        let addresses = self.upstream_addresses.network_changed();
+        let rebuilt = match tokio::task::spawn_blocking(move || {
+            addresses.build(protocol, &endpoints)
+        })
+        .await
+        {
+            Ok(Ok(rebuilt)) => rebuilt,
+            Ok(Err(error)) => {
+                self.response_cache.bump_generation();
+                return Err(error);
+            }
+            Err(error) => {
+                self.response_cache.bump_generation();
+                return Err(DnsError::Upstream(format!(
+                    "upstream rebuild task failed: {error}"
+                )));
+            }
+        };
         let rebuilt = Arc::new(rebuilt);
         let admission = Arc::new(UpstreamAdmission::new(rebuilt));
 

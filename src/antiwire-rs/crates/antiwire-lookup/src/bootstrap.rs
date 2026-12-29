@@ -1,7 +1,9 @@
 //! IANA RDAP bootstrap (`https://data.iana.org/rdap/dns.json`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use antiwire_http::Url;
+use parking_lot::RwLock;
 use serde::Deserialize;
 
 use crate::error::Error;
@@ -37,6 +39,28 @@ pub(crate) fn parse_bootstrap(body: &str) -> Result<Services, Error> {
         }
     }
     Ok(services)
+}
+
+/// The hosts IANA names as a registry's RDAP or WHOIS server, as far as
+/// lookups have learned them.
+#[derive(Default)]
+pub(crate) struct RegistryServers(RwLock<HashSet<String>>);
+
+impl RegistryServers {
+    pub(crate) fn add_rdap(&self, services: &Services) {
+        let hosts = services
+            .values()
+            .filter_map(|base| Some(Url::parse(base).ok()?.host_str()?.to_owned()));
+        self.0.write().extend(hosts);
+    }
+
+    pub(crate) fn add_whois(&self, host: String) {
+        self.0.write().insert(host);
+    }
+
+    pub(crate) fn contains(&self, host: &str) -> bool {
+        self.0.read().contains(host)
+    }
 }
 
 /// Longest published suffix of `domain`, and its RDAP base URL.
@@ -79,5 +103,25 @@ mod tests {
             Some("https://rdap.verisign.com/com/v1/")
         );
         assert!(match_service(&services, "only.example").is_none());
+    }
+
+    #[test]
+    fn only_the_hosts_iana_names_are_registry_servers() {
+        let servers = RegistryServers::default();
+        assert!(!servers.contains("rdap.nominet.uk"), "nothing learned yet");
+
+        servers.add_rdap(&parse_bootstrap(SAMPLE).unwrap());
+        servers.add_whois("whois.nic.example".to_owned());
+        for host in ["rdap.nominet.uk", "rdap.verisign.com", "whois.nic.example"] {
+            assert!(servers.contains(host), "{host}");
+        }
+        for host in [
+            "nominet.uk",
+            "a.rdap.nominet.uk",
+            "rdap.attacker.com",
+            "insecure.example",
+        ] {
+            assert!(!servers.contains(host), "{host}");
+        }
     }
 }

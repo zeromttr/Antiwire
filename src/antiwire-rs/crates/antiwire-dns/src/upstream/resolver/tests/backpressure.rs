@@ -215,7 +215,7 @@ async fn a_query_out_of_time_behind_a_connecting_tier_was_never_sent() {
         .exchange(&query(2, "waiter.test."), Some(DNS_TRANSPORT_TIMEOUT / 4))
         .await;
     let error = waited.err().expect("no answer behind a held connection");
-    assert!(crate::upstream::query_never_sent(&error), "{error}");
+    assert!(error.never_sent(), "{error}");
     assert_eq!(server.received.load(Ordering::SeqCst), 1);
 
     let error = opener
@@ -224,7 +224,7 @@ async fn a_query_out_of_time_behind_a_connecting_tier_was_never_sent() {
         .err()
         .expect("the opener is never answered");
     assert!(
-        matches!(error, NetError::Timeout),
+        matches!(error, UpstreamError::Net(NetError::Timeout)),
         "a query that was sent and timed out is an upstream timeout: {error}"
     );
 }
@@ -279,7 +279,7 @@ async fn a_stalled_handshake_gives_up_the_gate_after_one_transport_timeout() {
         .err()
         .expect("the waiter's handshake stalls too");
     assert!(
-        matches!(error, NetError::Timeout),
+        matches!(error, UpstreamError::Net(NetError::Timeout)),
         "the waiter was sent, so its timeout is an upstream timeout: {error}"
     );
 }
@@ -356,7 +356,7 @@ async fn saturated_tier_rejects_locally_without_reconnecting_or_going_down() {
         match result.expect("exchange task") {
             Ok(_) => answered += 1,
             Err(error) => {
-                assert!(crate::upstream::query_never_sent(&error), "{error}");
+                assert!(error.never_sent(), "{error}");
                 rejected += 1;
             }
         }
@@ -504,11 +504,9 @@ async fn saturated_tier_does_not_failure_hold_names() {
                 hickory_proto::op::ResponseCode::ServFail
             );
             assert!(
-                !engine.response_cache().failure_held(&CacheKey::from_query(
-                    &name,
-                    RecordType::A,
-                    1
-                )),
+                !engine
+                    .response_cache()
+                    .failure_held(&CacheKey::from_query(&name, RecordType::A)),
                 "local overload must not failure-hold {name}"
             );
         });
@@ -643,7 +641,7 @@ async fn burst(
     admission: &Arc<UpstreamAdmission>,
     label: &str,
     count: usize,
-) -> Vec<std::result::Result<UpstreamAnswer, NetError>> {
+) -> Vec<std::result::Result<UpstreamAnswer, UpstreamError>> {
     let mut requests = JoinSet::new();
     for id in 0..count {
         let admission = Arc::clone(admission);
@@ -805,11 +803,7 @@ async fn an_attempt_queued_while_its_tier_goes_down_is_not_sent() {
         .await
         .expect("second burst")
         .into_iter()
-        .filter(|result| {
-            result
-                .as_ref()
-                .is_err_and(crate::upstream::query_never_sent)
-        })
+        .filter(|result| result.as_ref().is_err_and(UpstreamError::never_sent))
         .count();
     assert!(
         upstream.endpoints_degraded(),

@@ -10,9 +10,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use hickory_proto::op::{DnsRequest, DnsRequestOptions, Message, MessageType};
+use hickory_proto::op::{DnsRequest, DnsRequestOptions, Message, ResponseCode};
 use hickory_resolver::net::xfer::{DnsHandle, FirstAnswer};
-use hickory_resolver::net::{NetError, RetryDnsHandle};
+use hickory_resolver::net::{DnsError as HickoryDnsError, NetError, RetryDnsHandle};
 use hickory_resolver::{NameServerPool, PoolContext};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
@@ -22,19 +22,24 @@ use antiwire_tuning::{
     DNS_TRANSPORT_TIMEOUT, DNS_UPSTREAM_RECOVERY_INTERVAL, DOH_ENDPOINT_FAILURE_THRESHOLD,
 };
 
+use super::connections::{UpstreamConnections, with_failed_responses};
+use super::edns::{EdnsSupport, Plan, may_refuse_edns};
 use super::endpoint::UpstreamEndpoint;
 use super::error_kind::{
     empty_answer_for_error, is_benign_empty_answer, is_dns_level_error, upstream_error_kind,
 };
 use super::exchange::{Turn, UpstreamAnswer};
-use super::runtime::UpstreamRuntime;
-use super::{MAX_IN_FLIGHT_PER_TIER, resolve_error_msg, transport_tag};
+use super::message::{query_without_edns, server_failure, upstream_answer, upstream_query};
+use super::{MAX_IN_FLIGHT_PER_TIER, request_options_from_resolver_opts, transport_tag};
 use crate::settings::DnsProtocol;
+use crate::upstream::{NotSent, UpstreamError};
 
 pub(super) struct Tier {
     /// Transport and endpoints, for logs.
     pub(super) label: Arc<str>,
-    handle: RetryDnsHandle<NameServerPool<UpstreamRuntime>>,
+    pool: NameServerPool<UpstreamConnections>,
+    /// How many times a send that fails is repeated.
+    retries: usize,
     request_options: DnsRequestOptions,
     pub(super) health: TierHealth,
     /// Bounds sends into Hickory's smaller per-connection queues. Once an
@@ -44,6 +49,10 @@ pub(super) struct Tier {
     /// `None` for UDP, which has no connection to stampede.
     cold_start: Option<ColdStart>,
     protocol: DnsProtocol,
+    edns: EdnsSupport,
+    /// Whether silence may mean that the server does not know EDNS: over UDP,
+    /// from a server that is not a built-in service, which all do.
+    may_ignore_edns: bool,
 }
 
 /// Whether an attempt reached a server, for tier health.
@@ -59,9 +68,7 @@ impl Tier {
     pub(super) fn new(
         endpoints: &[UpstreamEndpoint],
         pool_context: &Arc<PoolContext>,
-        provider: &UpstreamRuntime,
-        retry_attempts: usize,
-        request_options: DnsRequestOptions,
+        provider: &UpstreamConnections,
     ) -> Self {
         let protocol = endpoints
             .first()
@@ -84,12 +91,16 @@ impl Tier {
         );
         Self {
             label: Arc::from(label),
-            handle: RetryDnsHandle::new(pool, retry_attempts),
-            request_options,
+            pool,
+            retries: pool_context.options.attempts,
+            request_options: request_options_from_resolver_opts(&pool_context.options),
             health: TierHealth::default(),
             in_flight: Semaphore::new(MAX_IN_FLIGHT_PER_TIER),
             cold_start: (protocol != DnsProtocol::Udp).then(ColdStart::new),
             protocol,
+            edns: EdnsSupport::default(),
+            may_ignore_edns: protocol == DnsProtocol::Udp
+                && endpoints.iter().all(|endpoint| endpoint.service.is_none()),
         }
     }
 
@@ -100,22 +111,22 @@ impl Tier {
         request: &Message,
         turn: &Turn,
         recovery: Option<RecoveryClaim>,
-    ) -> Result<UpstreamAnswer, NetError> {
+    ) -> Result<UpstreamAnswer, UpstreamError> {
         // The outer admission budget bounds exchanges across all tiers, not
         // requests on one pooled connection. Queue excess work here, and
         // refuse it locally once its wait runs out, before Hickory turns its
         // Busy into an ambiguous NoConnections failure.
         let Some((mut opening, _slot)) = self.wait_for(turn).await else {
-            return Err(resolve_error_msg(crate::upstream::TIER_BUSY));
+            return Err(NotSent::TierBusy.into());
         };
         // The tier may have gone down during the wait. A down tier is asked
         // by its recovery attempt alone: anything else sent to it would be a
         // second, unspaced recovery attempt.
         if recovery.is_none() && self.health.is_down() {
-            return Err(resolve_error_msg(crate::upstream::TIER_WENT_DOWN));
+            return Err(NotSent::TierWentDown.into());
         }
         if !turn.claim_send() {
-            return Err(resolve_error_msg(crate::upstream::NOT_SENT_IN_TIME));
+            return Err(NotSent::OutOfTime.into());
         }
 
         let sending = self.send_request(request);
@@ -142,76 +153,109 @@ impl Tier {
         result
     }
 
-    async fn send_request(&self, request: &Message) -> (Result<UpstreamAnswer, NetError>, Reach) {
-        let started = Instant::now();
-        let mut query = request.clone();
-        query.metadata.message_type = MessageType::Query;
-        if self.protocol == DnsProtocol::Udp {
-            // DnsRequest::new preserves the supplied ID. Use Hickory's random
-            // ID for each upstream attempt, including zero-ID prefetches.
-            query.metadata.id = Message::query().metadata.id;
+    /// Sends the query for `request` with EDNS, and again without it to a
+    /// server that may not know EDNS.
+    ///
+    /// The query without EDNS takes the place of a retry after silence, so a
+    /// server that is down is found out no later.
+    async fn send_request(
+        &self,
+        request: &Message,
+    ) -> (Result<UpstreamAnswer, UpstreamError>, Reach) {
+        let query = upstream_query(request, self.protocol.is_encrypted());
+        let Some(without_edns) = query_without_edns(request) else {
+            return self.ask(request, query, self.retries).await;
+        };
+        let plan = self.edns.plan(Instant::now());
+        if plan == Plan::Without {
+            return self.ask(request, without_edns, self.retries).await;
         }
-        // RFC 6840 §5.7: AD asks the upstream to report validation. Whether a
-        // client sees it is decided per client when the answer is served, so
-        // the cached answer keeps it for every client that asks.
-        query.metadata.authentic_data = true;
-        if let Some(edns) = query.edns.as_mut() {
-            edns.options_mut()
-                .options
-                .retain(|(code, _)| crate::upstream::forwards_edns_option(*code));
-        }
-        let result = self
-            .handle
-            .send(DnsRequest::new(query, self.request_options))
-            .first_answer()
-            .await;
-        let elapsed = started.elapsed();
-        match result {
-            Ok(response) => {
-                let (mut message, wire) = response.into_parts();
-                message.metadata.id = request.metadata.id;
-                // Over plain UDP or TCP anyone on the path can set AD.
-                message.metadata.authentic_data &= matches!(
-                    self.protocol,
-                    DnsProtocol::Tls | DnsProtocol::Quic | DnsProtocol::Https | DnsProtocol::H3
-                );
-                if let Some(edns) = message.edns.as_mut() {
-                    edns.options_mut()
-                        .options
-                        .retain(|(code, _)| !crate::upstream::is_upstream_transport_option(*code));
-                }
-                (
-                    Ok(UpstreamAnswer {
-                        message,
-                        encoded_len: Some(wire.len()),
-                    }),
-                    Reach::Reached,
-                )
+        let silence_counts = self.may_ignore_edns && plan == Plan::Try;
+        let retries = if silence_counts { 0 } else { self.retries };
+        let (result, reach) = self.ask(request, query, retries).await;
+        let refused = result.as_ref().err().is_some_and(may_refuse_edns);
+        match reach {
+            Reach::Reached if !refused => {
+                self.edns.accepted();
+                return (result, reach);
             }
-            // Hickory reports NXDOMAIN and empty answers as errors.
-            Err(error) if is_benign_empty_answer(&error) => (
-                Ok(UpstreamAnswer {
+            Reach::Unreachable if !silence_counts => return (result, reach),
+            Reach::Reached | Reach::Unreachable => {}
+        }
+
+        let (answer, answer_reach) = self.ask(request, without_edns, 0).await;
+        let helped = matches!(answer_reach, Reach::Reached)
+            && !answer.as_ref().err().is_some_and(may_refuse_edns);
+        if helped && self.edns.rejected(refused, Instant::now()) {
+            info!(
+                tier = %self.label,
+                refused,
+                "dns upstream answers only without EDNS; leaving it out"
+            );
+        }
+        if refused && !helped {
+            // The query itself was refused, and the first refusal can say why.
+            return (result, reach);
+        }
+        (answer, answer_reach)
+    }
+
+    /// Sends `query`, made from `request`, and up to `retries` times again.
+    async fn ask(
+        &self,
+        request: &Message,
+        query: Message,
+        retries: usize,
+    ) -> (Result<UpstreamAnswer, UpstreamError>, Reach) {
+        let started = Instant::now();
+        let encrypted = self.protocol.is_encrypted();
+        let sending = RetryDnsHandle::new(self.pool.clone(), retries)
+            .send(DnsRequest::new(query, self.request_options))
+            .first_answer();
+        let (result, failed) = with_failed_responses(sending).await;
+        let error = match result {
+            Ok(response) => {
+                let answer = upstream_answer(request, response, encrypted);
+                return (Ok(answer), Reach::Reached);
+            }
+            Err(error) => error,
+        };
+        let elapsed = started.elapsed();
+        // The pool may have asked two servers, or one twice, and reports the
+        // last to answer.
+        let response = response_code(&error).and_then(|code| {
+            failed
+                .into_iter()
+                .rfind(|response| response.metadata.response_code == code)
+        });
+        // Hickory reports NXDOMAIN and empty answers as errors.
+        if is_benign_empty_answer(&error) {
+            let answer = match response {
+                Some(response) => upstream_answer(request, response, encrypted),
+                None => UpstreamAnswer {
                     message: empty_answer_for_error(request, &error),
                     encoded_len: None,
-                }),
-                Reach::Reached,
-            ),
-            Err(error) => {
-                debug!(
-                    tier = %self.label,
-                    elapsed_ms = elapsed.as_millis(),
-                    error_kind = upstream_error_kind(&error),
-                    %error,
-                    "dns upstream tier attempt failed"
-                );
-                let reach = if is_dns_level_error(&error) {
-                    Reach::Reached
-                } else {
-                    Reach::Unreachable
-                };
-                (Err(error), reach)
-            }
+                },
+            };
+            return (Ok(answer), Reach::Reached);
         }
+        debug!(
+            tier = %self.label,
+            elapsed_ms = elapsed.as_millis(),
+            error_kind = upstream_error_kind(&error),
+            %error,
+            "dns upstream tier attempt failed"
+        );
+        let reach = if is_dns_level_error(&error) {
+            Reach::Reached
+        } else {
+            Reach::Unreachable
+        };
+        let error = match response_code(&error) {
+            Some(code) => UpstreamError::Answered(server_failure(code, response.as_ref())),
+            None => error.into(),
+        };
+        (Err(error), reach)
     }
 
     /// Waits until an attempt may be sent: behind the attempt that is opening
@@ -292,6 +336,17 @@ impl Tier {
                 }
             }
         }
+    }
+}
+
+/// The response code Hickory made `error` from, if it came from a response.
+fn response_code(error: &NetError) -> Option<ResponseCode> {
+    match error {
+        NetError::Dns(HickoryDnsError::ResponseCode(code)) => Some(*code),
+        NetError::Dns(HickoryDnsError::NoRecordsFound(no_records)) => {
+            Some(no_records.response_code)
+        }
+        _ => None,
     }
 }
 

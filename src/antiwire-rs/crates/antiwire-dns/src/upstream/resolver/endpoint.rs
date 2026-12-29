@@ -5,13 +5,16 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
+use rustls::pki_types::ServerName;
 use url::Url;
 
 use crate::listener::{dns_listen_addr, dns_listen_addr_v6};
 use crate::settings::DnsProtocol;
 use crate::{DnsError, Result};
 
-use super::super::providers::{bootstrap_ipv4_for_host, tls_name_for_address};
+use super::super::providers::{ResolverService, service_for_host, tls_name_for_address};
+use super::named::LOOKED_UP_ADDRESS;
+use crate::special_use::classify_special_use_with;
 
 /// Parses each configured upstream, collecting the failures of the ones that
 /// did not yield any dialable endpoint.
@@ -51,21 +54,26 @@ pub(super) fn collect_upstream_endpoints(
 /// instead and converts to a `NameServerConfig` only at pool construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UpstreamEndpoint {
-    pub(super) socket_addr: SocketAddr,
+    /// `None` for a custom hostname, which [`super::named`] looks up when a
+    /// connection is opened. [`Self::tls_dns_name`] is that hostname.
+    pub(super) ip: Option<IpAddr>,
+    pub(super) port: u16,
     pub(super) protocol: DnsProtocol,
     pub(super) tls_dns_name: Option<String>,
     pub(super) http_endpoint: Option<String>,
+    /// The built-in service this is one address of, when it was configured by
+    /// hostname.
+    pub(super) service: Option<&'static ResolverService>,
 }
 
 impl UpstreamEndpoint {
     /// `address:port`, plus the TLS name, for logs; never the URL path.
     pub(super) fn label(&self) -> String {
-        let mut label = format!("{}:{}", self.socket_addr.ip(), self.socket_addr.port());
-        if let Some(tls) = &self.tls_dns_name {
-            label.push('/');
-            label.push_str(tls);
+        match (self.ip, &self.tls_dns_name) {
+            (Some(ip), Some(tls)) => format!("{ip}:{}/{tls}", self.port),
+            (Some(ip), None) => format!("{ip}:{}", self.port),
+            (None, _) => format!("{}:{}", self.server_name(), self.port),
         }
-        label
     }
 
     /// Server name for the TLS handshake on encrypted transports.
@@ -77,8 +85,17 @@ impl UpstreamEndpoint {
     fn server_name(&self) -> Arc<str> {
         match &self.tls_dns_name {
             Some(name) => Arc::from(name.as_str()),
-            None => Arc::from(self.socket_addr.ip().to_string()),
+            None => Arc::from(self.dialled_ip().to_string()),
         }
+    }
+
+    /// The address Hickory is given to dial.
+    fn dialled_ip(&self) -> IpAddr {
+        self.ip.unwrap_or(LOOKED_UP_ADDRESS)
+    }
+
+    pub(super) fn socket_addr(&self) -> Option<SocketAddr> {
+        self.ip.map(|ip| SocketAddr::new(ip, self.port))
     }
 
     fn http_path(&self) -> Option<Arc<str>> {
@@ -102,18 +119,47 @@ impl UpstreamEndpoint {
             DnsProtocol::Https => ConnectionConfig::https(self.server_name(), self.http_path()),
             DnsProtocol::H3 => ConnectionConfig::h3(self.server_name(), self.http_path()),
         };
-        connection.port = self.socket_addr.port();
+        connection.port = self.port;
         let mut connections = vec![connection];
         if self.protocol == DnsProtocol::Udp {
             let mut truncation_retry = ConnectionConfig::tcp();
-            truncation_retry.port = self.socket_addr.port();
+            truncation_retry.port = self.port;
             connections.push(truncation_retry);
         }
-        NameServerConfig::new(self.socket_addr.ip(), true, connections)
+        NameServerConfig::new(self.dialled_ip(), true, connections)
     }
 }
 
-/// Parses one upstream entry into dialable endpoints (may expand hostnames to bootstrap IPs).
+/// Drops one address family of each built-in service that has both: IPv6,
+/// unless `has_route` finds a route to that family alone.
+///
+/// A family this host has no route to would fail every query sent to it, and
+/// with both kept Hickory asks one server over each of them at once. Without
+/// any route, as while the host is offline, IPv4 is kept; the pools are built
+/// again when a network comes up.
+pub(super) fn keep_one_family(
+    endpoints: &mut Vec<UpstreamEndpoint>,
+    has_route: impl Fn(SocketAddr) -> bool,
+) {
+    let routed = |ipv6: bool| {
+        endpoints
+            .iter()
+            .filter(|endpoint| endpoint.service.is_some())
+            .filter_map(UpstreamEndpoint::socket_addr)
+            .any(|address| address.is_ipv6() == ipv6 && has_route(address))
+    };
+    let ipv6 = !routed(false) && routed(true);
+    endpoints.retain(|endpoint| {
+        let (Some(ip), Some(service)) = (endpoint.ip, endpoint.service) else {
+            return true;
+        };
+        let kept = if ipv6 { service.ipv6 } else { service.ipv4 };
+        ip.is_ipv6() == ipv6 || kept.is_empty()
+    });
+}
+
+/// Parses one upstream entry into dialable endpoints: every address of a
+/// built-in service named by its host, else the one server it names.
 ///
 /// An entry that leads back to this resolver is refused. Another resolver on this host is a
 /// valid upstream, on any other loopback address or port.
@@ -124,11 +170,11 @@ pub(super) fn parse_upstream_endpoints(
     let endpoints = parse_endpoints(input, protocol)?;
     match endpoints
         .iter()
-        .find(|endpoint| reaches_this_resolver(endpoint.socket_addr))
+        .filter_map(UpstreamEndpoint::socket_addr)
+        .find(|address| reaches_this_resolver(*address))
     {
         Some(own) => Err(DnsError::Config(format!(
-            "upstream {} is this resolver's own address, so it would answer its own queries",
-            own.socket_addr
+            "upstream {own} is this resolver's own address, so it would answer its own queries"
         ))),
         None => Ok(endpoints),
     }
@@ -161,8 +207,14 @@ fn parse_endpoints(input: &str, protocol: DnsProtocol) -> Result<Vec<UpstreamEnd
     }
 
     if let Ok(addr) = SocketAddr::from_str(trimmed) {
-        let tls = tls_dns_name_for_addr(protocol, addr);
-        return Ok(vec![endpoint_for_socket(addr, protocol, tls, None)]);
+        return Ok(vec![UpstreamEndpoint {
+            ip: Some(addr.ip()),
+            port: addr.port(),
+            protocol,
+            tls_dns_name: tls_dns_name_for_addr(protocol, addr),
+            http_endpoint: None,
+            service: None,
+        }]);
     }
 
     // A bare IPv6 literal has colons but no port; it takes the default below.
@@ -223,42 +275,59 @@ fn expand_host_endpoints(
     tls_hint: Option<String>,
 ) -> Result<Vec<UpstreamEndpoint>> {
     let hostname_tls = tls_hint.or_else(|| tls_name_for_hostname(protocol, host));
+    let at = |ip: IpAddr, service| UpstreamEndpoint {
+        ip: Some(ip),
+        port,
+        protocol,
+        tls_dns_name: hostname_tls
+            .clone()
+            .or_else(|| tls_name_for_address(&ip.to_string()).map(std::borrow::ToOwned::to_owned)),
+        http_endpoint: http_endpoint.clone(),
+        service,
+    };
 
     if let Ok(ip) = IpAddr::from_str(host) {
-        let tls =
-            hostname_tls.or_else(|| tls_name_for_address(host).map(std::borrow::ToOwned::to_owned));
-        return Ok(vec![endpoint_for_socket(
-            SocketAddr::new(ip, port),
-            protocol,
-            tls,
-            http_endpoint,
-        )]);
+        return Ok(vec![at(ip, None)]);
     }
+    if let Some(service) = service_for_host(host) {
+        // The table holds only addresses, which its tests parse.
+        return Ok(service
+            .addresses()
+            .filter_map(|address| Some(at(address.parse().ok()?, Some(service))))
+            .collect());
+    }
+    check_custom_host(host, protocol)?;
+    Ok(vec![UpstreamEndpoint {
+        ip: None,
+        port,
+        protocol,
+        tls_dns_name: Some(host.to_ascii_lowercase()),
+        http_endpoint,
+        service: None,
+    }])
+}
 
-    // System DNS points at this resolver once it runs, so it cannot look up its
-    // own upstream: only known resolver hosts and IP addresses can be dialled.
-    let ips = bootstrap_ipv4_for_host(host).ok_or_else(|| {
-        DnsError::Config(format!(
-            "upstream host {host} is not a known resolver; use its IP address instead"
-        ))
-    })?;
-
-    // The bootstrap table holds only addresses, which its tests parse.
-    Ok(ips
-        .iter()
-        .filter_map(|ip_str| {
-            let ip = IpAddr::from_str(ip_str).ok()?;
-            let tls = hostname_tls
-                .clone()
-                .or_else(|| tls_name_for_address(ip_str).map(std::borrow::ToOwned::to_owned));
-            Some(endpoint_for_socket(
-                SocketAddr::new(ip, port),
-                protocol,
-                tls,
-                http_endpoint.clone(),
-            ))
-        })
-        .collect())
+/// Whether a custom upstream can be reached by its name, `host`.
+///
+/// Another resolver has to be asked for its address. An encrypted upstream
+/// then proves with its certificate that it is the server the user named;
+/// over plain DNS a wrong address would go unnoticed.
+fn check_custom_host(host: &str, protocol: DnsProtocol) -> Result<()> {
+    let problem = if host.ends_with('.') {
+        // `ServerName` allows the dot, but `own_query` cannot ask for such a name.
+        "ends with a dot; remove it"
+    } else if !protocol.is_encrypted() {
+        "is not a known resolver; use its IP address, or an encrypted protocol"
+    } else if !host.contains('.')
+        || !matches!(ServerName::try_from(host), Ok(ServerName::DnsName(_)))
+    {
+        "is not a full hostname"
+    } else if classify_special_use_with(host, true).is_some() {
+        "is a reserved name, which public DNS does not know; use its IP address"
+    } else {
+        return Ok(());
+    };
+    Err(DnsError::Config(format!("upstream host {host} {problem}")))
 }
 
 fn tls_dns_name_for_addr(protocol: DnsProtocol, addr: SocketAddr) -> Option<String> {
@@ -279,20 +348,6 @@ fn tls_name_for_hostname(protocol: DnsProtocol, host: &str) -> Option<String> {
             Some(host.to_owned())
         }
         DnsProtocol::Udp | DnsProtocol::Tcp => None,
-    }
-}
-
-fn endpoint_for_socket(
-    socket_addr: SocketAddr,
-    protocol: DnsProtocol,
-    tls_dns_name: Option<String>,
-    http_endpoint: Option<String>,
-) -> UpstreamEndpoint {
-    UpstreamEndpoint {
-        socket_addr,
-        protocol,
-        tls_dns_name,
-        http_endpoint,
     }
 }
 

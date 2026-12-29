@@ -20,12 +20,13 @@ use std::{iter, ptr, slice};
 
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
-    FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_DATA_TYPE,
-    FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_NONE_SET, FWP_MATCH_TYPE, FWP_UINT8, FWP_UINT16, FWP_UINT32,
-    FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_ACTION0_0, FWPM_CONDITION_ALE_APP_ID,
-    FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_PORT,
-    FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_ARRAY16, FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB,
+    FWP_BYTE_BLOB_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0,
+    FWP_CONDITION_VALUE0_0, FWP_DATA_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_NONE_SET,
+    FWP_MATCH_TYPE, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0,
+    FWPM_ACTION0_0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_PROTOCOL,
+    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
+    FWPM_FILTER_CONDITION0, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
     FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0, FWPM_SUBLAYER0,
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterGetById0, FwpmFreeMemory0,
     FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0,
@@ -139,7 +140,7 @@ pub(super) fn app_id(path: &Path) -> Result<Vec<u8>, String> {
     // SAFETY: the guard keeps the blob WFP allocated valid until it is dropped.
     let FWP_BYTE_BLOB { size, data } = unsafe { *blob.0.as_ptr() };
     let bytes = match usize::try_from(size) {
-        Ok(size) if !data.is_null() => {
+        Ok(size) if !data.is_null() && isize::try_from(size).is_ok() => {
             // SAFETY: a blob WFP returns holds `size` readable bytes at `data`.
             unsafe { slice::from_raw_parts(data, size) }.to_vec()
         }
@@ -276,6 +277,11 @@ impl Engine {
                 FWP_CONDITION_VALUE0_0 { uint16: spec.port },
             ),
         ];
+        // The IPv6 condition points into this storage through FwpmFilterAdd0.
+        let mut v6 = FWP_BYTE_ARRAY16::default();
+        if let Some(remote) = spec.remote {
+            conditions.push(remote_condition(remote, &mut v6));
+        }
         conditions.push(match &mut app {
             Some(app) => condition(
                 FWPM_CONDITION_ALE_APP_ID,
@@ -390,4 +396,33 @@ fn condition(
             Anonymous: value,
         },
     }
+}
+
+/// The returned condition borrows `v6` through the call to `FwpmFilterAdd0`.
+/// IPv4 uses a host-order integer and IPv6 uses the 16 network-order bytes.
+/// <https://learn.microsoft.com/windows/win32/fwp/filtering-condition-identifiers->
+fn remote_condition(remote: std::net::IpAddr, v6: &mut FWP_BYTE_ARRAY16) -> FWPM_FILTER_CONDITION0 {
+    let (kind, value) = match remote {
+        std::net::IpAddr::V4(ip) => (
+            FWP_UINT32,
+            FWP_CONDITION_VALUE0_0 {
+                uint32: u32::from(ip),
+            },
+        ),
+        std::net::IpAddr::V6(ip) => {
+            v6.byteArray16 = ip.octets();
+            (
+                FWP_BYTE_ARRAY16_TYPE,
+                FWP_CONDITION_VALUE0_0 {
+                    byteArray16: ptr::from_mut(v6),
+                },
+            )
+        }
+    };
+    condition(
+        FWPM_CONDITION_IP_REMOTE_ADDRESS,
+        FWP_MATCH_EQUAL,
+        kind,
+        value,
+    )
 }

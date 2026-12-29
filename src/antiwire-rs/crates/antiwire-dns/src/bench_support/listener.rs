@@ -198,7 +198,7 @@ fn seed_hit<P: PolicyEngine + Send + Sync>(stub: &QueryEngine<P>) {
     ));
     let entry = ResponseCache::entry_from_message(&response, false).expect("cache entry");
     stub.response_cache().insert(
-        CacheKey::from_query(HIT_NAME.trim_end_matches('.'), RecordType::A, 1)
+        CacheKey::from_query(HIT_NAME.trim_end_matches('.'), RecordType::A)
             .with_flags(QueryFlags::from_request(&query)),
         entry,
     );

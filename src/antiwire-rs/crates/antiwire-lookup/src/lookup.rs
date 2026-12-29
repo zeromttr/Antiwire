@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use antiwire_http::{HttpClient, read_text_limited};
 use tokio::sync::Mutex;
 
-use crate::bootstrap::{self, Services};
+use crate::bootstrap::{self, RegistryServers, Services};
 use crate::error::Error;
 use crate::name::query_names;
 use crate::rdap::{self, domain_url};
@@ -29,6 +29,7 @@ struct CachedBootstrap {
 pub struct Lookup {
     client: HttpClient,
     bootstrap: Mutex<CachedBootstrap>,
+    registry_servers: RegistryServers,
 }
 
 impl Lookup {
@@ -54,7 +55,18 @@ impl Lookup {
                 loaded_at: None,
                 services: Arc::default(),
             }),
+            registry_servers: RegistryServers::default(),
         })
+    }
+
+    /// Whether IANA names `host` (lowercase, no trailing dot) as a registry's
+    /// RDAP or WHOIS server.
+    ///
+    /// A lookup learns the servers it needs before it connects to them, so
+    /// this is true for each one by the time its name is resolved.
+    #[must_use]
+    pub fn is_registry_server(&self, host: &str) -> bool {
+        self.registry_servers.contains(host)
     }
 
     /// Clones the underlying public HTTPS client so sibling lookup services can
@@ -109,7 +121,7 @@ impl Lookup {
         };
         let services = self.services().await?;
         let Some(base) = bootstrap::match_service(&services, &queried) else {
-            return lookup_whois(&queried).await;
+            return lookup_whois(&queried, &self.registry_servers).await;
         };
         let base = base.to_owned();
         match self
@@ -118,7 +130,7 @@ impl Lookup {
         {
             Ok(record) => Ok(record),
             Err(error @ (Error::NotFound(_) | Error::RateLimited | Error::Malformed)) => Err(error),
-            Err(error) => match lookup_whois(&queried).await {
+            Err(error) => match lookup_whois(&queried, &self.registry_servers).await {
                 Ok(record) => Ok(record),
                 Err(_) => Err(error),
             },
@@ -136,6 +148,7 @@ impl Lookup {
         }
         let body = self.fetch_text(IANA_RDAP_BOOTSTRAP).await?;
         let services = Arc::new(bootstrap::parse_bootstrap(&body)?);
+        self.registry_servers.add_rdap(&services);
         cached.loaded_at = Some(Instant::now());
         cached.services.clone_from(&services);
         Ok(services)
@@ -236,7 +249,9 @@ mod tests {
     #[ignore = "queries IANA and the .com registry"]
     async fn example_com_comes_from_the_com_registry() {
         let lookup = Lookup::new().unwrap();
+        assert!(!lookup.is_registry_server("rdap.verisign.com"));
         let record = lookup.lookup("example.com").await.unwrap();
+        assert!(lookup.is_registry_server("rdap.verisign.com"));
         assert_eq!(record.domain, "example.com");
         assert_eq!(record.source, crate::Source::Rdap);
         assert_eq!(record.registrar_id.as_deref(), Some("376"));

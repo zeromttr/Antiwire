@@ -11,7 +11,7 @@ const RESOLVER_SCHEMES: ReadonlySet<string> = new Set(['https:', 'tls:', 'dot:',
  * A DNS upstream the daemon can dial, or empty (the provider's default is used): an
  * `https://` URL for DNS over HTTPS, `tls://` or `dot://` for DNS over TLS, `quic://`
  * for DNS over QUIC, or a bare `host` or `host:port` on the selected protocol. The
- * daemon refuses plain `http://`.
+ * daemon refuses plain `http://`, and a hostname that ends with a dot.
  */
 export function isValidOptionalResolverUrl(value: string): boolean {
   const trimmed = value.trim();
@@ -23,7 +23,11 @@ export function isValidOptionalResolverUrl(value: string): boolean {
   }
   try {
     const url = new URL(trimmed);
-    return RESOLVER_SCHEMES.has(url.protocol) && url.hostname !== '';
+    return (
+      RESOLVER_SCHEMES.has(url.protocol) &&
+      url.hostname !== '' &&
+      isValidOptionalHostname(url.hostname)
+    );
   } catch {
     return false;
   }

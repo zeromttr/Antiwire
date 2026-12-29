@@ -35,7 +35,7 @@ pub(crate) enum WithholdShape {
 }
 
 /// One resolver service: a hostname and the addresses it answers on.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ResolverService {
     pub(crate) host: &'static str,
     pub(crate) ipv4: &'static [&'static str],
@@ -343,18 +343,14 @@ const fn default_providers(transport: Transport) -> &'static [&'static Provider]
 
 // Lookups over the services and selections above.
 
-/// The service published under `host`, matched without regard to case.
+/// The service published under `host`, matched without regard to case. Its
+/// addresses are listed here because the resolver cannot look up its own
+/// upstream: system DNS points back at it.
 pub(crate) fn service_for_host(host: &str) -> Option<&'static ResolverService> {
     RESOLVER_SERVICES
         .iter()
         .copied()
         .find(|service| service.host.eq_ignore_ascii_case(host))
-}
-
-/// The IPv4 addresses to dial for `host`: the resolver cannot look up its own
-/// upstream, since system DNS points back at it.
-pub(crate) fn bootstrap_ipv4_for_host(host: &str) -> Option<Vec<String>> {
-    service_for_host(host).map(|service| service.ipv4.iter().map(|&ip| ip.to_owned()).collect())
 }
 
 fn services_on(address: IpAddr) -> impl Iterator<Item = &'static ResolverService> {
@@ -580,24 +576,22 @@ mod tests {
         assert_eq!(tls_name_for_address("not an address"), None);
     }
 
+    fn ipv4_of(host: &str) -> &'static [&'static str] {
+        service_for_host(host).expect("a built-in service").ipv4
+    }
+
     #[test]
     fn adguard_unfiltered_dials_the_non_filtering_servers() {
         // Published at https://adguard-dns.io/kb/general/dns-providers/.
         assert_eq!(
-            bootstrap_ipv4_for_host("unfiltered.adguard-dns.com"),
-            Some(vec!["94.140.14.140".to_owned(), "94.140.14.141".to_owned()])
+            ipv4_of("unfiltered.adguard-dns.com"),
+            ["94.140.14.140", "94.140.14.141"]
         );
         assert_ne!(
-            bootstrap_ipv4_for_host("unfiltered.adguard-dns.com"),
-            bootstrap_ipv4_for_host("dns.adguard-dns.com"),
+            ipv4_of("unfiltered.adguard-dns.com"),
+            ipv4_of("dns.adguard-dns.com"),
             "the unfiltered service must not dial the filtering resolver"
         );
-    }
-
-    #[test]
-    fn bootstrap_ips_for_quad9() {
-        let ips = bootstrap_ipv4_for_host("dns.quad9.net").expect("ips");
-        assert!(ips.contains(&"9.9.9.9".to_owned()));
     }
 
     #[test]
@@ -608,7 +602,7 @@ mod tests {
             ("dns10.quad9.net", Some("10")),
             ("dns11.quad9.net", Some("11")),
         ] {
-            let ips = bootstrap_ipv4_for_host(host).expect("ips");
+            let ips = ipv4_of(host);
             match number {
                 None => assert_eq!(ips, ["9.9.9.9", "149.112.112.112"], "{host}"),
                 Some(n) => assert_eq!(

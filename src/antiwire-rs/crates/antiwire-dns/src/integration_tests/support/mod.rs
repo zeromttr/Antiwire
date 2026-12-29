@@ -104,8 +104,13 @@ pub struct MockUpstreamConfig {
     pub negative: Option<NegativeAnswer>,
     /// Reply SERVFAIL to everything, as a zone that fails to resolve does.
     pub servfail: bool,
+    /// Refuse a query that has an OPT record with this code, as a server that
+    /// does not know EDNS does.
+    pub refuses_edns: Option<ResponseCode>,
     /// Set AD on every reply, as a validating resolver would.
     pub authentic_data: bool,
+    /// The RFC 8914 error on every reply: its info code and text.
+    pub extended_error: Option<(u16, &'static str)>,
     /// When set, reply with only a CNAME to this name and no address, as a
     /// resolver does when it will not resolve the target itself.
     pub alias_to: Option<&'static str>,
@@ -121,7 +126,9 @@ impl Default for MockUpstreamConfig {
             answer_count: 1,
             negative: None,
             servfail: false,
+            refuses_edns: None,
             authentic_data: false,
+            extended_error: None,
             alias_to: None,
         }
     }
@@ -141,6 +148,9 @@ type Received = Arc<std::sync::Mutex<Vec<Message>>>;
 
 /// The mock upstream's reply to `request`.
 fn mock_response(config: &MockUpstreamConfig, request: &Message) -> Message {
+    if let (Some(code), Some(_)) = (config.refuses_edns, &request.edns) {
+        return crate::messages::build_empty_response(request, code);
+    }
     let mut response = match config.negative {
         _ if config.servfail => crate::messages::build_servfail_response(request),
         _ if config.alias_to.is_some() => {
@@ -150,6 +160,12 @@ fn mock_response(config: &MockUpstreamConfig, request: &Message) -> Message {
         None => build_a_response(request, config.ttl, config.answer_ipv4, config.answer_count),
     };
     response.metadata.authentic_data = config.authentic_data;
+    if let Some((info_code, text)) = config.extended_error {
+        let mut edns = hickory_proto::op::Edns::new();
+        edns.options_mut()
+            .insert(crate::ede::build_ede_option(info_code, Some(text)));
+        response.set_edns(edns);
+    }
     response
 }
 

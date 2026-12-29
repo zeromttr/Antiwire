@@ -27,9 +27,8 @@ use hickory_proto::serialize::binary::{BinEncodable, BinEncoder, EncodedSize};
 use tracing::warn;
 
 use crate::ai::{AiCoordinator, PostResponseWork};
-use crate::block::DnsQueryContext;
-use crate::listener::Transport;
 use crate::port_mapper::{HandedOffLookups, QueryClient, Scans};
+use crate::query_context::{DnsQueryContext, Transport};
 use crate::query_engine::QueryEngine;
 #[cfg(test)]
 use crate::query_engine::prepare_uncached_message;
@@ -525,8 +524,7 @@ fn encode(
 
 /// Response OPT record, or `None` when the client sent none.
 ///
-/// RFC 6891 forbids returning an OPT record to a client that did not send one —
-/// which is also why [`crate::response_cache::QueryFlags`] keys the cache on it.
+/// RFC 6891 §7 forbids returning an OPT record to a client that did not send one.
 /// The advertised payload size is the client's, so the encoder truncates at
 /// exactly what the client said it can receive.
 ///
@@ -1078,7 +1076,7 @@ mod tests {
         // A wire-based hit would copy and then fail to parse these bytes. The
         // service must instead use the parsed response retained at insertion.
         stub.response_cache().insert(
-            CacheKey::from_query("example.example", RecordType::A, 1)
+            CacheKey::from_query("example.example", RecordType::A)
                 .with_flags(QueryFlags::from_request(&query)),
             cached,
         );

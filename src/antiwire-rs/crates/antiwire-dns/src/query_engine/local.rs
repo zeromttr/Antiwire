@@ -5,10 +5,9 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::listener::Transport;
 use antiwire_policy::{DomainBlockSource, PolicyEngine, Verdict};
 use antiwire_tuning::{DNS_FAIL_FAST_REPLY_BUDGET, DNS_FAIL_FAST_REPLY_WINDOW};
-use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::op::Message;
 use hickory_proto::rr::RecordType;
 use tracing::warn;
 
@@ -17,13 +16,18 @@ use super::gates::GatesLocal;
 use super::request::{PreparedQuery, parse_query, validate_request};
 use super::response::{PreparedResponse, prepare_cached_message, prepare_uncached_message};
 use crate::ai::PostResponseWork;
-use crate::block::{BlockResponseMode, DnsQueryContext, build_block_response};
+use crate::block::{BlockResponseMode, build_block_response};
 use crate::messages::{
-    build_any_response, build_cached_failure_response, build_error_response,
+    build_any_response, build_empty_response, build_lookup_failure_response,
     build_servfail_response,
 };
 use crate::port_mapper::QueryClient;
-use crate::response_cache::{CacheKey, CacheProbe, CachedAnswer, ServedAnswer};
+use crate::provider_block::DNS_PROVIDER_BLOCK_LABEL;
+use crate::query_context::{DnsQueryContext, Transport};
+use crate::response_cache::{
+    CacheKey, CacheProbe, CachedAnswer, QueryFlags, ServedAnswer, Withheld,
+};
+use crate::upstream::LookupFailure;
 
 pub(super) enum CoreSyncOutcome {
     Response(Message, Option<PostResponseWork>),
@@ -117,7 +121,7 @@ where
         client: Option<QueryClient<'_>>,
     ) -> CoreSyncOutcome {
         if let Some(rcode) = validate_request(request) {
-            return CoreSyncOutcome::Response(build_error_response(request, rcode), None);
+            return CoreSyncOutcome::Response(build_empty_response(request, rcode), None);
         }
 
         let Ok(mut prepared) = parse_query(request) else {
@@ -181,9 +185,8 @@ where
             }
             CacheProbe::Miss => return self.miss_outcome(request, prepared, None, client),
         };
-        let domain = &prepared.cache_key.domain;
         let post_ai = prepared.post_work_for_answer(&answer, learn);
-        CoreSyncOutcome::Cached(self.serve(client, domain, answer), post_ai)
+        CoreSyncOutcome::Cached(self.serve(client, &prepared, answer), post_ai)
     }
 
     /// What becomes of a query the cache has no fresh answer for. `stale` is
@@ -206,12 +209,10 @@ where
                 self.fail_fast_replies.note_drop();
                 return CoreSyncOutcome::Dropped;
             }
-            let servfail = crate::messages::empty_response(
-                &request.metadata,
-                request.queries.first().cloned(),
-                ResponseCode::ServFail,
+            return CoreSyncOutcome::Response(
+                build_lookup_failure_response(request, LookupFailure::Unreachable),
+                None,
             );
-            return CoreSyncOutcome::Response(servfail, None);
         }
         CoreSyncOutcome::Miss(prepared)
     }
@@ -221,10 +222,13 @@ where
     ///
     /// Special-use names are classified from the already-normalized question.
     fn synthesized_response(&self, request: &Message, prepared: &PreparedQuery) -> Option<Message> {
-        let special_use = crate::special_use::classify_special_use_with(
-            &prepared.cache_key.domain,
-            self.answer_local_names,
-        );
+        let domain = &prepared.cache_key.domain;
+        let dnssec_ok = prepared.cache_key.flags.contains(QueryFlags::DNSSEC_OK);
+        if crate::special_use::asks_for_delegation_proof(domain, prepared.qtype, dnssec_ok) {
+            return None;
+        }
+        let special_use =
+            crate::special_use::classify_special_use_with(domain, self.answer_local_names);
         if special_use.is_none() && prepared.qtype != RecordType::ANY {
             return None;
         }
@@ -253,19 +257,14 @@ where
         stale: Option<CachedAnswer>,
         client: Option<QueryClient<'_>>,
     ) -> CoreSyncOutcome {
-        let key = &prepared.cache_key;
         match stale {
             Some(stale) => {
                 let post_ai =
                     prepared.post_work_for_answer(&stale, self.ai_for(prepared).is_some());
-                CoreSyncOutcome::Cached(self.serve(client, &key.domain, stale), post_ai)
+                CoreSyncOutcome::Cached(self.serve(client, prepared, stale), post_ai)
             }
             None => CoreSyncOutcome::Response(
-                build_cached_failure_response(
-                    &request.metadata,
-                    request.queries.first().cloned(),
-                    request.edns.as_ref(),
-                ),
+                build_lookup_failure_response(request, LookupFailure::Held),
                 None,
             ),
         }
@@ -284,14 +283,35 @@ where
 
     /// Takes the one reading of the clock that serving `answer` uses, and
     /// attributes the answer to `client` as that serve sends it.
+    ///
+    /// A name that was withheld is reported on every serve, as a policy block
+    /// is, so each application that asks for it is named and not only the one
+    /// whose query went upstream.
     pub(super) fn serve(
         &self,
         client: Option<QueryClient<'_>>,
-        domain: &str,
+        prepared: &PreparedQuery,
         answer: CachedAnswer,
     ) -> ServedAnswer {
         let served = answer.serve_at(Instant::now());
-        self.note_client_hint(client, domain, &served);
+        let domain = &prepared.cache_key.domain;
+        let Some(withheld) = served.cached.withheld else {
+            self.note_client_hint(client, domain, &served);
+            return served;
+        };
+        let (source, label) = match withheld {
+            Withheld::Rebinding => ("dns_rebinding", None),
+            Withheld::ByProvider => ("dns_provider", Some(DNS_PROVIDER_BLOCK_LABEL)),
+        };
+        self.block_signals.signal_block(
+            domain,
+            prepared.qtype,
+            Some(source),
+            self.block_mode,
+            client,
+            || label.map(str::to_owned).into_iter().collect(),
+        );
+        self.record_block_resolution(domain, served.cached.message());
         served
     }
 

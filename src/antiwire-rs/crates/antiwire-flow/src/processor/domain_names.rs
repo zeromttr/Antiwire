@@ -6,8 +6,6 @@ use std::sync::atomic::Ordering;
 
 use antiwire_store::{DomainEvidence, INFERRED_SUFFIX, NewConnectionLog};
 use netmetrics_core::FlowKey;
-
-use time::OffsetDateTime;
 use tracing::warn;
 
 use super::FlowProcessor;
@@ -40,7 +38,7 @@ pub(super) struct Judged {
     /// names the address.
     pub(super) domain: String,
     /// The hints decided, by a name or by names that competed. Otherwise the
-    /// answer is whatever the address-only tables hold.
+    /// answer is whatever the address was last an answer for.
     from_hints: bool,
     /// How far the answer can be relied on.
     pub(super) naming: Naming,
@@ -51,9 +49,9 @@ impl Judged {
     /// later judgment.
     ///
     /// When the judgment `replaces`, what the hints say now stands in place
-    /// of what was written, whichever is the stronger. The address-only
-    /// tables say nothing of the moment the connection opened, so their
-    /// answer displaces only a confirmed name, whose hint has since been
+    /// of what was written, whichever is the stronger. The address's
+    /// last answer says nothing of the moment the connection opened, so it
+    /// displaces only a confirmed name, whose hint has since been
     /// withdrawn. In every other case the stronger name is kept, so that a
     /// blank name turns inferred once per connection and only confirmation
     /// replaces it.
@@ -185,33 +183,15 @@ impl FlowProcessor {
         })
     }
 
-    /// The name the address-only tables give `ip`, which is always an
-    /// inference: they do not say who asked.
+    /// The name `ip` was last an answer for, which is always an inference: it
+    /// does not say who asked.
     fn address_name(&self, ip: &IpAddr) -> (String, LookupOutcome) {
-        // Answers not yet in the store are still valid mappings. Checking
-        // them here keeps lookups coherent with what was just observed.
-        if let Some(domain) = self.dns_answers.domain_of(ip) {
-            let domain = sanitize::text(&domain, sanitize::MAX_DOMAIN_CHARS);
-            return (format!("{domain}{INFERRED_SUFFIX}"), LookupOutcome::Pending);
-        }
-
-        // Fall back to global SQLite store and label as inferred
-        let id = ip.to_string();
-        match self.store.get_dns_cache(&id) {
-            Ok(Some(entry))
-                if antiwire_store::dns_inference_eligible(
-                    entry.last_seen,
-                    OffsetDateTime::now_utc(),
-                ) =>
-            {
-                let domain = sanitize::text(&entry.domain, sanitize::MAX_DOMAIN_CHARS);
-                (format!("{domain}{INFERRED_SUFFIX}"), LookupOutcome::Store)
-            }
-            Ok(_) => (String::new(), LookupOutcome::Unresolved),
-            Err(error) => {
-                warn!(error = %error, ip = %id, "dns cache lookup failed");
-                (String::new(), LookupOutcome::Unresolved)
-            }
+        match self.dns_answers.domain_of(ip) {
+            Some(domain) => (
+                format!("{domain}{INFERRED_SUFFIX}"),
+                LookupOutcome::AddressAnswer,
+            ),
+            None => (String::new(), LookupOutcome::Unresolved),
         }
     }
 
@@ -249,22 +229,11 @@ impl FlowProcessor {
 
     pub(super) fn record_dns_resolution(&self, query: &str, addresses: &[IpAddr]) {
         // DNS names are attacker-influenced: a crafted name must not be able to
-        // inject log lines or bloat the cache row.
+        // inject log lines or bloat the row it ends up in.
         let query = sanitize::trimmed(query, sanitize::MAX_DOMAIN_CHARS);
-        let named = self.record_answers(&query, addresses);
-        // Buffered, the answers are now where a lookup reads them.
-        self.note_named(named);
-    }
-
-    /// Buffers `addresses` as answers for `query`, already sanitized, and
-    /// returns those it newly names. The buffer's own thread saves them: this
-    /// runs on the DNS reply path, which must not wait on a transaction.
-    pub(super) fn record_answers(&self, query: &str, addresses: &[IpAddr]) -> Vec<IpAddr> {
-        if query.is_empty() {
-            return Vec::new();
-        }
-        self.dns_answers
-            .record(query, addresses.iter().copied(), OffsetDateTime::now_utc())
+        self.dns_answers.record(&query, addresses);
+        // The answers are now where a lookup reads them.
+        self.note_named(addresses.iter().copied());
     }
 }
 

@@ -10,7 +10,7 @@ use firew_sys::{
 
 use crate::naming::{native_display_name, native_group_name};
 use crate::sys::{needs_set_mode, ComInetFwSession, InetFwNativeRow};
-use crate::validation::{refuse_reject, validate_application_path};
+use crate::validation::{refuse_foreign_exemption, refuse_reject, validate_application_path};
 use crate::worker::{forward_to_worker, WorkerClient};
 
 struct InetFwWorker {
@@ -465,6 +465,7 @@ impl Backend for InetFwBackend {
     fn validate_rule(&self, rule: &Rule) -> Result<(), Error> {
         firew_sys::validate_native_rule(self, "INetFw", rule)?;
         refuse_reject("INetFw", "inetfw", rule)?;
+        refuse_foreign_exemption("INetFw", "inetfw", rule)?;
         validate_application_path("INetFw", rule)
     }
 

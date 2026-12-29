@@ -29,8 +29,8 @@ pub use rule_id::RuleId;
 
 pub use firew_core::{
     Action, AddressSetMode, BulkExecution, BulkItemResult, BulkOperation, BulkOutcome, BulkRead,
-    BulkRequest, BulkUpdate, Direction, Error, ErrorKind, ExecutionAtomicity, PortRange, Protocol,
-    Rule, RuleBuilder, RuleKey, TransactionMode, MAX_ADDRESS_SET_ENTRIES, MAX_MATCHERS_PER_FIELD,
-    MAX_NATIVE_EXPANSION, MAX_RULE_KEY_LEN,
+    BulkRequest, BulkUpdate, Direction, Error, ErrorKind, ExecutionAtomicity, Exemption, PortRange,
+    Protocol, Rule, RuleBuilder, RuleKey, TransactionMode, MAX_ADDRESS_SET_ENTRIES,
+    MAX_MATCHERS_PER_FIELD, MAX_NATIVE_EXPANSION, MAX_RULE_KEY_LEN,
 };
 pub use firew_sys::{BackendPreference, RuleFilter, APPLICATION_MATCHERS_SUPPORTED};

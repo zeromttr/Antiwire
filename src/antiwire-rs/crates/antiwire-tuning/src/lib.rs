@@ -98,13 +98,6 @@ pub const FLOW_OPEN_TIME_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 /// How long the row of a flow nothing names an owner for is put off, so that an
 /// owner the collector names in that time is the one the row is created with.
 pub const UNOWNED_FLOW_WRITE_DELAY: Duration = Duration::from_secs(5);
-/// DNS answers buffered for the store's address cache before their writer
-/// thread is woken ahead of `FLOW_FLUSH_INTERVAL`.
-pub const FLOW_DNS_ANSWER_WRITE_AT: usize = 8_192;
-/// Ceiling on those answers, the batch being written included. A writer
-/// this far behind has a store that is not taking writes, so answers for
-/// further addresses are dropped and counted.
-pub const FLOW_DNS_ANSWER_HARD_CAP: usize = 32_768;
 
 // ---- Log retention: shared by the IPC service and LogRetentionScheduler.
 // UNLIMITED_LOG_RETENTION_DAYS is the persisted sentinel meaning "keep forever". ----
@@ -115,6 +108,9 @@ pub const LOG_RETENTION_PURGE_INTERVAL: Duration = Duration::from_secs(2 * 3600)
 /// removes fewer is the last one; the scheduler yields between passes so
 /// a large backlog never holds up shutdown.
 pub const LOG_RETENTION_PURGE_BATCH_SIZE: u32 = 1_000;
+/// Free database pages returned to the filesystem per hold of the write
+/// connection, which takes about 5 ms.
+pub const STORE_RECLAIM_BATCH_PAGES: u32 = 128;
 
 // ---- Updates ----
 /// Hours between update checks the user can choose from.
@@ -196,6 +192,13 @@ pub const DNS_STALE_FAILURE_RECHECK: Duration = Duration::from_secs(30);
 /// recovers soon after its upstream does.
 pub const DNS_RESOLUTION_FAILURE_HOLD: Backoff =
     Backoff::new(Duration::from_secs(5), Duration::from_secs(30));
+/// Custom resolver hostnames retained across pool rebuilds and settings changes.
+pub const DNS_UPSTREAM_ADDRESS_CAP: usize = 64;
+/// How long the IPv6 address of a custom resolver may take to look up after its
+/// IPv4 one, before it is connected to without it. RFC 8305 §3 recommends 50 ms
+/// for two queries sent together. Here a new connection carries the second only
+/// once the first is answered, so its answer comes a round trip later.
+pub const DNS_UPSTREAM_IPV6_ANSWER_DELAY: Duration = Duration::from_millis(250);
 /// Per-transport Hickory timeout. Bounds UDP wait, TCP/TLS connect, and
 /// multiplexed request wait. One attempt plus one `RetryDnsHandle` retry
 /// (see `DNS_TRANSPORT_RETRY_ATTEMPTS`) fits inside `DNS_QUERY_DEADLINE`.
@@ -211,6 +214,11 @@ pub const DNS_MAX_CONCURRENT_BACKGROUND_UPSTREAM: i32 = 16;
 /// Backoff for a background refresh that failed.
 pub const DNS_REFRESH_RETRY: Backoff =
     Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+/// Backoff for trying EDNS again with an upstream that answers only without it.
+/// It starts short because a server that was merely slow can look like one, and
+/// grows because a server that drops the query costs it a transport timeout.
+pub const DNS_EDNS_RETRY: Backoff =
+    Backoff::new(Duration::from_secs(5), Duration::from_secs(60 * 60));
 pub const DNS_UPSTREAM_ADMISSION_TIMEOUT: Duration = Duration::from_millis(150);
 /// Foreground AI budget for proactive classification before DNS resolution.
 /// Must leave time for DNS within [`DNS_QUERY_DEADLINE`]; 500 ms is the
@@ -291,36 +299,11 @@ pub const GEOLITE2_CITY_CDN: &str = "https://cdn.jsdelivr.net/npm/geolite2-city"
 /// Bound on the release metadata responses, which are well under 2 KiB.
 pub const GEOIP_MAX_METADATA_BYTES: u64 = 64 * 1024;
 
-// ---- Persistent DNS inference (antiwire-store front cache + flow fallback) ----
-/// Maximum age for a persistent IP→domain mapping to back flow inference.
-/// The front cache never extends this: residency only avoids re-reading
-/// SQLite, while eligibility is always recomputed from the mapping's
-/// original observation timestamp.
+// ---- DNS inference: the last answer each address was in ----
+/// Longest an answer names its address for connections no DNS hint names.
 pub const DNS_INFERENCE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-/// Front-cache capacity in entries. Age-based retention bounds history;
-/// no strict row-count bound is imposed for bursts of unique addresses.
-pub const DNS_INFERENCE_FRONT_CACHE_CAP: i32 = 32_768;
-/// How long a positive front entry avoids a SQLite re-read. An experiment
-/// setting, not a correctness bound — eligibility still uses `MAX_AGE`.
-pub const DNS_INFERENCE_FRONT_POSITIVE_TTL: Duration = Duration::from_secs(5 * 60);
-/// Genuinely absent mappings are cached briefly to absorb the repeated
-/// lookups unresolved flows incur during flushes. Database errors are
-/// never cached as misses.
-pub const DNS_INFERENCE_FRONT_NEGATIVE_TTL: Duration = Duration::from_secs(60);
-/// Observations further than this in the future are treated as clock skew
-/// and ineligible for inference, rather than clamped to fresh.
-pub const DNS_INFERENCE_CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(5 * 60);
-/// Minimum interval between opportunistic write-path retention passes.
-pub const DNS_INFERENCE_PURGE_INTERVAL: Duration = Duration::from_secs(60 * 60);
-/// Idle polling interval for the independent DNS retention worker.
-/// Full batches trigger another pass immediately after yielding.
-pub const DNS_INFERENCE_PURGE_WORK_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// Maximum rows removed per indexed purge pass. The worker releases the
-/// connection between passes and drains until fewer rows are removed.
-pub const DNS_INFERENCE_PURGE_BATCH_SIZE: i32 = 1_000;
-
-// ---- EtwDnsCollector ----
-pub const DNS_PERSISTENT_LAST_SEEN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Addresses named at once. The least recently used is dropped for a new one.
+pub const DNS_INFERENCE_CAP: u64 = 32_768;
 
 // ---- Flow/DnsBlockRecorder ----
 /// How many callers' blocks of a name the recorder remembers. An entry matters for

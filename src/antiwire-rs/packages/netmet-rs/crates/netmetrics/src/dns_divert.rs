@@ -26,7 +26,13 @@ use crate::platform;
 use std::path::Path;
 
 pub use netmetrics_core::DivertEvent;
+/// What [`exempt_socket`] marks a socket with. This value is public and
+/// other processes with network capabilities can set it too.
+#[cfg(target_os = "linux")]
+pub use netmetrics_core::LINUX_DNS_DIVERT_EXEMPT_MARK as EXEMPT_SOCKET_MARK;
 use netmetrics_core::{LocalEndpoint, Protocol};
+#[cfg(windows)]
+pub use netmetrics_windows::DohBlock;
 
 /// What the errors call the directory [`start`] and [`clear_leftover`] are given.
 const STATE_DIRECTORY: &str = "divert state directory";

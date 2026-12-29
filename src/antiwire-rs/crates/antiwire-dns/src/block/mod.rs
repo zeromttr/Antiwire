@@ -5,7 +5,7 @@ mod signal;
 mod sink;
 
 pub(crate) use response::{BlockResponseMode, build_block_response};
-pub(crate) use signal::{BlockSignalLogger, DnsQueryContext};
+pub(crate) use signal::BlockSignalLogger;
 pub use sink::{DnsBlockSink, DnsHintSink};
 
 /// Drops the answers the operating system's resolver has cached, after a change to which

@@ -1,4 +1,4 @@
-use firew_core::{Action, Direction, PortRange};
+use firew_core::{Action, Direction, Exemption, PortRange};
 
 use super::parse::parse_address;
 use super::*;
@@ -224,6 +224,47 @@ fn set_rule_rows_expand_local_addresses_and_all_ports_and_round_trip() {
 }
 
 #[test]
+fn an_exempt_user_is_left_alone_and_reads_back() {
+    let backend = test_backend();
+    let rule = Rule::builder("exempt", Action::Block, Direction::Outbound)
+        .protocol(Protocol::Tcp)
+        .remote_address("203.0.113.5/32".parse().expect("net"))
+        .remote_port(PortRange::single(443).expect("port"))
+        .exempt(Exemption::UnixUser(0))
+        .build()
+        .expect("rule");
+    let (chain, spec) = backend
+        .build_rule_rows(&rule, None)
+        .expect("rows")
+        .remove(0);
+    assert!(spec.contains(" -m owner ! --uid-owner 0 "), "{spec}");
+
+    let listed = |spec: &str| {
+        let mock = MockIptables::new_with_parents();
+        IptablesBackend::ensure_chain_with(&mock, &backend.in_chain, "INPUT").expect("in");
+        IptablesBackend::ensure_chain_with(&mock, &backend.out_chain, "OUTPUT").expect("out");
+        mock.append("filter", &chain, spec).expect("append");
+        let mut listed = backend
+            .enumerate_with(&mock, |_| Ok(None))
+            .expect("enumerate");
+        listed
+            .rules
+            .remove(rule.logical_key())
+            .map(|record| record.rule)
+    };
+    assert_eq!(listed(&spec), Some(rule.clone()));
+    for edited in [
+        "-m owner --uid-owner 0",
+        "-m owner ! --uid-owner 0-1",
+        "-m owner ! --uid-owner 0 -m owner ! --uid-owner 1",
+        "",
+    ] {
+        let edited = spec.replace("-m owner ! --uid-owner 0", edited);
+        assert_ne!(listed(&edited), Some(rule.clone()), "{edited}");
+    }
+}
+
+#[test]
 fn parses_named_protocols_bare_host_ips_and_isolates_foreign_or_missing_ipset_rows() {
     let key = RuleKey::try_from("proto").expect("key");
     assert_eq!(
@@ -396,6 +437,20 @@ fn foreign_set_is_never_read_or_scheduled_for_deletion() {
         .enumerate_with(&mock, |_| panic!("foreign set read"))
         .unwrap();
     assert!(listed.broken_records[rule.logical_key()].sets.is_empty());
+}
+
+#[test]
+fn packet_marks_cannot_stand_in_for_socket_marks() {
+    let rule = Rule::builder("mark", Action::Block, Direction::Outbound)
+        .protocol(Protocol::Udp)
+        .remote_address("203.0.113.1/32".parse().unwrap())
+        .exempt(Exemption::SocketMark(1))
+        .build()
+        .unwrap();
+    assert_eq!(
+        test_backend().validate_rule(&rule).unwrap_err().kind(),
+        ErrorKind::UnsupportedMatcher
+    );
 }
 
 #[test]

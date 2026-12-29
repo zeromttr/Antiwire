@@ -47,6 +47,16 @@ async fn rebinding_protection_blocks_private_upstream_answers() {
 
     assert_eq!(response.metadata.response_code, ResponseCode::NoError);
     assert_eq!(response.answers, []);
+    // RFC 2308 §5: without an SOA the client could not cache it.
+    let [soa] = response.authorities.as_slice() else {
+        panic!("one SOA: {:?}", response.authorities);
+    };
+    assert_eq!(soa.name.to_ascii(), "rebind.example.");
+    assert_eq!(soa.ttl, antiwire_tuning::DNS_NEGATIVE_ANSWER_TTL_SECONDS);
+    assert!(matches!(
+        &soa.data,
+        RData::SOA(data) if data.minimum == antiwire_tuning::DNS_NEGATIVE_ANSWER_TTL_SECONDS
+    ));
 }
 
 #[tokio::test]
@@ -192,7 +202,7 @@ async fn prefetch_rebinding_refresh_does_not_replace_a_fresh_positive_entry() {
     let stub = QueryEngine::new(allow_policy(), config);
 
     let public = std::net::Ipv4Addr::new(93, 184, 216, 34);
-    let cache_key = CacheKey::from_query("prefetch-rebind.example", RecordType::A, 1);
+    let cache_key = CacheKey::from_query("prefetch-rebind.example", RecordType::A);
     let mut entry = positive_cache_entry("prefetch-rebind.example", public, 300);
     entry.prefetch_at = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -330,6 +340,15 @@ async fn provider_blocking_engine() -> (
     (upstream, sink, engine)
 }
 
+/// Waits for the block worker, then checks everything it recorded.
+async fn recorded(sink: &AttributionSink, blocks: &[(String, Vec<String>)]) {
+    wait_until(Duration::from_secs(1), "block recorded", || {
+        sink.blocks.lock().expect("lock").len() >= blocks.len()
+    })
+    .await;
+    assert_eq!(*sink.blocks.lock().expect("lock"), blocks);
+}
+
 /// The EDE info code on a cached answer.
 fn cached_ede(entry: &crate::response_cache::CachedAnswer) -> Option<u16> {
     use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
@@ -356,19 +375,15 @@ async fn a_provider_block_is_withheld_but_reported_as_the_providers() {
         "0.0.0.0 is still withheld: an attacker's looks the same"
     );
 
-    wait_until(Duration::from_secs(1), "block recorded", || {
-        !sink.blocks.lock().expect("lock").is_empty()
-    })
-    .await;
-    assert_eq!(
-        *sink.blocks.lock().expect("lock"),
-        vec![(
-            "ads.example".to_owned(),
-            vec![crate::provider_block::DNS_PROVIDER_BLOCK_LABEL.to_owned()]
-        )]
-    );
+    let label = crate::provider_block::DNS_PROVIDER_BLOCK_LABEL.to_owned();
+    let block = ("ads.example".to_owned(), vec![label]);
+    recorded(&sink, std::slice::from_ref(&block)).await;
 
-    let key = CacheKey::from_query("ads.example", RecordType::A, 1);
+    // The cached answer blocks the next application too.
+    assert!(respond_locally(&engine, &query).is_some());
+    recorded(&sink, &[block.clone(), block]).await;
+
+    let key = CacheKey::from_query("ads.example", RecordType::A);
     let CacheProbe::Fresh(entry) = engine.response_cache().probe(&key) else {
         panic!("the withheld answer is cached");
     };
@@ -400,16 +415,13 @@ async fn a_private_answer_from_a_filtering_resolver_is_still_rebinding() {
     let query = build_query("evil.example", RecordType::A, 4);
     let response = forward(&engine, &query).await.expect("response");
     assert_eq!(response.answers, []);
+    let block = ("evil.example".to_owned(), Vec::new());
+    recorded(&sink, std::slice::from_ref(&block)).await;
 
-    wait_until(Duration::from_secs(1), "block recorded", || {
-        !sink.blocks.lock().expect("lock").is_empty()
-    })
-    .await;
-    assert_eq!(
-        *sink.blocks.lock().expect("lock"),
-        vec![("evil.example".to_owned(), Vec::new())]
-    );
-    let key = CacheKey::from_query("evil.example", RecordType::A, 1);
+    // The empty answer in the cache is not taken for the provider's block.
+    assert!(respond_locally(&engine, &query).is_some());
+    recorded(&sink, &[block.clone(), block]).await;
+    let key = CacheKey::from_query("evil.example", RecordType::A);
     let CacheProbe::Fresh(entry) = engine.response_cache().probe(&key) else {
         panic!("the withheld answer is cached");
     };
@@ -421,12 +433,12 @@ async fn a_private_answer_from_a_filtering_resolver_is_still_rebinding() {
 /// again in the foreground every time the entry ran out.
 #[tokio::test]
 async fn a_withheld_provider_block_is_refreshed_in_the_background() {
-    let (upstream, _sink, engine) = provider_blocking_engine().await;
+    let (upstream, sink, engine) = provider_blocking_engine().await;
     let query = build_query("tracker.example", RecordType::A, 5);
     forward(&engine, &query).await.expect("response");
     assert_eq!(upstream.calls(), 1);
 
-    let key = CacheKey::from_query("tracker.example", RecordType::A, 1);
+    let key = CacheKey::from_query("tracker.example", RecordType::A);
     let CacheProbe::Fresh(mut entry) = engine.response_cache().probe(&key) else {
         panic!("the withheld answer is cached");
     };
@@ -458,4 +470,8 @@ async fn a_withheld_provider_block_is_refreshed_in_the_background() {
     );
     assert_eq!(cached_ede(&refreshed), Some(crate::ede::EDE_BLOCKED));
     assert_eq!(refreshed.message().answers, []);
+    // One for each query; the refresh is not one.
+    let label = crate::provider_block::DNS_PROVIDER_BLOCK_LABEL.to_owned();
+    let block = ("tracker.example".to_owned(), vec![label]);
+    recorded(&sink, &[block.clone(), block]).await;
 }
