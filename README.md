@@ -281,6 +281,7 @@ These are the only connections Antiwire makes to the internet.
 
 | What | Where to | What is sent | Why |
 | --- | --- | --- | --- |
+| Custom DNS resolver entered by hostname | Cloudflare (`1.1.1.1`), over encrypted DNS | The resolver's hostname | Finds the address of the resolver you entered, when Antiwire connects to it and the address it last found has expired. The resolver must then prove its name with its certificate. One entered by IP address is not looked up |
 | WinDivert download (Windows x64 only) | `reqrypt.org` | Nothing | Downloads the official signed driver once, checks its hash, and keeps it locally. A download that fails is tried again the next time DNS redirection starts: when Antiwire starts, or when you change its DNS settings |
 | Blocklists | The list's host (GitHub, jsDelivr, GitLab, or the URL you add) | Nothing | Downloads ad, tracker, and malware block lists, daily by default |
 | GeoIP | `cdn.jsdelivr.net` | Nothing | Downloads a country/city database about every 90 days. Lookups then happen locally |

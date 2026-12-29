@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use futures_util::stream::{Inspect, StreamExt};
 use hickory_proto::op::{DnsRequest, DnsResponse, ResponseCode};
@@ -17,6 +18,7 @@ use hickory_resolver::net::NetError;
 use hickory_resolver::net::xfer::{DnsExchange, DnsHandle};
 use hickory_resolver::{ConnectionProvider, PoolContext};
 
+use super::named::{LOOKED_UP_ADDRESS, NamedServers};
 use super::runtime::UpstreamRuntime;
 
 tokio::task_local! {
@@ -50,13 +52,21 @@ fn keep_failed(result: &Result<DnsResponse, NetError>) {
     }
 }
 
-/// Opens the pools' connections as [`UpstreamRuntime`] does.
+/// Opens the pools' connections as [`UpstreamRuntime`] does, and those to a
+/// server configured by hostname through [`NamedServers`].
 #[derive(Clone)]
-pub(super) struct UpstreamConnections(UpstreamRuntime);
+pub(super) struct UpstreamConnections {
+    runtime: UpstreamRuntime,
+    /// `None` when every server is configured by address.
+    named: Option<Arc<NamedServers>>,
+}
 
 impl UpstreamConnections {
-    pub(super) fn new() -> Self {
-        Self(UpstreamRuntime::new())
+    pub(super) fn new(named: Option<Arc<NamedServers>>) -> Self {
+        Self {
+            runtime: UpstreamRuntime::new(),
+            named,
+        }
     }
 }
 
@@ -71,12 +81,20 @@ impl ConnectionProvider for UpstreamConnections {
         config: &ConnectionConfig,
         cx: &PoolContext,
     ) -> Result<Self::FutureConn, NetError> {
-        let opening = self.0.new_connection(ip, config, cx)?;
+        if ip == LOOKED_UP_ADDRESS
+            && let Some(named) = self.named.clone()
+        {
+            let config = config.clone();
+            return Ok(Box::pin(async move {
+                named.connect(&config).await.map(UpstreamConnection)
+            }));
+        }
+        let opening = self.runtime.new_connection(ip, config, cx)?;
         Ok(Box::pin(async { opening.await.map(UpstreamConnection) }))
     }
 
     fn runtime_provider(&self) -> &Self::RuntimeProvider {
-        &self.0
+        &self.runtime
     }
 }
 
@@ -98,8 +116,6 @@ impl DnsHandle for UpstreamConnection {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use hickory_proto::op::DnsRequestOptions;
     use hickory_resolver::net::xfer::FirstAnswer;
     use hickory_resolver::{NameServerPool, TlsConfig};
@@ -139,7 +155,7 @@ mod tests {
             let pool = NameServerPool::from_config(
                 [endpoints.expect("an endpoint")[0].to_name_server_config()],
                 Arc::new(context),
-                UpstreamConnections::new(),
+                UpstreamConnections::new(None),
             );
             let request = DnsRequest::new(a_query(7, "name.test."), DnsRequestOptions::default());
 

@@ -14,12 +14,13 @@ use std::time::{Duration, Instant};
 
 use antiwire_store::DaemonSetting;
 use futures_util::stream::{self, StreamExt};
-use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::rdata::SVCB;
 use hickory_proto::rr::{Name, RData, RecordType};
 
 use crate::dns_name::is_at_or_below;
 use crate::error::{DnsError, Result};
+use crate::messages::own_query;
 use crate::settings::{DnsProtocol, dns_config_from_settings};
 use crate::upstream::{UpstreamDns, build_upstream_dns};
 
@@ -209,7 +210,7 @@ pub async fn lookup_records(
         .map(|(index, query)| {
             let dns = Arc::clone(&dns);
             async move {
-                let set = match request(&query) {
+                let set = match own_query(&query.name, query.record_type) {
                     Some(message) => match dns.exchange(&message, Some(QUERY_BUDGET)).await {
                         Ok(answer) => record_set(&query, &answer.message),
                         Err(_) => failed_set(&query),
@@ -329,12 +330,7 @@ fn registrable_domain(host: &str) -> String {
 /// returns for it, in the answer or (for a name with no SOA of its own) the
 /// authority section. A zone of one label (a TLD) is not a domain.
 async fn zone_apex(dns: &UpstreamDns, host: &str) -> Option<String> {
-    let query = PlannedQuery {
-        purpose: RecordPurpose::Domain,
-        name: host.to_owned(),
-        record_type: RecordType::SOA,
-    };
-    let message = request(&query)?;
+    let message = own_query(host, RecordType::SOA)?;
     let answer = dns.exchange(&message, Some(QUERY_BUDGET)).await.ok()?;
     soa_owner(&answer.message).filter(|zone| zone.contains('.') && is_at_or_below(host, zone))
 }
@@ -363,14 +359,6 @@ fn protocol_name(protocol: DnsProtocol) -> &'static str {
         DnsProtocol::Tcp => "TCP",
         DnsProtocol::Udp => "UDP",
     }
-}
-
-fn request(query: &PlannedQuery) -> Option<Message> {
-    let name = Name::from_ascii(format!("{}.", query.name)).ok()?;
-    let mut message = Message::new(0, MessageType::Query, OpCode::Query);
-    message.metadata.recursion_desired = true;
-    message.add_query(Query::query(name, query.record_type));
-    Some(message)
 }
 
 fn failed_set(query: &PlannedQuery) -> RecordSet {
@@ -463,6 +451,7 @@ fn bare(name: &Name) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_proto::op::{MessageType, OpCode};
     use hickory_proto::rr::Record;
     use hickory_proto::rr::rdata::{A, MX, TXT};
 

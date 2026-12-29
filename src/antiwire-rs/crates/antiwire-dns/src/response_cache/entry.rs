@@ -38,6 +38,17 @@ pub(crate) struct CachedAnswer {
     /// zero. They are still returned to the clients waiting for them; they are
     /// just never retained.
     pub(crate) cacheable: bool,
+    /// Set when the answer is a block and not what the name resolves to.
+    pub(crate) withheld: Option<Withheld>,
+}
+
+/// Why an answer does not say what its name resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Withheld {
+    /// It resolved a public name into the local network.
+    Rebinding,
+    /// The configured resolver blocks the name.
+    ByProvider,
 }
 
 /// The parts of a cached answer that all its clones share.
@@ -213,6 +224,7 @@ impl super::ResponseCache {
             serve_stale: !negative,
             cached_at: now,
             cacheable,
+            withheld: None,
         }
     }
 }

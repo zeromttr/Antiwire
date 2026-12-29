@@ -3,12 +3,14 @@
 //! - `request`: validating and parsing an incoming query.
 //! - `local`: answers that need no upstream I/O.
 //! - `miss`: the asynchronous miss path and its upstream fetch.
+//! - `filter`: what an upstream's answer becomes before it is cached.
 //! - `prefetch`: background refresh of entries nearing expiry.
 //! - `ai`: the AI gate and post-response classification work.
 //! - `hints`: reporting answered addresses to the flow tracker.
 //! - `response`: the parsed response a reply is encoded from.
 
 mod ai;
+mod filter;
 mod gates;
 mod hints;
 #[cfg(all(test, windows, feature = "bench-internals"))]
@@ -41,6 +43,7 @@ use crate::settings::{DnsConfig, DnsProtocol};
 use crate::upstream::{SharedUpstreamAdmission, UpstreamAdmission, build_upstream_dns};
 use crate::{DnsError, Result};
 
+use self::filter::AnswerFilter;
 use self::local::FailFastBudget;
 pub(crate) use self::request::PreparedQuery;
 pub(crate) use self::response::PreparedResponse;
@@ -204,16 +207,14 @@ where
         self.ai.load_full()
     }
 
-    /// The block shapes of the configured upstreams.
-    #[cfg(not(test))]
-    fn provider_filter(&self) -> ProviderFilter {
-        self.provider_filter
-    }
-
-    /// The block shapes of the configured upstreams.
-    #[cfg(test)]
-    fn provider_filter(&self) -> ProviderFilter {
-        *self.provider_filter.read()
+    fn answer_filter(&self) -> AnswerFilter {
+        AnswerFilter {
+            #[cfg(not(test))]
+            provider: self.provider_filter,
+            #[cfg(test)]
+            provider: *self.provider_filter.read(),
+            rebinding_protection: self.rebinding_protection_enabled,
+        }
     }
 
     /// Stops the block-signal and attribution workers and cancels remaining

@@ -82,6 +82,9 @@ type LookupFuture<'a> = Pin<Box<dyn Future<Output = RegistrationAnswer> + Send +
 /// Where registration dates come from. Tests supply their own.
 pub(crate) trait RegistrationSource: Send + Sync + 'static {
     fn lookup<'a>(&'a self, domain: &'a str) -> LookupFuture<'a>;
+
+    /// Whether `name` is an official registry server that lookups ask.
+    fn is_registry_server(&self, name: &str) -> bool;
 }
 
 /// The official registry record, through `antiwire-lookup`.
@@ -106,6 +109,10 @@ impl RegistrationSource for RegistryLookup {
                 }
             }
         })
+    }
+
+    fn is_registry_server(&self, name: &str) -> bool {
+        self.0.is_registry_server(name)
     }
 }
 
@@ -332,31 +339,32 @@ impl NewDomainGuard {
         let Some(domain) = registered_domain(name) else {
             return NewDomainVerdict::Allow;
         };
-        match self.registrations.cached(domain) {
-            Some(answer) => self.verdict(answer),
-            None if waits_for_lookup(name) => NewDomainVerdict::Pending,
-            None => {
-                // Answered without waiting, but looked up for the next query.
-                match self.registrations.start_or_join(domain) {
-                    Some(Lookup::Known(answer)) => self.verdict(answer),
-                    Some(Lookup::Pending(_)) | None => NewDomainVerdict::Allow,
-                }
-            }
+        let verdict = self
+            .registrations
+            .cached(domain)
+            .map_or(NewDomainVerdict::Pending, |answer| self.verdict(answer));
+        // The lookup that is resolving a registry's server may be the one this
+        // query would wait for, and blocking the server would end every lookup
+        // under its TLD. IANA names these hosts, so nobody else can claim one.
+        if verdict != NewDomainVerdict::Allow && self.registrations.source.is_registry_server(name)
+        {
+            return NewDomainVerdict::Allow;
         }
+        verdict
     }
 
     /// Decides for the miss path, waiting for a lookup within the query's
     /// remaining time less [`DNS_GATE_UPSTREAM_RESERVE`], which is left for
     /// the DNS request itself. Never returns [`NewDomainVerdict::Pending`].
     pub(crate) async fn check(&self, name: &str, remaining: Duration) -> NewDomainVerdict {
+        let cached = self.check_cached(name);
+        if cached != NewDomainVerdict::Pending {
+            return cached;
+        }
         let Some(domain) = registered_domain(name) else {
             return NewDomainVerdict::Allow;
         };
-        let budget = if waits_for_lookup(name) {
-            FOREGROUND_BUDGET.min(remaining.saturating_sub(DNS_GATE_UPSTREAM_RESERVE))
-        } else {
-            Duration::ZERO
-        };
+        let budget = remaining.saturating_sub(DNS_GATE_UPSTREAM_RESERVE);
         match self.registrations.answer_within(domain, budget).await {
             Some(answer) => self.verdict(answer),
             None => NewDomainVerdict::Allow,
@@ -396,20 +404,13 @@ fn registered_domain(name: &str) -> Option<&str> {
     std::str::from_utf8(domain.as_bytes()).ok()
 }
 
-/// Whether a query should wait for its lookup.
-///
-/// Registry and registrar lookup servers are conventionally named `rdap.` or
-/// `whois.`. The lookup that is resolving such a name may be the one this
-/// query would wait for, so these names are answered at once and looked up in
-/// the background. Other lookup servers are bounded by the wait budget.
-fn waits_for_lookup(name: &str) -> bool {
-    !(name.starts_with("rdap.") || name.starts_with("whois."))
-}
-
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The one host a [`FixedSource`] reports as a registry's server.
+    pub(crate) const REGISTRY_SERVER: &str = "rdap.registry.com";
 
     /// Answers from a fixed table after `delay`, counting calls.
     pub(crate) struct FixedSource {
@@ -446,6 +447,10 @@ pub(crate) mod testing {
                     .unwrap_or(RegistrationAnswer::Unknown)
             })
         }
+
+        fn is_registry_server(&self, name: &str) -> bool {
+            name == REGISTRY_SERVER
+        }
     }
 
     pub(crate) fn days_ago(days: i64) -> RegistrationAnswer {
@@ -455,7 +460,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{FixedSource, days_ago};
+    use super::testing::{FixedSource, REGISTRY_SERVER, days_ago};
     use super::*;
 
     fn guard(days: u32, source: Arc<FixedSource>) -> NewDomainGuard {
@@ -507,12 +512,6 @@ mod tests {
         ] {
             assert_eq!(registered_domain(name), expected, "{name}");
         }
-    }
-    #[test]
-    fn lookup_servers_do_not_wait_for_a_lookup() {
-        assert!(!waits_for_lookup("rdap.verisign.com"));
-        assert!(!waits_for_lookup("whois.nic.xyz"));
-        assert!(waits_for_lookup("www.example.com"));
     }
 
     #[tokio::test]
@@ -674,7 +673,7 @@ mod tests {
     async fn a_joining_query_waits_only_for_what_is_left_of_the_budget() {
         let source = FixedSource::new([("slow.com", days_ago(1))], Duration::from_secs(4));
         let guard = Arc::new(guard(7, source));
-        assert_eq!(guard.check_cached("rdap.slow.com"), NewDomainVerdict::Allow);
+        let _ = guard.registrations.start_or_join("slow.com");
         tokio::time::sleep(Duration::from_millis(600)).await;
 
         let started = tokio::time::Instant::now();
@@ -724,6 +723,10 @@ mod tests {
         fn lookup<'a>(&'a self, _domain: &'a str) -> LookupFuture<'a> {
             Box::pin(async { panic!("registry parser bug") })
         }
+
+        fn is_registry_server(&self, _name: &str) -> bool {
+            false
+        }
     }
 
     #[tokio::test]
@@ -754,19 +757,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lookup_servers_are_answered_at_once_and_looked_up_behind() {
-        let source = FixedSource::new([("fresh.com", days_ago(1))], Duration::ZERO);
+    async fn a_registry_server_neither_waits_nor_is_blocked() {
+        let source = FixedSource::new([("registry.com", days_ago(1))], Duration::ZERO);
         let guard = guard(7, Arc::clone(&source));
+        let wait = Duration::from_secs(2);
+        assert_eq!(guard.check_cached(REGISTRY_SERVER), NewDomainVerdict::Allow);
         assert_eq!(
-            guard.check_cached("rdap.fresh.com"),
+            guard.check(REGISTRY_SERVER, wait).await,
             NewDomainVerdict::Allow
         );
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while guard.check_cached("rdap.fresh.com") != NewDomainVerdict::Block {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the background lookup decides later queries");
+        assert_eq!(source.calls(), 0, "its age decides nothing");
+
+        assert_eq!(
+            guard.check("www.registry.com", wait).await,
+            NewDomainVerdict::Block
+        );
+        assert_eq!(guard.check_cached(REGISTRY_SERVER), NewDomainVerdict::Allow);
+    }
+
+    /// Anyone can name a host `rdap.` or `whois.`, so the name alone earns
+    /// nothing.
+    #[tokio::test]
+    async fn a_name_that_only_looks_like_a_lookup_server_is_held() {
+        let source = FixedSource::new(
+            [("fresh.com", days_ago(1)), ("young.com", days_ago(2))],
+            Duration::ZERO,
+        );
+        let guard = guard(7, source);
+        for name in ["rdap.fresh.com", "whois.young.com"] {
+            assert_eq!(guard.check_cached(name), NewDomainVerdict::Pending);
+            assert_eq!(
+                guard.check(name, Duration::from_secs(2)).await,
+                NewDomainVerdict::Block
+            );
+        }
     }
 }

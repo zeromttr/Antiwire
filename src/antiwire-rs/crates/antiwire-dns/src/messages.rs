@@ -1,7 +1,7 @@
 //! DNS response message builders shared by the resolver.
 
-use hickory_proto::op::{Edns, Message, Metadata, Query, ResponseCode};
-use hickory_proto::rr::{Name, RData, Record, rdata};
+use hickory_proto::op::{Edns, Message, MessageType, Metadata, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
 use crate::ede;
 use crate::upstream::LookupFailure;
@@ -40,6 +40,16 @@ pub(crate) fn empty_response(
         response.add_query(question);
     }
     response
+}
+
+/// A recursive query this resolver asks for itself. `name` has no trailing
+/// dot. `None` when it is not a domain name.
+pub(crate) fn own_query(name: &str, record_type: RecordType) -> Option<Message> {
+    let name = Name::from_ascii(format!("{name}.")).ok()?;
+    let mut message = Message::new(0, MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    message.add_query(Query::query(name, record_type));
+    Some(message)
 }
 
 /// An OPT record of this resolver's own, which copies only DO from

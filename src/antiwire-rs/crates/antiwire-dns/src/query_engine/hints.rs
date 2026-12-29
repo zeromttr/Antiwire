@@ -95,9 +95,6 @@ where
         let Some(client) = client else {
             return;
         };
-        if self.provider_filter().is_block(answer.cached.message()) {
-            return;
-        }
         let Some(AnswerHint { addresses, ttl_ms }) = answer.hint() else {
             return;
         };

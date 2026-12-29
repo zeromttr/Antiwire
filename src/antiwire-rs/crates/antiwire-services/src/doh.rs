@@ -24,7 +24,20 @@ pub enum DohBlockError {
 pub struct DohBlocker {
     store: Arc<Store>,
     enforce: EnforcementClient,
-    retry: Mutex<bool>,
+    installed: Mutex<Installed>,
+}
+
+/// The addresses to block, or `None` for no block.
+type Targets = Option<Vec<String>>;
+
+/// What the last reconcile left in the firewall.
+enum Installed {
+    /// Nothing for [`DohBlocker::refresh`] to change: no reconcile has run, or
+    /// the last one spares a resolver that is being switched away from, and
+    /// the switch ends with another.
+    Provisional,
+    Failed,
+    Targets(Targets),
 }
 
 impl DohBlocker {
@@ -33,7 +46,7 @@ impl DohBlocker {
         Self {
             store,
             enforce,
-            retry: Mutex::new(false),
+            installed: Mutex::new(Installed::Provisional),
         }
     }
 
@@ -51,36 +64,52 @@ impl DohBlocker {
     /// [`DohBlockError::Settings`] when the settings cannot be read, and
     /// [`DohBlockError::Enforce`] when the firewall rejects the change.
     pub fn reconcile(&self, also_spare: &[&DaemonSetting]) -> Result<(), DohBlockError> {
-        let mut retry = self.retry.lock();
-        let result = self.apply(also_spare);
-        // Never replace a temporary exemption while the resolver is switching.
-        *retry = also_spare.is_empty() && result.is_err();
-        result
+        let mut installed = self.installed.lock();
+        let result = self
+            .targets(also_spare)
+            .and_then(|targets| self.install(targets));
+        *installed = match &result {
+            _ if !also_spare.is_empty() => Installed::Provisional,
+            Ok(targets) => Installed::Targets(targets.clone()),
+            Err(_) => Installed::Failed,
+        };
+        result.map(|_| ())
     }
 
-    pub(crate) fn retry_failed(&self) -> Result<(), DohBlockError> {
-        let mut retry = self.retry.lock();
-        if *retry {
-            self.apply(&[])?;
-            *retry = false;
+    /// Installs the block again when the last reconcile failed, or when the
+    /// resolver has since looked up an address of its upstream that the block
+    /// covers. Blocking.
+    pub(crate) fn refresh(&self) -> Result<(), DohBlockError> {
+        let mut installed = self.installed.lock();
+        if matches!(*installed, Installed::Provisional) {
+            return Ok(());
+        }
+        let targets = self.targets(&[])?;
+        if !matches!(&*installed, Installed::Targets(current) if *current == targets) {
+            *installed = Installed::Targets(self.install(targets)?);
         }
         Ok(())
     }
 
-    fn apply(&self, also_spare: &[&DaemonSetting]) -> Result<(), DohBlockError> {
+    fn targets(&self, also_spare: &[&DaemonSetting]) -> Result<Targets, DohBlockError> {
         let settings = self.store.get_settings()?;
-        let op = if doh_block_wanted(&settings) {
+        Ok(doh_block_wanted(&settings).then(|| {
             let mut in_use = vec![&settings];
             in_use.extend_from_slice(also_spare);
-            EnforcementOp::AddDohBlock {
-                doh_ips: antiwire_dns::doh_block_targets(&in_use),
+            antiwire_dns::doh_block_targets(&in_use)
+        }))
+    }
+
+    /// Replaces the block in the firewall, and returns `targets` once it has.
+    fn install(&self, targets: Targets) -> Result<Targets, DohBlockError> {
+        self.enforce.apply(match &targets {
+            Some(addresses) => EnforcementOp::AddDohBlock {
+                doh_ips: addresses.clone(),
                 port: antiwire_dns::DOH_PORT,
-            }
-        } else {
-            EnforcementOp::RemoveDohBlocks
-        };
-        self.enforce.apply(op)?;
-        Ok(())
+            },
+            None => EnforcementOp::RemoveDohBlocks,
+        })?;
+        Ok(targets)
     }
 }
 
@@ -127,14 +156,38 @@ mod tests {
         doh.enforce.stop().unwrap();
         assert!(doh.reconcile(&[]).is_err());
         doh.enforce.start().unwrap();
-        doh.retry_failed().unwrap();
-        doh.retry_failed().unwrap();
+        doh.refresh().unwrap();
+        doh.refresh().unwrap();
         assert_eq!(recorded.applied().len(), 1);
         doh.enforce.stop().unwrap();
         assert!(doh.reconcile(&[&settings]).is_err());
         doh.enforce.start().unwrap();
-        doh.retry_failed().unwrap();
+        doh.refresh().unwrap();
         assert_eq!(recorded.applied().len(), 1);
+    }
+
+    /// The resolver can look up an upstream's address long after the block was
+    /// installed. The saved settings stand in for it here: what matters is that
+    /// the addresses to block are no longer the installed ones.
+    #[test]
+    fn a_block_whose_targets_changed_is_installed_again() {
+        let (_file, store, recorded, doh) = blocker();
+        let mut settings = store.get_settings().expect("settings");
+        settings.doh_blocking_enabled = true;
+        settings.dns_protocol = "doh".to_owned();
+        settings.doh_provider = "cloudflare".to_owned();
+        store.update_settings(&settings).expect("save");
+        doh.refresh().expect("refresh");
+        assert_eq!(recorded.applied(), [], "nothing before the first reconcile");
+        doh.reconcile(&[]).expect("reconcile");
+
+        settings.doh_provider = "google".to_owned();
+        store.update_settings(&settings).expect("save");
+        doh.refresh().expect("refresh");
+        assert_eq!(recorded.applied().len(), 2);
+        assert!(!doh_ips(&recorded).iter().any(|ip| ip == "8.8.8.8"));
+        doh.refresh().expect("refresh");
+        assert_eq!(recorded.applied().len(), 2, "installed once");
     }
 
     #[test]
