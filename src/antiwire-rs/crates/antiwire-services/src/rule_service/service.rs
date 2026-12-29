@@ -2,14 +2,16 @@
 
 use std::sync::Arc;
 
-use antiwire_code_signing::{SignatureVerifier, SystemVerifier};
+use antiwire_code_signing::SignatureVerifier;
 use antiwire_enforce::EnforcementClient;
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_policy::{RuleEngine, RuleTargetKind};
 use antiwire_store::{FirewallRule, Store, StoreError};
 use parking_lot::{Mutex, MutexGuard, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use super::error::{Result, RuleServiceError};
+use crate::bounded_verifier::BoundedVerifier;
 
 /// Owns the user's firewall rules: what is saved, what the policy engine
 /// evaluates, and what the native firewall enforces, kept in agreement. Also
@@ -66,7 +68,8 @@ impl RuleService {
             enforce,
             alerts,
             health: Mutex::default(),
-            signatures: Arc::new(SystemVerifier),
+            // Not cut short at shutdown: a rule whose program was not checked stays behind.
+            signatures: Arc::new(BoundedVerifier::new(CancellationToken::new())),
             gate: Mutex::new(()),
             domain_rule_changed: Box::new(|| {}),
         }

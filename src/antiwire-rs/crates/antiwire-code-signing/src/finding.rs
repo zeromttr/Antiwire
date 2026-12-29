@@ -69,6 +69,8 @@ pub enum UnknownReason {
     Packaged,
     /// The file changed while it was being checked.
     Changed,
+    /// The operating system took too long to answer.
+    TimedOut,
     /// The operating system did not say whether the signature is good.
     CheckFailed,
 }
@@ -81,6 +83,7 @@ impl fmt::Display for UnknownReason {
             Self::Unreadable => "it could not be read",
             Self::Packaged => "it belongs to an app package whose signature does not cover it",
             Self::Changed => "it changed while it was being checked",
+            Self::TimedOut => "checking its signature took too long",
             Self::CheckFailed => "its signature could not be checked",
         })
     }
@@ -92,4 +95,15 @@ pub struct Verification {
     pub finding: Finding,
     /// The file as it was when checked. `None` when there was none to describe.
     pub(crate) stamp: Option<FileStamp>,
+}
+
+impl Verification {
+    /// One that was not made, for `reason`.
+    #[must_use]
+    pub const fn unknown(reason: UnknownReason) -> Self {
+        Self {
+            finding: Finding::Unknown(reason),
+            stamp: None,
+        }
+    }
 }

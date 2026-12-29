@@ -4,8 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use antiwire_code_signing::{
-    Comparison, Finding, SignatureVerifier, Signer, Signers, SystemVerifier, UnknownReason,
-    Verification,
+    Comparison, Finding, SignatureVerifier, Signer, Signers, UnknownReason, Verification,
 };
 use antiwire_store::{
     Application, ApplicationPathHistoryEntry, RecordedSignature, SignatureStatus, Store, StoreError,
@@ -13,6 +12,9 @@ use antiwire_store::{
 use antiwire_tuning::{CHECKED_PROGRAM_TTL, CHECKED_PROGRAMS_CACHE_CAP};
 use moka::sync::Cache;
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+
+use crate::bounded_verifier::BoundedVerifier;
 
 /// Keeps and reads the history of each application.
 pub struct ApplicationHistoryService {
@@ -47,9 +49,10 @@ pub struct SignaturePeriod {
 }
 
 impl ApplicationHistoryService {
+    /// A check that is being made when `shutdown` is cancelled is given up on.
     #[must_use]
-    pub fn new(store: Arc<Store>) -> Self {
-        Self::with_signatures(store, Arc::new(SystemVerifier))
+    pub fn new(store: Arc<Store>, shutdown: CancellationToken) -> Self {
+        Self::with_signatures(store, Arc::new(BoundedVerifier::new(shutdown)))
     }
 
     fn with_signatures(store: Arc<Store>, signatures: Arc<dyn SignatureVerifier>) -> Self {

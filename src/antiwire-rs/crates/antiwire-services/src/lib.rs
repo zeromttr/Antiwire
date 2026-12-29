@@ -10,6 +10,7 @@ mod ai_decisions;
 mod application_history;
 mod assemble;
 mod background;
+mod bounded_verifier;
 mod context;
 mod domain_lookup;
 mod geo_database;
