@@ -1,6 +1,7 @@
 //! The identity of a signer, its stored form, and when two of them are the same.
 
 mod apple;
+mod package;
 mod windows;
 
 use std::fmt;
@@ -8,6 +9,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use apple::AppleSigner;
+#[cfg(any(windows, test))]
+pub(crate) use package::PackageSigner;
 pub(crate) use windows::WindowsSigner;
 
 /// Who signed a file, with everything needed to recognise the same signer again.
@@ -23,6 +26,8 @@ pub struct Signer(Identity);
 enum Identity {
     #[serde(rename = "windows-1")]
     Windows(WindowsSigner),
+    #[serde(rename = "package-1")]
+    Package(package::PackageSigner),
     #[serde(rename = "apple-1")]
     Apple(AppleSigner),
 }
@@ -70,6 +75,10 @@ impl Signer {
     pub fn compare_to(&self, now: &Self) -> Comparison {
         match (&self.0, &now.0) {
             (Identity::Windows(recorded), Identity::Windows(now)) => recorded.compare_to(now),
+            (Identity::Package(recorded), Identity::Package(now)) => recorded.compare_to(now),
+            // A package and a program name one publisher in ways that cannot be compared.
+            (Identity::Package(_), Identity::Windows(_))
+            | (Identity::Windows(_), Identity::Package(_)) => Comparison::Ambiguous,
             (Identity::Apple(recorded), Identity::Apple(now)) => recorded.compare_to(now),
             _ => Comparison::Different,
         }
@@ -85,6 +94,14 @@ impl Signers {
             first: signers.next()?,
             others: signers.collect(),
         })
+    }
+
+    /// These, and after them `others`.
+    #[cfg(windows)]
+    pub(crate) fn followed_by(mut self, others: Self) -> Self {
+        self.others.push(others.first);
+        self.others.extend(others.others);
+        self
     }
 
     /// The signer that stands for the file where only one can be recorded.
@@ -143,6 +160,13 @@ impl From<WindowsSigner> for Signer {
     }
 }
 
+#[cfg(any(windows, test))]
+impl From<PackageSigner> for Signer {
+    fn from(signer: PackageSigner) -> Self {
+        Self(Identity::Package(signer))
+    }
+}
+
 impl From<AppleSigner> for Signer {
     fn from(signer: AppleSigner) -> Self {
         Self(Identity::Apple(signer))
@@ -154,9 +178,18 @@ impl fmt::Display for Signer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
             Identity::Windows(signer) => signer.fmt(f),
+            Identity::Package(signer) => signer.fmt(f),
             Identity::Apple(signer) => signer.fmt(f),
         }
     }
+}
+
+/// Writes a name from a certificate or a package. It can hold any character, and it reaches
+/// alerts.
+fn without_controls(name: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    name.chars()
+        .filter(|character| !character.is_control())
+        .try_for_each(|character| fmt::Write::write_char(f, character))
 }
 
 #[cfg(test)]
@@ -172,6 +205,14 @@ mod tests {
         .into()
     }
 
+    fn package() -> Signer {
+        PackageSigner {
+            publisher: "CN=453637B3".to_owned(),
+            name: Some("Contoso, Ltd.".to_owned()),
+        }
+        .into()
+    }
+
     fn apple() -> Signer {
         AppleSigner {
             team: Some("ABCDE12345".to_owned()),
@@ -182,7 +223,7 @@ mod tests {
 
     #[test]
     fn a_stored_signer_reads_back_as_itself() {
-        for signer in [windows(), apple()] {
+        for signer in [windows(), package(), apple()] {
             assert_eq!(Signer::from_key(&signer.to_key()), Some(signer));
         }
     }
@@ -248,5 +289,12 @@ mod tests {
     fn signers_of_two_systems_are_never_the_same() {
         assert_eq!(windows().compare_to(&apple()), Comparison::Different);
         assert_eq!(apple().compare_to(&windows()), Comparison::Different);
+    }
+
+    /// The same company may sign its package and the program in it, and nothing would tell.
+    #[test]
+    fn a_package_and_a_program_may_be_by_one_publisher() {
+        assert_eq!(windows().compare_to(&package()), Comparison::Ambiguous);
+        assert_eq!(package().compare_to(&windows()), Comparison::Ambiguous);
     }
 }

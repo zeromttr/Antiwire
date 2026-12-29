@@ -1,5 +1,5 @@
 //! Checking the Authenticode signatures of a Windows executable: those it carries or, when
-//! it carries none, that of the catalog that lists it.
+//! it carries none, that of the catalog that lists it, and that of the app package it is in.
 //!
 //! Nothing is fetched: Windows is told to use what it has cached, and revocation is not
 //! checked, which could only be done online.
@@ -7,8 +7,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_void};
-use std::os::windows::ffi::OsStrExt as _;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use data_encoding::HEXLOWER;
 use sha2::{Digest as _, Sha256};
@@ -26,12 +25,13 @@ use windows::Win32::Security::Cryptography::{
     CERT_CHAIN_CONTEXT, CERT_CHAIN_POLICY_FLAGS, CERT_CHAIN_POLICY_MICROSOFT_ROOT,
     CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_STATUS, CERT_CONTEXT,
     CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, CERT_NAME_ATTR_TYPE, CERT_NAME_DISABLE_IE4_UTF8_FLAG,
-    CERT_TRUST_IS_EXPLICIT_DISTRUST, CERT_TRUST_IS_NOT_SIGNATURE_VALID,
-    CERT_TRUST_IS_NOT_TIME_VALID, CERT_TRUST_IS_REVOKED, CRYPT_ENCODE_OBJECT_FLAGS, CTL_USAGE,
-    CertGetEnhancedKeyUsage, CertGetNameStringW, CertVerifyCertificateChainPolicy,
-    CryptEncodeObjectEx, MICROSOFT_ROOT_CERT_CHAIN_POLICY_CHECK_APPLICATION_ROOT_FLAG,
-    X509_ASN_ENCODING, X509_PUBLIC_KEY_INFO, szOID_COMMON_NAME, szOID_COUNTRY_NAME,
-    szOID_DEVICE_SERIAL_NUMBER, szOID_ORGANIZATION_NAME,
+    CERT_NAME_RDN_TYPE, CERT_NAME_STR_REVERSE_FLAG, CERT_TRUST_IS_EXPLICIT_DISTRUST,
+    CERT_TRUST_IS_NOT_SIGNATURE_VALID, CERT_TRUST_IS_NOT_TIME_VALID, CERT_TRUST_IS_REVOKED,
+    CERT_X500_NAME_STR, CRYPT_ENCODE_OBJECT_FLAGS, CTL_USAGE, CertGetEnhancedKeyUsage,
+    CertGetNameStringW, CertVerifyCertificateChainPolicy, CryptEncodeObjectEx,
+    MICROSOFT_ROOT_CERT_CHAIN_POLICY_CHECK_APPLICATION_ROOT_FLAG, X509_ASN_ENCODING,
+    X509_PUBLIC_KEY_INFO, szOID_COMMON_NAME, szOID_COUNTRY_NAME, szOID_DEVICE_SERIAL_NUMBER,
+    szOID_ORGANIZATION_NAME,
 };
 use windows::Win32::Security::WinTrust::{
     CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
@@ -46,8 +46,9 @@ use windows::core::{HRESULT, PCSTR, PCWSTR, s};
 use crate::catalog::CatalogEntry;
 use crate::finding::{Finding, UnknownReason};
 use crate::local_file::LocalFile;
-use crate::signer::{Signer, Signers, WindowsSigner};
-use crate::struct_size;
+use crate::package::AppPackage;
+use crate::signer::{PackageSigner, Signer, Signers, WindowsSigner};
+use crate::{struct_size, wide};
 
 /// Where a company is registered, from the country down. The CA/Browser Forum's guidelines
 /// for extended validation define these attributes, and Windows has no names for them.
@@ -77,6 +78,24 @@ const FURTHER_SIGNATURES: u32 = 3;
 
 /// Checks who signed `file`, which was opened from `path`.
 pub(crate) fn check(file: &LocalFile, path: &Path) -> Finding {
+    let finding = check_program(file, path);
+    let Some(package) = AppPackage::containing(path) else {
+        return finding;
+    };
+    match finding {
+        Finding::Unsigned => check_in_package(&package, file, path),
+        // The publisher of a package never changes, while its programs may carry a signature
+        // in one version and none in the next. So it is the one to go by.
+        Finding::Verified(signers) => match check_in_package(&package, file, path) {
+            Finding::Verified(publisher) => Finding::Verified(publisher.followed_by(signers)),
+            _ => Finding::Verified(signers),
+        },
+        other => other,
+    }
+}
+
+/// Checks the signature of `file` itself, as if it were in no package.
+fn check_program(file: &LocalFile, path: &Path) -> Finding {
     let finding = check_own_signatures(file, path);
     // Any signature in the file, even a broken one, is what the file says of itself.
     if finding != Finding::Unsigned {
@@ -84,9 +103,37 @@ pub(crate) fn check(file: &LocalFile, path: &Path) -> Finding {
     }
     match CatalogEntry::find(file) {
         Ok(Some(entry)) => TrustCheck::of_catalog(entry, path).finding(),
-        Ok(None) if is_packaged(path) => Finding::Unknown(UnknownReason::Packaged),
         Ok(None) => Finding::Unsigned,
         Err(_) => Finding::Unknown(UnknownReason::CheckFailed),
+    }
+}
+
+/// Checks the signature `package` has for `file`, one of its files.
+///
+/// A program the package does not vouch for is not called unsigned: Windows checked the
+/// package when it was installed, and packages without such a catalog exist.
+fn check_in_package(package: &AppPackage, file: &LocalFile, path: &Path) -> Finding {
+    const NOT_COVERED: Finding = Finding::Unknown(UnknownReason::Packaged);
+
+    let catalog = package.catalog();
+    if LocalFile::open(&catalog).is_err() {
+        return NOT_COVERED;
+    }
+    let check = match CatalogEntry::expected_in(&catalog, file) {
+        Ok(Some(entry)) => TrustCheck::of_catalog(entry, path),
+        Ok(None) => return NOT_COVERED,
+        Err(_) => return Finding::Unknown(UnknownReason::CheckFailed),
+    };
+    match check.finding() {
+        Finding::Verified(_) => check
+            .certificate(0)
+            .and_then(|certificate| certificate.subject())
+            .map_or(Finding::Unknown(UnknownReason::CheckFailed), |publisher| {
+                let name = package.publisher_name();
+                Finding::Verified(Signer::from(PackageSigner { publisher, name }).into())
+            }),
+        Finding::Unsigned | Finding::Unknown(_) => NOT_COVERED,
+        other => other,
     }
 }
 
@@ -118,26 +165,6 @@ fn combine(first: Finding, further: impl Iterator<Item = Finding>) -> Finding {
                 _ => None,
             });
     Signers::collect(verified).map_or(first, Finding::Verified)
-}
-
-/// Whether `path` is inside an app package, whose files are signed for by the package.
-///
-/// Only the folder Windows itself installs packages to counts, which nobody else can write to:
-/// anywhere else, looking like a package would hide that a program is not signed.
-/// <https://learn.microsoft.com/windows/msix/desktop/desktop-to-uwp-behind-the-scenes>
-fn is_packaged(path: &Path) -> bool {
-    let Some(programs) = std::env::var_os("ProgramFiles") else {
-        return false;
-    };
-    let same = |one: Component<'_>, other: Component<'_>| {
-        one.as_os_str().eq_ignore_ascii_case(other.as_os_str())
-    };
-    let folder = Path::new(&programs).join("WindowsApps");
-    let mut inside = path.components();
-    folder
-        .components()
-        .all(|part| inside.next().is_some_and(|own| same(own, part)))
-        && inside.next().is_some()
 }
 
 /// What the result of a check says, before anything is read of the signer.
@@ -420,14 +447,14 @@ impl<'file> TrustCheck<'file> {
         let issuer = self.certificate(1);
         let jurisdiction: Vec<String> = JURISDICTION
             .iter()
-            .filter_map(|&part| own.subject(part))
+            .filter_map(|&part| own.subject_part(part))
             .collect();
         let root = self.certificate(self.provider_signer()?.csCertChain.checked_sub(1)?)?;
         let signer = WindowsSigner {
-            organization: own.subject(szOID_ORGANIZATION_NAME),
-            common_name: own.subject(szOID_COMMON_NAME),
-            country: own.subject(szOID_COUNTRY_NAME),
-            registration_number: own.subject(szOID_DEVICE_SERIAL_NUMBER),
+            organization: own.subject_part(szOID_ORGANIZATION_NAME),
+            common_name: own.subject_part(szOID_COMMON_NAME),
+            country: own.subject_part(szOID_COUNTRY_NAME),
+            registration_number: own.subject_part(szOID_DEVICE_SERIAL_NUMBER),
             jurisdiction: (!jurisdiction.is_empty()).then(|| jurisdiction.join(", ")),
             artifact_signing_profile: artifact_signing_profile(
                 &own.key_usages()?,
@@ -501,23 +528,47 @@ fn meets_microsoft_root_policy(chain: &CERT_CHAIN_CONTEXT, flags: CERT_CHAIN_POL
     checked.as_bool() && status.dwError == 0
 }
 
+/// Which text to make of a certificate's subject.
+enum NameFormat {
+    /// All of it, written in this style.
+    Whole(u32),
+    /// The value of one attribute, given by its NUL-terminated identifier.
+    Part(PCSTR),
+}
+
 /// A certificate the state of a check keeps open.
 struct Certificate<'check>(&'check CERT_CONTEXT);
 
 impl Certificate<'_> {
+    /// The whole subject, spelled as the manifest of an app package spells its publisher.
+    fn subject(&self) -> Option<String> {
+        self.name(&NameFormat::Whole(
+            CERT_X500_NAME_STR.0 | CERT_NAME_STR_REVERSE_FLAG,
+        ))
+    }
+
     /// The value the subject's name holds for `attribute`, if it has one.
-    ///
+    fn subject_part(&self, attribute: PCSTR) -> Option<String> {
+        self.name(&NameFormat::Part(attribute))
+    }
+
     /// <https://learn.microsoft.com/windows/win32/api/wincrypt/nf-wincrypt-certgetnamestringw>
-    fn subject(&self, attribute: PCSTR) -> Option<String> {
+    fn name(&self, format: &NameFormat) -> Option<String> {
+        let (kind, parameter) = match format {
+            NameFormat::Whole(style) => (CERT_NAME_RDN_TYPE, (&raw const *style).cast::<c_void>()),
+            NameFormat::Part(attribute) => {
+                (CERT_NAME_ATTR_TYPE, attribute.as_ptr().cast::<c_void>())
+            }
+        };
         let read = |buffer: Option<&mut [u16]>| {
-            // SAFETY: the certificate is open, `attribute` is a NUL-terminated constant, which
-            // is what this type of name takes, and the binding passes the buffer's length.
+            // SAFETY: the certificate is open, `parameter` is what this kind of name takes and
+            // outlives the call, and the binding passes the buffer's length.
             unsafe {
                 CertGetNameStringW(
                     self.0,
-                    CERT_NAME_ATTR_TYPE,
+                    kind,
                     CERT_NAME_DISABLE_IE4_UTF8_FLAG,
-                    Some(attribute.as_ptr().cast::<c_void>()),
+                    Some(parameter),
                     buffer,
                 )
             }
@@ -601,10 +652,6 @@ impl Certificate<'_> {
             })
             .collect()
     }
-}
-
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
 }
 
 #[cfg(test)]
@@ -789,27 +836,39 @@ mod tests {
         assert!(!matches!(finding, Finding::Verified(_)), "{finding}");
     }
 
+    /// An entry in a catalog that is named, not found, is checked against that catalog.
     #[test]
-    fn only_the_folder_of_app_packages_holds_packaged_programs() {
-        let programs = std::env::var("ProgramFiles").expect("ProgramFiles");
-        for (path, expected) in [
-            (
-                format!(r"{programs}\WindowsApps\Contoso.App_1.0\App.exe"),
-                true,
-            ),
-            (
-                format!(r"{programs}\WindowsApps\Contoso.App_1.0\App.exe").to_lowercase(),
-                true,
-            ),
-            (format!(r"{programs}\WindowsApps"), false),
-            (format!(r"{programs}\Contoso\WindowsApps\App.exe"), false),
-            (
-                r"C:\Users\me\WindowsApps\Contoso.App_1.0\App.exe".to_owned(),
-                false,
-            ),
-        ] {
-            assert_eq!(is_packaged(Path::new(&path)), expected, "{path}");
-        }
+    fn a_named_catalog_vouches_only_for_what_it_lists() {
+        let path = listed_program();
+        let file = LocalFile::open(&path).expect("open");
+        let listing = CatalogEntry::find(&file)
+            .expect("search")
+            .expect("an entry")
+            .catalog;
+        let listing = PathBuf::from(String::from_utf16_lossy(&listing[..listing.len() - 1]));
+        let finding = |path: &Path| {
+            let file = LocalFile::open(path).expect("open");
+            let entry = CatalogEntry::expected_in(&listing, &file)
+                .expect("hash")
+                .expect("an entry");
+            TrustCheck::of_catalog(entry, path).finding()
+        };
+        assert!(matches!(finding(&path), Finding::Verified(_)));
+        let unlisted = std::env::current_exe().expect("this program");
+        let finding = finding(&unlisted);
+        assert!(!matches!(finding, Finding::Verified(_)), "{finding}");
+    }
+
+    #[test]
+    fn a_subject_is_spelled_as_a_package_spells_its_publisher() {
+        let path = kernel();
+        let file = LocalFile::open(&path).expect("open");
+        let check = TrustCheck::of_file(&file, &path, 0);
+        let subject = check.certificate(0).expect("a certificate").subject();
+        assert_eq!(
+            subject.as_deref(),
+            Some("CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US")
+        );
     }
 
     /// The path is only a name here. If Windows opened it again, it could be led elsewhere

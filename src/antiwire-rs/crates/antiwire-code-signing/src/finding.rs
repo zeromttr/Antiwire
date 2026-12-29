@@ -65,7 +65,7 @@ pub enum UnknownReason {
     /// The file could not be opened or read.
     Unreadable,
     /// It has no signature of its own and belongs to a package from the Microsoft Store or the
-    /// like, whose own signature is not read.
+    /// like, which brings none that covers it.
     Packaged,
     /// The file changed while it was being checked.
     Changed,
@@ -79,7 +79,7 @@ impl fmt::Display for UnknownReason {
             Self::NotLocal => "it is not on a local disk",
             Self::NotDownloaded => "its contents have not been downloaded",
             Self::Unreadable => "it could not be read",
-            Self::Packaged => "it belongs to an app package, whose signature is not read",
+            Self::Packaged => "it belongs to an app package whose signature does not cover it",
             Self::Changed => "it changed while it was being checked",
             Self::CheckFailed => "its signature could not be checked",
         })

@@ -8,6 +8,7 @@
 
 use std::ffi::c_void;
 use std::fs::File;
+use std::io::Read as _;
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::MetadataExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
@@ -77,6 +78,13 @@ impl LocalFile {
             written: basic.LastWriteTime.into(),
             changed: basic.ChangeTime.into(),
         })
+    }
+
+    /// The whole file as text. `None` when it is not text, or is longer than `limit` bytes.
+    pub(crate) fn read_text(&self, limit: u64) -> Option<String> {
+        let mut text = String::new();
+        let read = (&self.0).take(limit + 1).read_to_string(&mut text).ok()?;
+        (u64::try_from(read).ok()? <= limit).then_some(text)
     }
 
     /// The open file, for as long as `self` lives.
@@ -278,6 +286,18 @@ mod tests {
 
         assert_eq!(open(real.join("program.exe")), Ok(()));
         assert_eq!(open(link.join("program.exe")), Err(UnknownReason::NotLocal));
+    }
+
+    #[test]
+    fn only_so_much_text_is_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("manifest.xml");
+        std::fs::write(&path, "abcd").expect("write");
+        let read = |limit| LocalFile::open(&path).expect("open").read_text(limit);
+        assert_eq!(read(4).as_deref(), Some("abcd"));
+        assert_eq!(read(3), None);
+        std::fs::write(&path, [0xff, 0xfe]).expect("write");
+        assert_eq!(read(4), None);
     }
 
     #[test]

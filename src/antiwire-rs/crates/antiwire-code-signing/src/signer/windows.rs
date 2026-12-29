@@ -13,7 +13,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::Comparison;
+use super::{Comparison, without_controls};
 
 /// The organization Microsoft's own certificates name.
 const MICROSOFT: &str = "Microsoft Corporation";
@@ -120,13 +120,10 @@ impl WindowsSigner {
     }
 }
 
-/// The publisher's name. A certificate can hold any character, and this text reaches alerts.
+/// The publisher's name.
 impl fmt::Display for WindowsSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = self.publisher().unwrap_or("an unnamed publisher");
-        name.chars()
-            .filter(|character| !character.is_control())
-            .try_for_each(|character| fmt::Write::write_char(f, character))
+        without_controls(self.publisher().unwrap_or("an unnamed publisher"), f)
     }
 }
 
