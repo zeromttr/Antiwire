@@ -3,6 +3,9 @@
 use hickory_proto::op::{Edns, Message, Metadata, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, rdata};
 
+use crate::ede;
+use crate::upstream::LookupFailure;
+
 /// NOERROR with the original question and no answers.
 ///
 /// Used where the resolver itself suppresses an answer (rebinding protection),
@@ -46,22 +49,28 @@ pub(crate) fn synthetic_edns(request_edns: Option<&Edns>) -> Edns {
     edns
 }
 
-/// SERVFAIL for a name whose last resolution failed and is still held
-/// (RFC 9520 §3.2), marked EDE 13 so a client can tell it was not re-asked.
+/// SERVFAIL for a lookup that failed, with the RFC 8914 error that says why if
+/// there is one to give: EDE 13 for a failure still held (RFC 9520 §3.2), and
+/// 22 or 23 when the upstreams are at fault and not the name.
 ///
 /// The OPT reaches only a client that sent one; `service::response_edns`
 /// drops it otherwise.
-pub(crate) fn build_cached_failure_response(
-    request: &Metadata,
-    question: Option<Query>,
-    request_edns: Option<&Edns>,
-) -> Message {
-    let mut response = empty_response(request, question, ResponseCode::ServFail);
-    let mut edns = synthetic_edns(request_edns);
-    edns.options_mut().insert(crate::ede::build_ede_option(
-        crate::ede::EDE_CACHED_ERROR,
-        None,
-    ));
+pub(crate) fn build_lookup_failure_response(request: &Message, failure: LookupFailure) -> Message {
+    let mut response = build_servfail_response(request);
+    let (code, text) = match failure {
+        LookupFailure::Held => (ede::EDE_CACHED_ERROR, None),
+        LookupFailure::Unreachable => (
+            ede::EDE_NO_REACHABLE_AUTHORITY,
+            Some("Antiwire: No DNS provider is reachable"),
+        ),
+        LookupFailure::NoAnswer => (
+            ede::EDE_NETWORK_ERROR,
+            Some("Antiwire: The DNS provider did not answer"),
+        ),
+        LookupFailure::Other => return response,
+    };
+    let mut edns = synthetic_edns(request.edns.as_ref());
+    edns.options_mut().insert(ede::build_ede_option(code, text));
     response.set_edns(edns);
     response
 }

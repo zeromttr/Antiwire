@@ -14,6 +14,7 @@ use hickory_proto::op::Message;
 use hickory_proto::rr::{RData, RecordType};
 
 use crate::answers::AnswerHint;
+use crate::upstream::LookupFailure;
 use crate::{DnsError, Result};
 
 use super::coalesce::InflightState;
@@ -65,7 +66,9 @@ where
         attempts_remaining -= 1;
         match cache.resolve_once(key, generation, &init).await {
             SharedOutcome::Ready(Ok(entry)) => return Ok(entry),
-            SharedOutcome::Ready(Err(error)) => return Err((*error).clone()),
+            SharedOutcome::Ready(Err(error)) => {
+                return Err(DnsError::Upstream(format!("{error:?}")));
+            }
             SharedOutcome::GenerationRetired => generation = cache.current_generation(),
             SharedOutcome::Withdrawn => unreachable!("these fetches never withdraw"),
         }
@@ -80,7 +83,7 @@ where
 #[tokio::test]
 async fn an_error_from_a_retired_generation_is_retried_not_shared() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("reset-mid-fetch.test", RecordType::A, 1);
+    let key = CacheKey::from_query("reset-mid-fetch.test", RecordType::A);
     let outcome = cache
         .resolve_once(&key, cache.current_generation(), &|| async {
             cache.bump_generation();
@@ -106,7 +109,7 @@ async fn retiring_a_generation_wakes_every_waiter_on_its_fetch() {
     }
 
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("blackholed.test", RecordType::A, 1);
+    let key = CacheKey::from_query("blackholed.test", RecordType::A);
     let generation = cache.current_generation();
     let fetches = AtomicUsize::new(0);
     let abandoned = Arc::new(AtomicBool::new(false));
@@ -165,7 +168,7 @@ async fn a_completed_fetch_cannot_be_joined_while_an_earlier_waiter_is_asleep() 
 
 async fn check_completed_fetch(withdrawn: bool) {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("withdrawn.test", RecordType::A, 1);
+    let key = CacheKey::from_query("withdrawn.test", RecordType::A);
     let generation = cache.current_generation();
     let release = Arc::new(tokio::sync::Notify::new());
     let background = {
@@ -177,7 +180,7 @@ async fn check_completed_fetch(withdrawn: bool) {
                 if withdrawn {
                     Fetched::Withdrawn
                 } else {
-                    Fetched::Done(Err(DnsError::Upstream("transient failure".to_owned())))
+                    Fetched::Done(Err(LookupFailure::NoAnswer))
                 }
             }
         }
@@ -221,7 +224,7 @@ async fn check_completed_fetch(withdrawn: bool) {
 #[tokio::test]
 async fn oversized_answers_are_served_but_not_retained() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("huge.test", RecordType::A, 1);
+    let key = CacheKey::from_query("huge.test", RecordType::A);
     let generation = cache.current_generation();
     // 70 TXT records of 250 bytes encode to more than the 16 KiB limit.
     let mut oversized = sample_response();
@@ -260,7 +263,7 @@ fn answers_within_the_entry_limit_stay_cacheable() {
 #[test]
 fn cache_weight_enforces_byte_and_entry_bounds() {
     let entry = ResponseCache::entry_from_message(&sample_response(), false).expect("entry");
-    let key = CacheKey::from_query("example.test", RecordType::A, 1);
+    let key = CacheKey::from_query("example.test", RecordType::A);
     let byte_cap = usize::try_from(DNS_RESPONSE_CACHE_BYTE_CAP).expect("positive byte cap");
     let hard_cap = usize::try_from(DNS_RESPONSE_CACHE_HARD_CAP).expect("positive hard cap");
     let minimum_weight = byte_cap.div_ceil(hard_cap);
@@ -269,7 +272,7 @@ fn cache_weight_enforces_byte_and_entry_bounds() {
     assert!(minimum_weight.saturating_mul(hard_cap) <= byte_cap);
     assert!(minimum_weight.saturating_mul(hard_cap + 1) > byte_cap);
 
-    let long_key = CacheKey::from_query(&"x".repeat(4_096), RecordType::A, 1);
+    let long_key = CacheKey::from_query(&"x".repeat(4_096), RecordType::A);
     assert!(cache_entry_weight(&long_key, &entry) > cache_entry_weight(&key, &entry));
 }
 
@@ -277,7 +280,7 @@ fn cache_weight_enforces_byte_and_entry_bounds() {
 /// an answer of many short ones must not weigh as little as its packet.
 #[test]
 fn cache_weight_covers_every_parsed_record() {
-    let key = CacheKey::from_query("example.test", RecordType::A, 1);
+    let key = CacheKey::from_query("example.test", RecordType::A);
     let mut response = sample_response();
     for host in 0..20 {
         response.add_answer(crate::test_support::a_record(
@@ -315,7 +318,7 @@ fn a_stored_answer_keeps_no_spare_record_slots() {
 #[tokio::test]
 async fn coalesces_concurrent_misses() {
     let cache = Arc::new(ResponseCache::new());
-    let key = CacheKey::from_query("example.test", RecordType::A, 1);
+    let key = CacheKey::from_query("example.test", RecordType::A);
     let generation = cache.current_generation();
     let calls = Arc::new(AtomicU64::new(0));
 
@@ -349,7 +352,7 @@ async fn coalesces_concurrent_misses() {
 #[tokio::test]
 async fn completed_failure_is_not_reused() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("retry.test", RecordType::A, 1);
+    let key = CacheKey::from_query("retry.test", RecordType::A);
     let generation = cache.current_generation();
 
     let first = resolve_with_retry(&cache, &key, generation, || async {
@@ -370,7 +373,7 @@ async fn completed_failure_is_not_reused() {
 #[tokio::test]
 async fn bump_during_fetch_refetches_under_new_generation() {
     let cache = Arc::new(ResponseCache::new());
-    let key = CacheKey::from_query("generation.test", RecordType::A, 1);
+    let key = CacheKey::from_query("generation.test", RecordType::A);
     let generation = cache.current_generation();
     let started = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
@@ -428,7 +431,7 @@ async fn bump_during_fetch_refetches_under_new_generation() {
 #[tokio::test]
 async fn concurrent_waiters_recover_after_generation_bump() {
     let cache = Arc::new(ResponseCache::new());
-    let key = CacheKey::from_query("waiters.test", RecordType::A, 1);
+    let key = CacheKey::from_query("waiters.test", RecordType::A);
     let generation = cache.current_generation();
     let started = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
@@ -497,7 +500,7 @@ async fn concurrent_waiters_recover_after_generation_bump() {
 #[tokio::test]
 async fn generation_flapping_exhausts_retry_budget() {
     let cache = Arc::new(ResponseCache::new());
-    let key = CacheKey::from_query("flap.test", RecordType::A, 1);
+    let key = CacheKey::from_query("flap.test", RecordType::A);
     let generation = cache.current_generation();
     let calls = Arc::new(AtomicU64::new(0));
     let bump_cache = Arc::clone(&cache);
@@ -539,7 +542,7 @@ async fn a_new_generation_never_adopts_a_stale_inflight_answer() {
     // fetch already completed. A caller arriving on the new generation must
     // re-fetch, not inherit the answer resolved over the old network.
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("stale-cell.test", RecordType::A, 1);
+    let key = CacheKey::from_query("stale-cell.test", RecordType::A);
     let stale = ResponseCache::entry_from_message(&sample_response(), false).expect("entry");
     let mut answer = sample_response();
     answer.answers[0].data = RData::A(rdata::A(std::net::Ipv4Addr::new(5, 6, 7, 8)));
@@ -569,7 +572,7 @@ async fn a_new_generation_never_adopts_a_stale_inflight_answer() {
 #[tokio::test]
 async fn cancelled_fetch_releases_inflight_cell() {
     let cache = Arc::new(ResponseCache::new());
-    let key = CacheKey::from_query("cancel.test", RecordType::A, 1);
+    let key = CacheKey::from_query("cancel.test", RecordType::A);
     let generation = cache.current_generation();
     let started = Arc::new(Semaphore::new(0));
     let task_cache = Arc::clone(&cache);
@@ -596,7 +599,7 @@ async fn cancelled_fetch_releases_inflight_cell() {
 #[test]
 fn bump_generation_invalidates_probe() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("example.test", RecordType::A, 1);
+    let key = CacheKey::from_query("example.test", RecordType::A);
     let message = sample_response();
     let entry = ResponseCache::entry_from_message(&message, false).expect("entry");
     cache.insert(key.clone(), entry);
@@ -608,7 +611,7 @@ fn bump_generation_invalidates_probe() {
 #[test]
 fn probe_reports_stale_after_fresh_window() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("stale.test", RecordType::A, 1);
+    let key = CacheKey::from_query("stale.test", RecordType::A);
     let message = sample_response();
     let mut entry = ResponseCache::entry_from_message(&message, false).expect("entry");
     entry.fresh_until = Instant::now()
@@ -622,7 +625,7 @@ fn probe_reports_stale_after_fresh_window() {
 #[test]
 fn negative_answers_do_not_serve_stale_after_failure() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("nx.test", RecordType::A, 1);
+    let key = CacheKey::from_query("nx.test", RecordType::A);
     let mut response = sample_response();
     response.metadata.response_code = ResponseCode::NXDomain;
     let entry = ResponseCache::entry_from_message(&response, true).expect("entry");
@@ -633,7 +636,7 @@ fn negative_answers_do_not_serve_stale_after_failure() {
 #[test]
 fn stale_after_failure_returns_entry_within_grace() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("grace.test", RecordType::A, 1);
+    let key = CacheKey::from_query("grace.test", RecordType::A);
     let message = sample_response();
     let mut entry = ResponseCache::entry_from_message(&message, false).expect("entry");
     entry.fresh_until = Instant::now()
@@ -647,7 +650,7 @@ fn stale_after_failure_returns_entry_within_grace() {
 #[test]
 fn failed_prefetch_is_backed_off_and_success_clears_state() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("prefetch.test", RecordType::A, 1);
+    let key = CacheKey::from_query("prefetch.test", RecordType::A);
 
     cache
         .try_reserve_prefetch(&key)
@@ -1081,7 +1084,7 @@ fn should_prefetch_entries_near_expiry() {
 #[test]
 fn prefetch_reservation_coalesces_until_released() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("prefetch.test", RecordType::A, 1);
+    let key = CacheKey::from_query("prefetch.test", RecordType::A);
 
     let reservation = cache.try_reserve_prefetch(&key).expect("first reservation");
     assert!(cache.try_reserve_prefetch(&key).is_none());
@@ -1093,7 +1096,7 @@ fn prefetch_reservation_coalesces_until_released() {
 #[test]
 fn old_prefetch_reservation_cannot_release_a_new_generation() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("prefetch-generation.test", RecordType::A, 1);
+    let key = CacheKey::from_query("prefetch-generation.test", RecordType::A);
     let old_reservation = cache.try_reserve_prefetch(&key).expect("old reservation");
 
     cache.bump_generation();
@@ -1121,7 +1124,7 @@ fn failure_hold_stays_within_rfc_9520() {
 #[tokio::test]
 async fn a_held_failure_blocks_prefetch_and_clears_on_success() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("held.test", RecordType::A, 1);
+    let key = CacheKey::from_query("held.test", RecordType::A);
     assert!(!cache.failure_held(&key));
 
     cache.record_failure(&key, cache.current_generation());
@@ -1146,7 +1149,7 @@ async fn a_held_failure_blocks_prefetch_and_clears_on_success() {
 #[test]
 fn failures_are_forgotten_with_their_network() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("moved.test", RecordType::A, 1);
+    let key = CacheKey::from_query("moved.test", RecordType::A);
     let old = cache.current_generation();
     cache.record_failure(&key, old);
     cache.bump_generation();
@@ -1162,7 +1165,7 @@ fn failures_are_forgotten_with_their_network() {
 #[test]
 fn a_failure_with_a_stale_answer_holds_for_the_recheck_timer() {
     let cache = ResponseCache::new();
-    let key = CacheKey::from_query("recheck.test", RecordType::A, 1);
+    let key = CacheKey::from_query("recheck.test", RecordType::A);
     let mut entry = ResponseCache::entry_from_message(&sample_response(), false).expect("entry");
     entry.fresh_until = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -1195,7 +1198,7 @@ fn a_past_due_entry_expires_at_once() {
     entry.stale_until = now
         .checked_sub(Duration::from_secs(1))
         .expect("instant supports subtraction");
-    let key = CacheKey::from_query("example.test", RecordType::A, 1);
+    let key = CacheKey::from_query("example.test", RecordType::A);
 
     assert_eq!(
         AnswerExpiry.expire_after_create(&key, &entry, now),
@@ -1213,7 +1216,7 @@ fn a_read_leaves_the_expiry_as_it_is() {
     use moka::Expiry;
 
     let entry = entry_with_ttl(300);
-    let key = CacheKey::from_query("example.test", RecordType::A, 1);
+    let key = CacheKey::from_query("example.test", RecordType::A);
     let now = entry.cached_at + Duration::from_secs(1);
     let remaining = Some(Duration::from_secs(7));
     assert_eq!(

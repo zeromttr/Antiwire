@@ -85,6 +85,46 @@ const EVERY_TIER_DOWN: &str = "every upstream tier is down";
 /// turn: behind the attempt opening a tier's connection, or for a slot.
 const NOT_SENT_IN_TIME: &str = "upstream query not sent in time";
 
+/// Why a lookup ended without an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LookupFailure {
+    /// Every upstream is down, so none was asked.
+    Unreachable,
+    /// The upstreams that were tried did not answer in time, or their
+    /// connections failed.
+    NoAnswer,
+    /// The name failed a moment ago and was not asked for again.
+    Held,
+    /// Nothing the client can be told: an upstream answered with a failure of
+    /// its own, whose reason Hickory drops, or this resolver was too busy to
+    /// ask.
+    Other,
+}
+
+impl LookupFailure {
+    pub(crate) fn of(error: &NetError) -> Self {
+        match error {
+            NetError::Msg(message)
+                if [TIER_WENT_DOWN, EVERY_TIER_DOWN].contains(&message.as_str()) =>
+            {
+                Self::Unreachable
+            }
+            NetError::Msg(message) if [ADMISSION_DENIED, TIER_BUSY].contains(&message.as_str()) => {
+                Self::Other
+            }
+            error if resolver::is_dns_level_error(error) => Self::Other,
+            _ => Self::NoAnswer,
+        }
+    }
+}
+
+/// An answer that arrived but could not be kept.
+impl From<crate::DnsError> for LookupFailure {
+    fn from(_: crate::DnsError) -> Self {
+        Self::Other
+    }
+}
+
 /// True for errors raised before the query left this host.
 ///
 /// They say nothing about the name, so they are not resolution failures in

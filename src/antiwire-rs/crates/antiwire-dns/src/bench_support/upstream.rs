@@ -391,7 +391,7 @@ impl Bench {
         entry.prefetch_at = entry.fresh_until;
         entry.stale_until = now + Duration::from_secs(3_600);
         self.stub.response_cache().insert(
-            CacheKey::from_query(name.trim_end_matches('.'), RecordType::A, 1)
+            CacheKey::from_query(name.trim_end_matches('.'), RecordType::A)
                 .with_flags(QueryFlags::from_request(&query)),
             entry,
         );

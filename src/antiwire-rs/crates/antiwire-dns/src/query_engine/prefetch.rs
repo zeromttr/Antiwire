@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use antiwire_policy::PolicyEngine;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
-use hickory_proto::rr::DNSClass;
 use tracing::warn;
 
 use super::QueryEngine;
@@ -15,7 +14,7 @@ use crate::response_cache::{
     CacheKey, FETCH_GENERATION_ATTEMPTS, Fetched, PrefetchReservation, QueryFlags, ResponseCache,
     SharedOutcome,
 };
-use crate::upstream::AdmissionClass;
+use crate::upstream::{AdmissionClass, LookupFailure};
 use crate::{DnsError, Result};
 
 /// EDNS advertised payload size for reconstructed prefetch queries.
@@ -105,9 +104,7 @@ where
                                     }
                                     Err(error) => {
                                         cache.record_failure(cache_key, attempt_generation);
-                                        return Fetched::Done(Err(DnsError::Upstream(
-                                            error.to_string(),
-                                        )));
+                                        return Fetched::Done(Err(LookupFailure::of(&error)));
                                     }
                                 };
                                 let withheld = rebinding_protection_enabled
@@ -161,8 +158,6 @@ pub(super) fn build_query_from_key(key: &CacheKey) -> Result<Message> {
         edns.set_max_payload(DNS_EDNS_MAX_PAYLOAD);
         query.set_edns(edns);
     }
-    let mut rebuilt = Query::query(fqdn, key.qtype);
-    rebuilt.set_query_class(DNSClass::from(key.qclass));
-    query.add_query(rebuilt);
+    query.add_query(Query::query(fqdn, key.qtype));
     Ok(query)
 }

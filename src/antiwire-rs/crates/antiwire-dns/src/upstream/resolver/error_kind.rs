@@ -11,7 +11,7 @@ use crate::messages::build_empty_response;
 /// tier is reachable; only transport errors count against it. A truncated
 /// answer is one too: Hickory reports it when the server set TC and the retry
 /// over TCP was truncated as well, or the server has no TCP to retry on.
-pub(super) fn is_dns_level_error(error: &NetError) -> bool {
+pub(in crate::upstream) fn is_dns_level_error(error: &NetError) -> bool {
     matches!(error, NetError::Dns(_) | NetError::Truncated)
 }
 

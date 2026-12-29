@@ -40,29 +40,24 @@ impl QueryFlags {
     }
 }
 
-/// Cache lookup key for a DNS question.
+/// Cache lookup key for a DNS question, which is always class IN: queries for
+/// any other are refused.
 ///
 /// The domain is normalized by [`crate::domain_key`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CacheKey {
     pub(crate) domain: SmolStr,
     pub(crate) qtype: hickory_proto::rr::RecordType,
-    pub(crate) qclass: u16,
     pub(crate) flags: QueryFlags,
 }
 
 impl CacheKey {
     #[cfg(any(test, feature = "bench-internals"))]
     #[must_use]
-    pub(crate) fn from_query(
-        domain: &str,
-        qtype: hickory_proto::rr::RecordType,
-        qclass: u16,
-    ) -> Self {
+    pub(crate) fn from_query(domain: &str, qtype: hickory_proto::rr::RecordType) -> Self {
         Self {
             domain: crate::domain_key::from_presentation(domain.to_owned()),
             qtype,
-            qclass,
             flags: QueryFlags::default(),
         }
     }
@@ -71,13 +66,11 @@ impl CacheKey {
     pub(crate) fn from_normalized_query(
         domain: SmolStr,
         qtype: hickory_proto::rr::RecordType,
-        qclass: u16,
     ) -> Self {
         debug_assert!(!domain.bytes().any(|byte| byte.is_ascii_uppercase()));
         Self {
             domain,
             qtype,
-            qclass,
             flags: QueryFlags::default(),
         }
     }

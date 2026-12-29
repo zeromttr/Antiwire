@@ -37,7 +37,7 @@ async fn negative_cache_ttl(rcode: ResponseCode, soa_ttl: u32, minimum: u32) -> 
         "negative answers carry no answers"
     );
 
-    let key = CacheKey::from_query("absent.example.example", RecordType::A, 1);
+    let key = CacheKey::from_query("absent.example.example", RecordType::A);
     let CacheProbe::Fresh(entry) = stub.response_cache().probe(&key) else {
         panic!("negative answer was cached fresh");
     };
@@ -188,7 +188,7 @@ async fn stale_cache_entry_refreshes_before_answering_with_healthy_upstream() {
     let first = forward(&stub, &query).await.expect("prime cache");
     assert_eq!(upstream.calls(), 1);
 
-    let cache_key = CacheKey::from_query("stale.example", RecordType::A, 1);
+    let cache_key = CacheKey::from_query("stale.example", RecordType::A);
     let mut stale_entry = ResponseCache::entry_from_message(&first, false).expect("entry");
     stale_entry.fresh_until = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -224,7 +224,7 @@ async fn stale_cache_entry_falls_back_after_foreground_upstream_failure() {
     })
     .await;
     let stub = QueryEngine::new(allow_policy(), stub_config_with_upstream(&upstream));
-    let key = CacheKey::from_query("stale-failure.example", RecordType::A, 1);
+    let key = CacheKey::from_query("stale-failure.example", RecordType::A);
     let mut entry = positive_cache_entry(
         "stale-failure.example",
         std::net::Ipv4Addr::new(1, 2, 3, 4),
@@ -259,7 +259,7 @@ async fn expired_stale_window_returns_servfail_on_upstream_failure() {
     .await;
     let stub = QueryEngine::new(allow_policy(), stub_config_with_upstream(&upstream));
 
-    let cache_key = CacheKey::from_query("expired.example", RecordType::A, 1);
+    let cache_key = CacheKey::from_query("expired.example", RecordType::A);
     let mut entry =
         positive_cache_entry("expired.example", std::net::Ipv4Addr::new(1, 2, 3, 4), 30);
     entry.fresh_until = Instant::now()
@@ -285,7 +285,7 @@ async fn degraded_upstreams_serve_stale_immediately() {
     let stub = QueryEngine::new(allow_policy(), stub_config_with_upstream(&upstream));
 
     // Prime the cache with a real answer, then age it into the stale window.
-    let cache_key = CacheKey::from_query("degraded.example", RecordType::A, 1);
+    let cache_key = CacheKey::from_query("degraded.example", RecordType::A);
     let mut entry =
         positive_cache_entry("degraded.example", std::net::Ipv4Addr::new(1, 2, 3, 4), 30);
     entry.fresh_until = Instant::now()
@@ -346,7 +346,7 @@ async fn degraded_fail_fast_is_answered_without_a_miss_task() {
     .await;
     let stub = QueryEngine::new(allow_policy(), stub_config_with_upstream(&upstream));
     stub.mark_upstream_degraded_for_test();
-    let query = build_query("flood.example", RecordType::A, 7);
+    let query = with_edns(build_query("flood.example", RecordType::A, 7));
 
     // Down with a recovery attempt free: the miss must go upstream so it can
     // own that attempt.
@@ -363,6 +363,10 @@ async fn degraded_fail_fast_is_answered_without_a_miss_task() {
     assert_eq!(served.metadata.response_code, ResponseCode::ServFail);
     assert_eq!(served.metadata.id, 7);
     assert_eq!(served.queries, query.queries, "the question is echoed");
+    assert_eq!(
+        ede_codes(&served),
+        vec![crate::ede::EDE_NO_REACHABLE_AUTHORITY]
+    );
     assert_eq!(upstream.calls(), 0);
 }
 
@@ -411,8 +415,8 @@ async fn a_burst_starts_at_most_one_recovery_owner() {
     let stub = QueryEngine::new(allow_policy(), stub_config_with_controlled(&upstream));
     stub.mark_upstream_degraded_for_test();
 
-    let first_query = build_query("burst-a.example", RecordType::A, 5);
-    let second_query = build_query("burst-b.example", RecordType::A, 6);
+    let first_query = with_edns(build_query("burst-a.example", RecordType::A, 5));
+    let second_query = with_edns(build_query("burst-b.example", RecordType::A, 6));
     let first = forward(&stub, &first_query);
     let second = async {
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -421,7 +425,18 @@ async fn a_burst_starts_at_most_one_recovery_owner() {
         (served, started.elapsed())
     };
     let (first_result, (second_served, second_elapsed)) = tokio::join!(first, second);
-    assert!(first_result.is_ok());
+    let first_served = first_result.expect("the owner's reply");
+    assert_eq!(first_served.metadata.response_code, ResponseCode::ServFail);
+    assert_eq!(
+        ede_codes(&first_served),
+        vec![crate::ede::EDE_NETWORK_ERROR],
+        "asked, and never answered"
+    );
+    assert_eq!(
+        ede_codes(&second_served),
+        vec![crate::ede::EDE_NO_REACHABLE_AUTHORITY],
+        "not asked"
+    );
     assert_eq!(second_served.metadata.response_code, ResponseCode::ServFail);
     assert!(
         second_elapsed < Duration::from_millis(500),
@@ -437,13 +452,17 @@ async fn query_deadline_expires_to_servfail() {
     })
     .await;
     let stub = QueryEngine::new(allow_policy(), stub_config_with_upstream(&upstream));
-    let query = build_query("deadline.example", RecordType::A, 42);
+    let query = with_edns(build_query("deadline.example", RecordType::A, 42));
     let enqueued_at = Instant::now()
         .checked_sub(Duration::from_secs(3))
         .expect("test timestamp");
     let bytes = respond(&stub, &query, enqueued_at).await;
     let response = Message::from_vec(&bytes).expect("wire");
     assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+    assert!(
+        ede_codes(&response).is_empty(),
+        "no upstream was asked, so none is blamed"
+    );
 }
 
 #[tokio::test]
@@ -487,7 +506,7 @@ async fn prefetch_due_fresh_hit_returns_without_blocking() {
     let response = forward(&stub, &query).await.expect("prime");
     assert_eq!(upstream.calls(), 1);
 
-    let cache_key = CacheKey::from_query("prefetch.example", RecordType::A, 1);
+    let cache_key = CacheKey::from_query("prefetch.example", RecordType::A);
     let mut entry = ResponseCache::entry_from_message(&response, false).expect("entry");
     entry.prefetch_at = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -603,7 +622,7 @@ fn stale_entry_for(
         .expect("test timestamp");
     entry.stale_until = Instant::now() + Duration::from_secs(60);
     stub.response_cache()
-        .insert(CacheKey::from_query(domain, RecordType::A, 1), entry);
+        .insert(CacheKey::from_query(domain, RecordType::A), entry);
 }
 
 /// Latest a stale answer may arrive in the timer tests: the 1.8 s timer plus
@@ -721,7 +740,7 @@ async fn the_refresh_continues_after_the_timer_serves_stale() {
     assert_eq!(served.answers.len(), 1, "stale answer served");
     assert!(wait <= stale_served_by(), "served after {wait:?}");
 
-    let key = CacheKey::from_query("late.example", RecordType::A, 1);
+    let key = CacheKey::from_query("late.example", RecordType::A);
     let refreshed = Instant::now();
     while !matches!(stub.response_cache().probe(&key), CacheProbe::Fresh(_)) {
         assert!(
@@ -774,6 +793,10 @@ async fn a_failed_name_is_not_asked_upstream_again_while_its_failure_is_held() {
     let query = with_edns(build_query("broken.example", RecordType::A, 1));
     let first = forward(&stub, &query).await.expect("first reply");
     assert_eq!(first.metadata.response_code, ResponseCode::ServFail);
+    assert!(
+        ede_codes(&first).is_empty(),
+        "an upstream that answers SERVFAIL is not reported as unreachable"
+    );
     let asked = upstream.calls();
     assert!(asked > 0, "the first query goes upstream");
 
@@ -807,7 +830,7 @@ async fn a_stale_answer_is_served_at_once_after_its_refresh_fails() {
         .expect("test timestamp");
     entry.stale_until = Instant::now() + Duration::from_secs(60);
     stub.response_cache().insert(
-        CacheKey::from_query("flaky.example", RecordType::A, 1)
+        CacheKey::from_query("flaky.example", RecordType::A)
             .with_flags(crate::response_cache::QueryFlags::from_request(&query)),
         entry,
     );
@@ -930,7 +953,7 @@ async fn ad_reaches_only_clients_that_ask_for_it() {
         RData::A(rdata::A::new(192, 0, 2, 7)),
     ));
     stub.response_cache().insert(
-        CacheKey::from_query(domain, RecordType::A, 1),
+        CacheKey::from_query(domain, RecordType::A),
         ResponseCache::entry_from_message(&message, false).expect("entry"),
     );
 
@@ -1142,7 +1165,7 @@ async fn a_miss_joined_to_a_refresh_that_was_never_sent_fetches_for_itself() {
         stub_config_with_upstream(&upstream),
     ));
     let name = "refreshing.example";
-    let key = CacheKey::from_query(name, RecordType::A, 1);
+    let key = CacheKey::from_query(name, RecordType::A);
 
     // Misses the upstream holds for `BUSY` take every slot of its tier.
     let slots = crate::upstream::MAX_IN_FLIGHT_PER_TIER;
@@ -1198,7 +1221,7 @@ const CACHED_ANSWER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 44)
 fn engine_with_cached(name: &str) -> QueryEngine<super::support::AllowAllPolicy> {
     let engine = unreachable_engine();
     engine.response_cache().insert(
-        CacheKey::from_query(name, RecordType::A, 1),
+        CacheKey::from_query(name, RecordType::A),
         positive_cache_entry(name, CACHED_ANSWER, 300),
     );
     engine

@@ -18,6 +18,11 @@ pub(crate) const EDE_BLOCKED: u16 = 15;
 /// EDE 17: Filtered (The request was filtered by content/security filter, e.g. rebinding).
 pub(crate) const EDE_FILTERED: u16 = 17;
 
+/// EDE 22: No Reachable Authority (no upstream could be asked).
+pub(crate) const EDE_NO_REACHABLE_AUTHORITY: u16 = 22;
+/// EDE 23: Network Error (an upstream was asked and did not answer).
+pub(crate) const EDE_NETWORK_ERROR: u16 = 23;
+
 /// Builds an RFC 8914 Extended DNS Error [`EdnsOption`].
 #[must_use]
 pub(crate) fn build_ede_option(info_code: u16, extra_text: Option<&str>) -> EdnsOption {

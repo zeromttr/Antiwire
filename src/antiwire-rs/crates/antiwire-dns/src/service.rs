@@ -1077,7 +1077,7 @@ mod tests {
         // A wire-based hit would copy and then fail to parse these bytes. The
         // service must instead use the parsed response retained at insertion.
         stub.response_cache().insert(
-            CacheKey::from_query("example.example", RecordType::A, 1)
+            CacheKey::from_query("example.example", RecordType::A)
                 .with_flags(QueryFlags::from_request(&query)),
             cached,
         );
