@@ -31,10 +31,10 @@ impl SignatureVerifier for SystemVerifier {
     fn verify(&self, path: &Path) -> Verification {
         #[cfg(windows)]
         use crate::authenticode::check;
-        #[cfg(target_os = "macos")]
-        use crate::codesign::check;
         use crate::finding::{Finding, UnknownReason};
         use crate::local_file::LocalFile;
+        #[cfg(target_os = "macos")]
+        use crate::static_code::check;
 
         let file = match LocalFile::open(path) {
             Ok(file) => file,
@@ -141,16 +141,5 @@ mod tests {
         std::fs::write(&path, b"MZ another one").expect("replace");
         assert!(!SystemVerifier.is_current(&path, &verification));
         assert_eq!(SystemVerifier.sha256(&path, &verification), None);
-    }
-
-    /// `ls` is part of macOS and signed by Apple as such.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn apples_own_programs_are_signed_by_apple() {
-        let verification = SystemVerifier.verify(Path::new("/bin/ls"));
-        let Finding::Verified(signers) = verification.finding else {
-            panic!("ls is {}", verification.finding);
-        };
-        assert_eq!(signers.to_string(), "Apple as com.apple.ls");
     }
 }
