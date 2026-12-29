@@ -47,15 +47,16 @@ impl FakeScanner {
 }
 
 struct Harness {
-    _dir: tempfile::TempDir,
     store: Arc<Store>,
     shutdown: CancellationToken,
     alerts: NotificationSubscription,
     worker: NetworkMappingWorker,
+    // Last, so the store's files close before the directory is removed.
+    _dir: tempfile::TempDir,
 }
 
 fn harness(scanner: FakeScanner) -> Harness {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = antiwire_store::test_support::tempdir().expect("temp dir");
     let context = crate::test_support::temp_context(dir.path(), 8);
     let alerts = context.alerts.subscribe();
     let store = context.store.clone();

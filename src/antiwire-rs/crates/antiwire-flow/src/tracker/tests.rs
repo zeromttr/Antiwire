@@ -22,11 +22,11 @@ use antiwire_store::Store;
 use netmetrics_core::test_support::moment;
 use netmetrics_core::{CookieSource, FlowMeta, ProcessIdentity};
 
+use antiwire_store::test_support::tempdir;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
-use tempfile::tempdir;
 
 use antiwire_events::AlertKind;
 
@@ -822,8 +822,7 @@ fn an_unconfirmed_flow_is_looked_up_again_only_when_evidence_arrives_for_its_add
             + stats.retained_process_hint
             + stats.retained_application_hint
             + stats.shared_hint
-            + stats.pending
-            + stats.store
+            + stats.address_answer
             + stats.ambiguous
             + stats.unresolved
     };
@@ -886,7 +885,7 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
         let stats = processor.domain_lookup_stats();
         (
             stats.nearest_hint,
-            stats.ambiguous + stats.unresolved + stats.store,
+            stats.ambiguous + stats.unresolved + stats.address_answer,
         )
     };
     let now_ms = netmetrics_core::unix_now_ms();

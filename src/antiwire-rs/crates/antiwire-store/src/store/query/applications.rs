@@ -32,13 +32,6 @@ impl crate::store::Store {
     /// resolver fell back to rather than a real filesystem location. Such a
     /// sighting carries no location, so it joins only the placeholder row of its
     /// name, which it creates the first time, and never a row with a real path.
-    // One linear transaction: splitting the branch arms into helpers would
-    // thread six parameters through each and hide the lookup order that is the
-    // point of two-tier identity.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the two-tier lookup order reads best in one function"
-    )]
     pub fn record_application_sighting(
         &self,
         app_name: &str,
@@ -53,144 +46,62 @@ impl crate::store::Store {
             ));
         }
 
-        self.db.transaction_with(|tx| {
+        self.db.transaction(|tx| {
+            let identity_key = stable_identity(&app_name, app_path, authoritative_path);
+
             if !authoritative_path {
                 // A synthetic path identifies nothing, so failed lookups share
                 // the name's placeholder row instead of forking one per
                 // failure. They never join a row with a real path: the name
                 // cannot tell which program of that name ran (#29).
-                let identity_key = stable_identity(&app_name, app_path, false);
-                let existing = tx
-                    .query_row(
-                        "SELECT id FROM applications
-                         WHERE identity_key = ?1
-                         ORDER BY id ASC LIMIT 1",
-                        rusqlite::params![identity_key],
-                        |row| row.get::<_, i32>(0),
-                    )
-                    .optional()?;
-                let Some(app_id) = existing else {
-                    tx.execute(
-                        "INSERT INTO applications
-                             (app_path, app_name, signature_fingerprint, identity_key, first_seen)
-                         VALUES (?1, ?2, '', ?3, ?4)",
-                        rusqlite::params![
-                            app_path,
-                            app_name,
-                            identity_key,
-                            format_timestamp(seen_at)
-                        ],
-                    )?;
-                    let app_id = row_id_to_i32(tx.last_insert_rowid())?;
-                    record_path_history(tx, app_id, app_path, seen_at)?;
-                    return Ok(ApplicationSighting {
-                        app_id,
-                        is_new_application: true,
-                        path_changed: false,
-                        previous_path: None,
-                    });
+                let known = find_known_application(tx, "identity_key = ?1", &identity_key)?;
+                let (app_id, is_new_application) = match known {
+                    Some(known) => (known.id, false),
+                    None => (
+                        insert_application(tx, &app_name, app_path, &identity_key, seen_at)?,
+                        true,
+                    ),
                 };
                 return Ok(ApplicationSighting {
                     app_id,
-                    is_new_application: false,
+                    is_new_application,
                     path_changed: false,
                     previous_path: None,
                 });
             }
 
-            let identity_key = stable_identity(&app_name, app_path, true);
-
-            let existing = tx
-                .query_row(
-                    "SELECT id, app_path, app_name, identity_key FROM applications
-                     WHERE LOWER(app_path) = LOWER(?1)
-                     ORDER BY id ASC LIMIT 1",
-                    rusqlite::params![app_path],
-                    |row| {
-                        Ok((
-                            row.get::<_, i32>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                        ))
-                    },
-                )
-                .optional()?;
-
-            if let Some((app_id, current_path, current_name, current_key)) = existing {
-                // Case-insensitive path lookup means a recased spelling is the
-                // same file; refresh what the row reports without forking. The
-                // key is refreshed too so it tracks the spelling on record.
-                if current_name != app_name {
-                    tx.execute(
-                        "UPDATE applications SET app_name = ?2 WHERE id = ?1",
-                        rusqlite::params![app_id, app_name],
-                    )?;
-                }
-                if current_path != app_path || current_key != identity_key {
-                    tx.execute(
-                        "UPDATE applications SET app_path = ?2, identity_key = ?3 WHERE id = ?1",
-                        rusqlite::params![app_id, app_path, identity_key],
-                    )?;
-                }
-                record_path_history(tx, app_id, app_path, seen_at)?;
-                return Ok(ApplicationSighting {
-                    app_id,
-                    is_new_application: false,
-                    path_changed: false,
-                    previous_path: None,
-                });
+            // The path first, whatever its case. Then the version family: a new
+            // path under the same install root is a move inside one identity,
+            // not a new application.
+            let mut known = find_known_application(tx, "LOWER(app_path) = LOWER(?1)", app_path)?;
+            if known.is_none() {
+                known = find_known_application(tx, "identity_key = ?1", &identity_key)?;
             }
-
-            // Version-family fallback: a new path under the same install root
-            // is a move inside one identity, not a new application.
-            let family = tx
-                .query_row(
-                    "SELECT id, app_path, app_name FROM applications
-                     WHERE identity_key = ?1
-                     ORDER BY id ASC LIMIT 1",
-                    rusqlite::params![identity_key],
-                    |row| {
-                        Ok((
-                            row.get::<_, i32>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
-                )
-                .optional()?;
-
-            if let Some((app_id, current_path, current_name)) = family {
-                if current_name != app_name {
+            if let Some(known) = known {
+                // A recased spelling is the same file, so it refreshes what the
+                // row reports without counting as a move. The key is refreshed
+                // too so it tracks the spelling on record.
+                if known.name != app_name
+                    || known.path != app_path
+                    || known.identity_key != identity_key
+                {
                     tx.execute(
-                        "UPDATE applications SET app_name = ?2 WHERE id = ?1",
-                        rusqlite::params![app_id, app_name],
+                        "UPDATE applications SET app_name = ?2, app_path = ?3, identity_key = ?4
+                         WHERE id = ?1",
+                        rusqlite::params![known.id, app_name, app_path, identity_key],
                     )?;
                 }
-                let path_changed = !current_path.eq_ignore_ascii_case(app_path);
-                if path_changed {
-                    tx.execute(
-                        "UPDATE applications SET app_path = ?2 WHERE id = ?1",
-                        rusqlite::params![app_id, app_path],
-                    )?;
-                }
-                record_path_history(tx, app_id, app_path, seen_at)?;
+                record_path_history(tx, known.id, app_path, seen_at)?;
+                let path_changed = !known.path.eq_ignore_ascii_case(app_path);
                 return Ok(ApplicationSighting {
-                    app_id,
+                    app_id: known.id,
                     is_new_application: false,
                     path_changed,
-                    previous_path: path_changed.then_some(current_path),
+                    previous_path: path_changed.then_some(known.path),
                 });
             }
 
-            tx.execute(
-                "INSERT INTO applications
-                     (app_path, app_name, signature_fingerprint, identity_key, first_seen)
-                 VALUES (?1, ?2, '', ?3, ?4)",
-                rusqlite::params![app_path, app_name, identity_key, format_timestamp(seen_at)],
-            )?;
-            let app_id = row_id_to_i32(tx.last_insert_rowid())?;
-            record_path_history(tx, app_id, app_path, seen_at)?;
+            let app_id = insert_application(tx, &app_name, app_path, &identity_key, seen_at)?;
 
             // The name running from somewhere else is what makes this new row a
             // move worth raising rather than an ordinary first sighting. The
@@ -266,7 +177,7 @@ impl crate::store::Store {
         seen_at: OffsetDateTime,
     ) -> Result<()> {
         self.db
-            .transaction_with(|tx| record_path_history(tx, app_id, app_path, seen_at))
+            .transaction(|tx| record_path_history(tx, app_id, app_path, seen_at))
     }
 
     /// Gives application `app_id` the name `app_name`, and nothing else: its path, identity
@@ -342,6 +253,7 @@ impl crate::store::Store {
     /// A name may now match more than one row (the same binary name at several
     /// locations), so this returns the oldest. Use the application id, not the
     /// name, when a specific row is meant.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn find_application_by_name(&self, app_name: &str) -> Result<Option<Application>> {
         self.db.query_optional(
             "SELECT id, app_path, app_name, signature_fingerprint, first_seen
@@ -409,6 +321,60 @@ impl crate::store::Store {
         }
         Ok(found)
     }
+}
+
+/// The columns of a saved application that a sighting can change.
+struct KnownApplication {
+    id: i32,
+    path: String,
+    name: String,
+    identity_key: String,
+}
+
+/// The oldest application that `condition` matches, with `value` as its `?1`.
+fn find_known_application(
+    tx: &rusqlite::Transaction<'_>,
+    condition: &'static str,
+    value: &str,
+) -> Result<Option<KnownApplication>> {
+    let known = tx
+        .query_row(
+            &format!(
+                "SELECT id, app_path, app_name, identity_key FROM applications
+                 WHERE {condition}
+                 ORDER BY id ASC LIMIT 1"
+            ),
+            [value],
+            |row| {
+                Ok(KnownApplication {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    name: row.get(2)?,
+                    identity_key: row.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(known)
+}
+
+/// Inserts an application with its first location and returns its id.
+fn insert_application(
+    tx: &rusqlite::Transaction<'_>,
+    app_name: &str,
+    app_path: &str,
+    identity_key: &str,
+    seen_at: OffsetDateTime,
+) -> Result<i32> {
+    tx.execute(
+        "INSERT INTO applications
+             (app_path, app_name, signature_fingerprint, identity_key, first_seen)
+         VALUES (?1, ?2, '', ?3, ?4)",
+        rusqlite::params![app_path, app_name, identity_key, format_timestamp(seen_at)],
+    )?;
+    let app_id = row_id_to_i32(tx.last_insert_rowid())?;
+    record_path_history(tx, app_id, app_path, seen_at)?;
+    Ok(app_id)
 }
 
 /// Records `app_path` against `app_id`, refreshing it if already known, then

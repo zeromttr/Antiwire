@@ -70,7 +70,7 @@ All under `crates/`. The name prefix `antiwire-` is dropped below.
 
 | Crate | What it holds |
 |---|---|
-| `store` | The libSQL database. `migrations/` has the numbered SQL schema changes, `db.rs` is the connection, `models.rs` has the row types, `store/query/` has one file per table group (`connection_logs.rs`, `firewall.rs`, `dns.rs`, `dns_redirect.rs`, `settings.rs`, `alerts.rs`, `history.rs`, `retention.rs`, and others), `crypto.rs` encrypts sensitive settings. |
+| `store` | The libSQL database. `migrations/` has the numbered SQL schema changes, `db.rs` is the connection, `models/` has the row types, one file per table group, `store/query/` has one file per table group (`connection_logs.rs`, `firewall.rs`, `dns.rs`, `dns_redirect.rs`, `settings.rs`, `alerts.rs`, `history.rs`, `retention.rs`, and others), `crypto.rs` encrypts sensitive settings. |
 | `secrets` | The key store (`keystore.rs`), zeroized secret types, private files (`private_file.rs`, `acl.rs`), and the local group allowed to use the daemon (`group.rs`). |
 | `http` | **The only outbound HTTP client.** It refuses destinations on this machine or the local network, so every request goes through it. |
 | `downloader` | Blocklist and hosts downloads: size limits, gunzip, hash checks (`hosts/`). |
@@ -267,7 +267,7 @@ output goes to a window you cannot read. Build unelevated, then run the built te
 cargo test -p antiwire-flow --test live_byte_pipeline --no-run
 $out = "$env:TEMP\antiwire_test.txt"
 $cmd = "$env:TEMP\antiwire_test.cmd"
-$exe = (Get-ChildItem target\debug\deps\live_byte_pipeline-*.exe | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+$exe = (Get-ChildItem target\debug -Recurse -Filter live_byte_pipeline-*.exe | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
 Set-Content $cmd -Encoding ascii @"
 @echo off
 net session >nul 2>&1 && (echo ELEVATED=yes) > "$out" || (echo ELEVATED=no) > "$out"
@@ -292,7 +292,7 @@ sudo $cmd
 | `antiwire-flow/tests/live_byte_pipeline.rs` | Kernel ETW; proves bytes reach the store |
 | `antiwire-capture/tests/live_capture.rs` | Npcap or libpcap with capture permission; the application-capture case also needs a loopback capture interface |
 | `antiwire-enforce/tests/live_firewall.rs` | Administrator and native firewall access |
-| `antiwire-enforce/tests/stale_test_rules.rs` | Administrator; **deletes** the inbound "Query User" rules Windows creates for each rebuilt test binary under a `deps` directory |
+| `antiwire-enforce/tests/stale_test_rules.rs` | Administrator; **deletes** the inbound "Query User" rules Windows creates for each rebuilt test binary under cargo's `build` or `deps` directory |
 | `antiwire-dns-redirect/tests/windows_dns_redirect.rs` | Elevated shell; **modifies adapter DNS settings** |
 | `antiwire-dns-redirect/tests/live_redirect.rs` | Elevated shell or root; **points the host's DNS at 127.0.0.1** for a few seconds, then restores it. With an installed daemon redirecting DNS, the adapters already point at loopback, so the round trip proves less |
 

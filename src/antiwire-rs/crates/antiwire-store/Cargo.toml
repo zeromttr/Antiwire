@@ -16,13 +16,12 @@ ring = { workspace = true }
 antiwire-policy = { workspace = true }
 antiwire-secrets = { workspace = true }
 antiwire-tuning = { workspace = true }
-aes = "0.9"
 data-encoding = { workspace = true }
-cbc = "0.2"
 getrandom = "0.4"
 parking_lot = { workspace = true }
 moka = { workspace = true, features = ["sync"] }
 rusqlite = { workspace = true, features = ["bundled"] }
+tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 time = { workspace = true, features = ["macros"] }
 tracing = { workspace = true }
@@ -30,8 +29,8 @@ zeroize = { workspace = true }
 
 [features]
 # Single-row helpers that only tests call; production uses the batch and
-# transactional forms.
-test-support = []
+# transactional forms. Also the temporary directory for a test's store.
+test-support = ["dep:tempfile"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -712,7 +712,7 @@ mod tests {
         crate::ai::AiPolicySnapshot::from_settings(&settings, 1)
     }
 
-    use crate::test_support::leaked_store as test_store;
+    use crate::test_support::memory_store as test_store;
 
     fn classifying_ai() -> (Arc<AiCoordinator>, Arc<AtomicBool>) {
         let called = Arc::new(AtomicBool::new(false));
