@@ -1,4 +1,6 @@
-use antiwire_policy::{CountrySnapshot, RuleDirection, TargetType, UserRule, Verdict};
+use antiwire_policy::{
+    CountrySnapshot, ProgramBlock, RuleDirection, TargetType, UserRule, Verdict,
+};
 use firew_rs::AddressSetMode;
 
 use crate::country::{BackendCaps, plan_country_chunks};
@@ -18,6 +20,11 @@ pub(crate) fn native_rules(
     let rule = match rule {
         UserRule::Simple(rule) => rule,
         UserRule::Country(country) => return country_rules(country, caps),
+        UserRule::Program(block) => {
+            let key = program_block_key(block.id);
+            let native = program_block_rule(&key, block)?;
+            return Ok(vec![(key, native)]);
+        }
     };
     let (key, native) = match rule.target_type {
         TargetType::Dns => return Ok(Vec::new()),
@@ -137,6 +144,10 @@ fn ip_rule_key(rule_id: i32, net: IpNet) -> String {
 
 fn app_rule_key(rule_id: i32) -> String {
     format!("ar{rule_id:05}")
+}
+
+fn program_block_key(rule_id: i32) -> String {
+    format!("pb{rule_id:05}")
 }
 
 /// Key prefix of every `DoH` block rule.
@@ -305,6 +316,14 @@ fn app_policy_rule(
         .map_err(|error| EnforceError::InvalidOp(error.to_string()))
 }
 
+fn program_block_rule(key: &str, block: &ProgramBlock) -> Result<Rule, EnforceError> {
+    Rule::builder(key, Action::Block, Direction::Both)
+        .application_path(&block.path)
+        .label("Antiwire block of a program with another signer")
+        .build()
+        .map_err(|error| EnforceError::InvalidOp(error.to_string()))
+}
+
 /// A socket must pass every block. Root owns the installed service on Unix.
 /// nftables also checks `SO_MARK` directly, so a non-root process with
 /// `CAP_NET_RAW` cannot qualify, nor can an unrelated unmarked root socket.
@@ -386,6 +405,23 @@ mod tests {
             native_rules(&country, ipv4_only),
             Err(EnforceError::InvalidOp(_))
         ));
+    }
+
+    #[test]
+    fn a_blocked_program_has_one_rule_ahead_of_every_allow() {
+        let block = ProgramBlock {
+            id: 7,
+            path: r"c:\contoso\app.exe".to_owned(),
+        };
+        let rules = native_rules(&block.into(), BackendCaps::default()).expect("rules");
+        let [(key, rule)] = rules.as_slice() else {
+            panic!("expected one rule, got {rules:?}");
+        };
+        assert_eq!(key, "pb00007");
+        assert_eq!(rule.action(), Action::Block);
+        assert_eq!(rule.direction(), Direction::Both);
+        assert_eq!(rule.protocol(), firew_rs::Protocol::Any);
+        assert!(rule.remote_addresses().is_empty() && rule.remote_ports().is_empty());
     }
 
     #[test]

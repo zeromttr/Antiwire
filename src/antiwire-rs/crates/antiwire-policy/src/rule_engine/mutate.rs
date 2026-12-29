@@ -1,7 +1,7 @@
 use crate::blocklist::PreparedBlocklist;
 use crate::hash::reverse_hash_pair;
 use crate::normalize::parse_ip_net;
-use crate::rule::{CountrySnapshot, RuleSnapshot, TargetType, UserRule, Verdict};
+use crate::rule::{CountrySnapshot, ProgramBlock, RuleSnapshot, TargetType, UserRule, Verdict};
 use crate::rule_index::{
     IpRuleEntry, IpRules, remove_ip_entry, remove_keyed_rule, upsert_ip_entry, upsert_keyed_rule,
 };
@@ -52,6 +52,7 @@ impl RuleEngine {
         match rule {
             UserRule::Simple(rule) => self.index_simple_rule(rule),
             UserRule::Country(country) => self.index_country(country),
+            UserRule::Program(block) => self.index_program_block(block),
         }
     }
 
@@ -90,6 +91,15 @@ impl RuleEngine {
         self.rules_by_id.insert(rule.id, rule);
     }
 
+    fn index_program_block(&mut self, block: ProgramBlock) {
+        upsert_keyed_rule(
+            &mut self.blocked_programs,
+            reverse_hash_pair(&block.path),
+            block.id,
+        );
+        self.program_blocks.insert(block.id, block);
+    }
+
     fn index_country(&mut self, country: CountrySnapshot) {
         for network in country.networks.iter() {
             upsert_ip_entry(
@@ -109,6 +119,7 @@ impl RuleEngine {
     /// domain, which leaves the published DNS view out of date.
     fn forget_rule(&mut self, id: i32) -> bool {
         self.forget_country(id);
+        self.forget_program_block(id);
         let Some(rule) = self.rules_by_id.remove(&id) else {
             return false;
         };
@@ -159,6 +170,16 @@ impl RuleEngine {
         }
     }
 
+    fn forget_program_block(&mut self, id: i32) {
+        if let Some(block) = self.program_blocks.remove(&id) {
+            remove_keyed_rule(
+                &mut self.blocked_programs,
+                &reverse_hash_pair(&block.path),
+                id,
+            );
+        }
+    }
+
     pub fn publish_blocklist(&mut self, prepared: PreparedBlocklist) {
         self.blocklist.publish(prepared);
         self.republish_dns_view();
@@ -167,8 +188,10 @@ impl RuleEngine {
     /// The rule with `id`, as the engine holds it.
     #[must_use]
     pub fn rule(&self, id: i32) -> Option<UserRule> {
-        let simple = self.rules_by_id.get(&id).cloned().map(UserRule::Simple);
-        simple.or_else(|| self.country_rules.get(&id).cloned().map(UserRule::Country))
+        let simple = || self.rules_by_id.get(&id).cloned().map(UserRule::Simple);
+        let country = || self.country_rules.get(&id).cloned().map(UserRule::Country);
+        let program = || self.program_blocks.get(&id).cloned().map(UserRule::Program);
+        simple().or_else(country).or_else(program)
     }
 
     /// Number of unique domains in the live blocklist snapshot.

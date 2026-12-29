@@ -3,8 +3,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use antiwire_policy::{
-    CountrySnapshot, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType, UserRule, Verdict,
-    normalize_rule,
+    CountrySnapshot, ProgramBlock, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType,
+    UserRule, Verdict, normalize_rule,
 };
 use antiwire_store::FirewallRule;
 
@@ -15,12 +15,12 @@ use super::error::{Result, RuleServiceError};
 ///
 /// # Errors
 ///
-/// [`RuleServiceError::Invalid`] for a country row, or a target that does
+/// [`RuleServiceError::Invalid`] for a row of another kind, or a target that does
 /// not normalize.
 pub(super) fn rule_snapshot(rule: &FirewallRule) -> Result<RuleSnapshot> {
     let Some(target_type) = rule.target_type.target_type() else {
         return Err(RuleServiceError::invalid(format!(
-            "rule {} is a country block",
+            "rule {} is not on one application, address or domain",
             rule.id
         )));
     };
@@ -56,9 +56,18 @@ fn country_snapshot(rule: &FirewallRule, networks: &[String]) -> Result<CountryS
     ))
 }
 
+/// The block of a program row.
+pub(super) fn program_block(rule: &FirewallRule) -> Result<ProgramBlock> {
+    Ok(ProgramBlock {
+        id: rule.id,
+        path: normalize_target(TargetType::App, &rule.target_value)?,
+    })
+}
+
 fn user_rule(rule: &FirewallRule, networks: &[String]) -> Result<UserRule> {
     match rule.target_type {
         RuleTargetKind::Country => country_snapshot(rule, networks).map(Into::into),
+        RuleTargetKind::ProgramBlock => program_block(rule).map(Into::into),
         RuleTargetKind::Application | RuleTargetKind::Dns | RuleTargetKind::Ip => {
             rule_snapshot(rule).map(Into::into)
         }

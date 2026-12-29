@@ -91,11 +91,12 @@ impl Harness {
             .expect("install fault");
     }
 
-    /// What the firewall enforces now: each rule's application path, network or country.
+    /// What the firewall enforces now: each rule's program, network or country.
     fn enforced(&self) -> Vec<String> {
         let target = |rule| match rule {
             UserRule::Simple(rule) => rule.target,
             UserRule::Country(country) => country.code,
+            UserRule::Program(block) => block.path,
         };
         self.firewall.rules().into_iter().map(target).collect()
     }

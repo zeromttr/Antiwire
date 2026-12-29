@@ -105,8 +105,8 @@ impl RuleEngine {
 
     /// The verdict for one outbound connection.
     ///
-    /// An application rule decides first, then a domain rule. A block on the
-    /// destination address or its country still overrides an allow from
+    /// A block on the program itself decides before anything else. Then an
+    /// application rule does, then a domain rule. A block on the destination address or its country still overrides an allow from
     /// either: the host firewall enforces address and country blocks over any
     /// allow, so a verdict of Allow there would not be what actually happened.
     /// A rule for inbound traffic alone never decides.
@@ -116,6 +116,9 @@ impl RuleEngine {
         dest_ip: Option<IpAddr>,
         dest_domain: &str,
     ) -> Option<Verdict> {
+        if self.is_program_blocked(app_path) {
+            return Some(Verdict::Block);
+        }
         let named = self.app_or_domain_verdict(app_path, dest_domain);
         if named == Some(Verdict::Block) {
             return named;
@@ -131,6 +134,20 @@ impl RuleEngine {
             Some(Verdict::Block) => address,
             _ => named.or(address),
         }
+    }
+
+    /// Whether a [`ProgramBlock`](crate::ProgramBlock) is on the program at `app_path`.
+    fn is_program_blocked(&self, app_path: &str) -> bool {
+        !self.blocked_programs.is_empty()
+            && self
+                .blocked_programs
+                .get(&reverse_hash_pair(app_path))
+                .is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .filter_map(|id| self.program_blocks.get(id))
+                        .any(|block| crate::same_app_path(&block.path, app_path))
+                })
     }
 
     fn app_or_domain_verdict(&self, app_path: &str, dest_domain: &str) -> Option<Verdict> {

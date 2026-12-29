@@ -4,6 +4,8 @@
 
 use antiwire_enforce::test_support::HostFirewall;
 use antiwire_enforce::{DohBlock, EnforcementClient};
+#[cfg(windows)]
+use antiwire_policy::ProgramBlock;
 use antiwire_policy::{
     CountrySnapshot, RuleDirection, RuleSnapshot, TargetType, UserRule, Verdict,
 };
@@ -201,6 +203,42 @@ fn live_doh_block_leaves_the_daemon_alone() {
         daemon_is_kept_from(&host),
         "the user's rule spares the daemon"
     );
+    client.stop().expect("stop");
+}
+
+/// The test is the blocked program, and everything it is allowed allows this connection.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires administrator and native firewall access"]
+fn live_a_blocked_program_is_blocked_whatever_is_allowed() {
+    let host = test_host();
+    let program = std::env::current_exe().expect("this program");
+    let program = program.to_str().expect("a readable path");
+    let (_data_dir, client) = started_client();
+    let allow = |id, target_type, target: &str| {
+        let rule = UserRule::Simple(RuleSnapshot {
+            id,
+            target_type,
+            target: target.to_owned(),
+            verdict: Verdict::Allow,
+            direction: RuleDirection::Outbound,
+        });
+        client.set_rule(rule).expect("allow rule");
+    };
+    allow(1, TargetType::App, program);
+    allow(2, TargetType::Ip, &host);
+    assert!(!daemon_is_kept_from(&host), "nothing blocks it yet");
+
+    let block = ProgramBlock {
+        id: 3,
+        path: program.to_owned(),
+    };
+    client.set_rule(block.into()).expect("block");
+    assert!(daemon_is_kept_from(&host), "an allow rule won");
+    assert_eq!(client.check_rules().expect("check"), 0, "rules put back");
+
+    client.clear_rule(3).expect("lift");
+    assert!(!daemon_is_kept_from(&host), "the block is gone");
     client.stop().expect("stop");
 }
 

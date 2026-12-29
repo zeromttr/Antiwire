@@ -27,7 +27,8 @@ pub use hosts::{HostsParser, HostsParserMode};
 pub use normalize::{normalize_rule, parse_ip_net};
 pub use recent::RecentLru;
 pub use rule::{
-    CountrySnapshot, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType, UserRule, Verdict,
+    CountrySnapshot, ProgramBlock, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType,
+    UserRule, Verdict,
 };
 pub use rule_engine::{
     AI_BLOCK_LABEL, DnsPolicyView, DomainBlockSource, DomainDecision, FIREWALL_RULE_LABEL,

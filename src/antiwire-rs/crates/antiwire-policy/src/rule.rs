@@ -161,12 +161,24 @@ impl CountrySnapshot {
     }
 }
 
+/// A block on one program, in both directions, that no allow rule overrides.
+///
+/// It is for a program that is not signed by whoever had signed its application, so it is on
+/// the file at this very path and carries over to no other version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramBlock {
+    pub id: i32,
+    /// Normalized, as the target of an application rule is.
+    pub path: String,
+}
+
 /// One of the user's rules, as it is evaluated and enforced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserRule {
     /// A rule on one application, address or domain.
     Simple(RuleSnapshot),
     Country(CountrySnapshot),
+    Program(ProgramBlock),
 }
 
 impl UserRule {
@@ -175,6 +187,7 @@ impl UserRule {
         match self {
             Self::Simple(rule) => rule.id,
             Self::Country(country) => country.id,
+            Self::Program(block) => block.id,
         }
     }
 
@@ -198,7 +211,14 @@ impl From<CountrySnapshot> for UserRule {
     }
 }
 
-/// What a stored firewall rule targets: one of the [`TargetType`]s, or a country.
+impl From<ProgramBlock> for UserRule {
+    fn from(block: ProgramBlock) -> Self {
+        Self::Program(block)
+    }
+}
+
+/// What a stored firewall rule targets: one of the [`TargetType`]s, a country, or the program
+/// of a [`ProgramBlock`].
 ///
 /// Parsing accepts the `APP` and `IP_CIDR` aliases older clients and rows use.
 #[derive(
@@ -212,6 +232,8 @@ pub enum RuleTargetKind {
     #[strum(to_string = "IP", serialize = "IP_CIDR")]
     Ip,
     Country,
+    #[strum(to_string = "PROGRAM_BLOCK")]
+    ProgramBlock,
 }
 
 impl RuleTargetKind {
@@ -227,14 +249,14 @@ impl RuleTargetKind {
         value.trim().parse().ok()
     }
 
-    /// The single-target type of a simple rule, or `None` for a country.
+    /// The single-target type of a simple rule, or `None` for any other.
     #[must_use]
     pub const fn target_type(self) -> Option<TargetType> {
         match self {
             Self::Application => Some(TargetType::App),
             Self::Dns => Some(TargetType::Dns),
             Self::Ip => Some(TargetType::Ip),
-            Self::Country => None,
+            Self::Country | Self::ProgramBlock => None,
         }
     }
 }
@@ -260,6 +282,7 @@ mod tests {
             RuleTargetKind::Dns,
             RuleTargetKind::Ip,
             RuleTargetKind::Country,
+            RuleTargetKind::ProgramBlock,
         ] {
             assert_eq!(RuleTargetKind::parse(kind.as_str()), Some(kind));
         }
@@ -270,6 +293,7 @@ mod tests {
         assert_eq!(RuleTargetKind::parse("ip_cidr"), Some(RuleTargetKind::Ip));
         assert_eq!(RuleTargetKind::parse("PORT"), None);
         assert_eq!(RuleTargetKind::Country.target_type(), None);
+        assert_eq!(RuleTargetKind::ProgramBlock.target_type(), None);
         assert_eq!(RuleTargetKind::from(TargetType::Dns), RuleTargetKind::Dns);
         assert_eq!(RuleTargetKind::Application.to_string(), "APPLICATION");
         assert_eq!(TargetType::App.as_str(), "APPLICATION");
