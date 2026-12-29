@@ -39,6 +39,11 @@ export function formatAlertTypeFallback(tag: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+/** Whether `alert` is about a program that is signed by someone else than its application was. */
+export function isSignerAlert(alert: Pick<NotificationEvent, 'tag'>): boolean {
+  return alert.tag === 'APP_SIGNER_CHANGED';
+}
+
 export type AlertCategory = 'threats' | 'activity' | 'system';
 export type AlertTab = 'all' | AlertCategory;
 export const ALERT_TABS: AlertTab[] = ['all', 'threats', 'activity', 'system'];

@@ -1,5 +1,10 @@
 import { normalizeActiveApps } from '#lib/models/active-apps.ts';
 import { normalizeApplicationHistory } from '#lib/models/application-history.ts';
+import {
+  normalizeSignerChanges,
+  type SignerChange,
+  type SignerDecision,
+} from '#lib/models/signer-changes.ts';
 import { normalizeDomainLookup } from '#lib/models/domain-lookup.ts';
 import {
   normalizeCertificateSearch,
@@ -436,6 +441,20 @@ export const api = {
     ),
   dismissAlert: (id: string) => call<boolean>('dismiss_alert', { id }),
   clearAlerts: () => call<boolean>('clear_alerts'),
+  getSignerChanges: () => call<unknown>('get_signer_changes').then(normalizeSignerChanges),
+  /** Rejects with the daemon's reason when it does not carry the decision out. */
+  decideSignerChange: async (
+    { id, revision }: Pick<SignerChange, 'id' | 'revision'>,
+    decision: SignerDecision,
+    giveAllowRules: boolean,
+  ): Promise<void> => {
+    const { success, message } = await call<{ success: boolean; message: string }>(
+      'decide_signer_change',
+      { id, revision, decision, giveAllowRules },
+      LONG_IPC_TIMEOUT_MS,
+    );
+    if (!success) throw new Error(message);
+  },
   /** Deletes connection history, its activity buckets and alerts; resolves to the rows removed. */
   deleteHistory: (range: HistoryDeletionRange) =>
     call<number>(

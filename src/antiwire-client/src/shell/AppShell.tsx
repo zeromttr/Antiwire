@@ -23,7 +23,7 @@ import {
   persistThemeSnapshot,
   readPersistedThemeSnapshot,
 } from '#lib/models/theme-snapshot.ts';
-import { setNavigator } from '#lib/navigation.ts';
+import { navigate, setNavigator } from '#lib/navigation.ts';
 import { PreviewNotice } from '#lib/preview/PreviewNotice.tsx';
 import { browserPreviewMode } from '#lib/preview/runtime.ts';
 import { useSelector } from '#lib/state/reactive.ts';
@@ -31,6 +31,7 @@ import { client } from '#lib/stores/client.ts';
 import { alertFeed } from '#lib/stores/alert-feed.ts';
 import { connection } from '#lib/stores/connection.ts';
 import { firewallRules } from '#lib/stores/firewall-rules.ts';
+import { signerChanges } from '#lib/stores/signer-changes.ts';
 import { toasts } from '#lib/stores/toasts.ts';
 import { traffic } from '#lib/stores/traffic.ts';
 import { windowActivity } from '#lib/stores/window-activity.ts';
@@ -145,6 +146,15 @@ export function AppShell() {
   useEffect(() => {
     if (!isNative()) return;
     return listen('daemon://stream-closed', connection.lost);
+  }, []);
+
+  // The page that shows the review, which a system notification asks for.
+  useEffect(() => {
+    if (!isNative()) return;
+    return listen('signer-review://open', () => {
+      navigate('/alerts');
+      signerChanges.setReviewing(true);
+    });
   }, []);
 
   useEffect(() => {

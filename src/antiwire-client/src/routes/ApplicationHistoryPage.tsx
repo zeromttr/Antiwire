@@ -5,15 +5,10 @@ import { api } from '#lib/api/daemon.ts';
 import AppAvatar from '#lib/components/ui/AppAvatar.tsx';
 import Button from '#lib/components/ui/Button.tsx';
 import EmptyState from '#lib/components/ui/EmptyState.tsx';
+import SignatureLabel from '#lib/components/ui/SignatureLabel.tsx';
 import Spinner from '#lib/components/ui/Spinner.tsx';
-import Status from '#lib/components/ui/Status.tsx';
-import type { StatusTone } from '#lib/components/ui/status-tone.ts';
 import { m } from '#lib/i18n/messages.ts';
-import type {
-  ApplicationHistory,
-  ApplicationSignature,
-  SignatureStatus,
-} from '#lib/models/application-history.ts';
+import type { ApplicationHistory } from '#lib/models/application-history.ts';
 import { displayText, formatDateTime, formatErrorMessage } from '#lib/utils/index.ts';
 import styles from './ApplicationHistoryPage.module.css';
 
@@ -21,38 +16,6 @@ type Load =
   | { state: 'loading' }
   | { state: 'error'; message: string }
   | { state: 'done'; history: ApplicationHistory };
-
-const STATUS_TONES: Record<SignatureStatus, StatusTone> = {
-  verified: 'ok',
-  expired: 'warn',
-  unsigned: 'idle',
-  ad_hoc: 'idle',
-  invalid: 'bad',
-  untrusted: 'warn',
-  distrusted: 'bad',
-  unknown: 'idle',
-};
-
-function statusLabel(status: SignatureStatus): string {
-  switch (status) {
-    case 'verified':
-      return m.app_history_status_verified();
-    case 'expired':
-      return m.app_history_status_expired();
-    case 'unsigned':
-      return m.app_history_status_unsigned();
-    case 'ad_hoc':
-      return m.app_history_status_ad_hoc();
-    case 'invalid':
-      return m.app_history_status_invalid();
-    case 'untrusted':
-      return m.app_history_status_untrusted();
-    case 'distrusted':
-      return m.app_history_status_distrusted();
-    case 'unknown':
-      return m.app_history_status_unknown();
-  }
-}
 
 function Seen({ label, at }: { label: string; at: number }) {
   return (
@@ -96,22 +59,6 @@ function Period({ firstSeen, lastSeen }: { firstSeen: number; lastSeen: number }
   );
 }
 
-function SignatureHead({ signature }: { signature: ApplicationSignature }) {
-  const { status, signer } = signature;
-  // Only these two vouch for a signer, so only they can lack the name of one.
-  const named = status === 'verified' || status === 'expired';
-  return (
-    <span className={styles.signature}>
-      <Status tone={STATUS_TONES[status]}>{statusLabel(status)}</Status>
-      {signer ? (
-        <span className={styles.signer}>{displayText(signer)}</span>
-      ) : (
-        named && <span className={styles.note}>{m.app_history_signer_unreadable()}</span>
-      )}
-    </span>
-  );
-}
-
 function Signatures({ history }: { history: ApplicationHistory }) {
   if (!history.signatures.length) {
     // Never "not signed": nothing on record means that nothing could be checked.
@@ -129,7 +76,7 @@ function Signatures({ history }: { history: ApplicationHistory }) {
         <Row
           key={index}
           path={signature.appPath}
-          head={<SignatureHead signature={signature} />}
+          head={<SignatureLabel status={signature.status} signer={signature.signer} />}
           side={<Period firstSeen={signature.firstSeen} lastSeen={signature.lastSeen} />}
         />
       ))}

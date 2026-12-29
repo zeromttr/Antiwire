@@ -1,7 +1,6 @@
 import type { AlertDto } from './dto/alerts';
 import type { SettingsDto } from './dto/settings';
 
-/** The alert about a program that is signed by someone else than its application was. */
 const SIGNER_CHANGED = 'APP_SIGNER_CHANGED';
 
 type NotificationSettings = Pick<SettingsDto, 'notifyEveryConnection' | 'notifySignerChange'>;
@@ -18,9 +17,12 @@ export function setNotificationSettings(next: NotificationSettings | null): void
   settings = next ?? NONE;
 }
 
+/** Whether `alert` is about a program that is signed by someone else than its application was. */
+export function isSignerAlert(alert: Pick<AlertDto, 'tag'>): boolean {
+  return alert.tag === SIGNER_CHANGED;
+}
+
 /** Whether `alert` also raises a desktop notification. A change of signer has a setting of its own. */
 export function raisesDesktopNotification(alert: Pick<AlertDto, 'tag'>): boolean {
-  return alert.tag === SIGNER_CHANGED
-    ? settings.notifySignerChange
-    : settings.notifyEveryConnection;
+  return isSignerAlert(alert) ? settings.notifySignerChange : settings.notifyEveryConnection;
 }

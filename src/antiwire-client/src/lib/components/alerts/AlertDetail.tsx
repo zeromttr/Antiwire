@@ -1,4 +1,4 @@
-import { ExternalLink, Trash2 } from 'lucide-react';
+import { ExternalLink, FileKey, Trash2 } from 'lucide-react';
 import { memo, type CSSProperties } from 'react';
 import { useNavigate } from 'react-router';
 import { Button } from '#lib/components/ui/Button.tsx';
@@ -11,8 +11,10 @@ import {
   alertSeverityLabel,
   alertTypeLabel,
   formatAlertTime,
+  isSignerAlert,
   type AlertCategory,
 } from '#lib/models/alerts.ts';
+import { signerChanges } from '#lib/stores/signer-changes.ts';
 import type { NotificationEvent } from '#lib/types/index.ts';
 import { displayText } from '#lib/utils/index.ts';
 import { recordsTimeWindowUrl } from '#lib/utils/records-url.ts';
@@ -80,6 +82,12 @@ export const AlertDetail = memo(function AlertDetail({
       </dl>
 
       <div className={styles.actions}>
+        {isSignerAlert(alert) && (
+          <Button variant="primary" onClick={() => signerChanges.setReviewing(true)}>
+            <FileKey size={14} />
+            {m.signer_review_open()}
+          </Button>
+        )}
         {recordsUrl && (
           <Button
             variant="secondary"

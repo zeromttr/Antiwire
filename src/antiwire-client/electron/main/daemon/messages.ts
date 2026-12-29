@@ -251,6 +251,35 @@ export interface ApplicationHistoryResponse {
   sameName: SameNamedApplication[];
 }
 
+export interface SignerChange {
+  id: number;
+  revision: number;
+  /** `SignerChangeState` by name; a number when the daemon sends one this proto does not know. */
+  state: string | number;
+  appName: string;
+  appPath: string;
+  previousStatus: SignatureStatus;
+  previousSigner: string;
+  previousAcceptedAt: number;
+  previousAcceptedByUser: boolean;
+  foundStatus: SignatureStatus;
+  foundSigner: string;
+  sha256: string;
+  certain: boolean;
+  firstSeen: number;
+  lastSeen: number;
+  allowRulesHere: number;
+  allowRulesOfOthers: number;
+}
+
+export interface SignerDecisionRequest {
+  id: number;
+  revision: number;
+  /** `SignerDecision` by name. */
+  decision: string;
+  giveAllowRules: boolean;
+}
+
 /** `LookupOutcome` by name; a number when the daemon sends a value this proto does not know. */
 export type LookupOutcome = string | number;
 
@@ -530,6 +559,8 @@ export interface UnaryRpcs {
   GetCountryStatistics: [Empty, CountryStatisticsResponse];
   GetApplicationLogSummaries: [ApplicationLogSummaryRequest, ApplicationLogSummaryResponse];
   GetApplicationHistory: [{ appId: number }, ApplicationHistoryResponse];
+  GetSignerChanges: [Empty, { changes: SignerChange[] }];
+  DecideSignerChange: [SignerDecisionRequest, ActionResponse];
   GetActivityBuckets: [ActivityBucketsRequest, { buckets: ActivityBucket[] }];
   DeleteHistory: [
     DeleteHistoryRequest,

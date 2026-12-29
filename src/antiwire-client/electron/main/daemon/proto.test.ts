@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import path from 'node:path';
 import { applicationHistoryToDto } from '../dto/application-history';
+import { DECISIONS, signerChangeToDto } from '../dto/signer-changes';
 import { SETTINGS_FIELDS } from '../dto/settings';
 import { statsToDto } from '../dto/stats';
 import { domainLookupToDto } from '../dto/records';
@@ -96,6 +97,49 @@ describe('proto decoding', () => {
         status: status === 0 ? 'unknown' : statuses[status]!.toLowerCase(),
       })),
     });
+  });
+
+  it('reads a changed signer, and every state the proto has', () => {
+    const change = {
+      id: 5,
+      revision: 2,
+      appName: 'app',
+      appPath: 'C:\\app.exe',
+      previousSigner: 'Example Ltd',
+      previousAcceptedAt: 10,
+      previousAcceptedByUser: true,
+      foundSigner: '',
+      sha256: 'ab',
+      certain: true,
+      firstSeen: 20,
+      lastSeen: 30,
+      allowRulesHere: 1,
+      allowRulesOfOthers: 2,
+    };
+    const states = ['unknown', 'open', 'accepted', 'acknowledged'];
+    const sent = states.map((_, state) => ({
+      ...change,
+      state,
+      previousStatus: 1,
+      foundStatus: 3,
+    }));
+    const { changes } = roundTrip('GetSignerChanges', { changes: sent });
+    expect(changes.map(signerChangeToDto)).toEqual(
+      states.map((state) => ({
+        ...change,
+        state,
+        previousStatus: 'verified',
+        foundStatus: 'unsigned',
+      })),
+    );
+  });
+
+  it('sends each decision on a changed signer by a name the proto has', () => {
+    const { requestSerialize, requestDeserialize } = service.DecideSignerChange as AnyMethod;
+    for (const decision of Object.values(DECISIONS)) {
+      const request = { id: 5, revision: 2, decision, giveAllowRules: true };
+      expect(requestDeserialize(requestSerialize(request))).toEqual(request);
+    }
   });
 
   it('knows every field the settings messages share', () => {

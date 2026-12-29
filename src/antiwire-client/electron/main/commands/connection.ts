@@ -1,4 +1,8 @@
-import { raisesDesktopNotification, setNotificationSettings } from '../alert-notifications';
+import {
+  isSignerAlert,
+  raisesDesktopNotification,
+  setNotificationSettings,
+} from '../alert-notifications';
 import {
   daemon,
   notificationTask,
@@ -10,7 +14,7 @@ import { pumpBatched } from '../daemon/stream-pump';
 import { eventToDto } from '../dto/alerts';
 import { settingsToDto } from '../dto/settings';
 import { showDesktopNotification } from '../notifications';
-import { emitToMain } from '../windows';
+import { emitToMain, showMainWindow } from '../windows';
 import { noArgs, type CommandTable } from './define';
 
 /** Live traffic events counted per tick; beyond this the count stops growing. */
@@ -20,6 +24,12 @@ const MAX_PENDING_TRAFFIC = 500;
  * the newest this many, so it would drop them anyway, and the daemon has saved them all.
  */
 const MAX_PENDING_NOTIFICATIONS = 100;
+
+/** Shows what there is to decide on. Nothing is decided by a click on a notification. */
+function openSignerReview(): void {
+  showMainWindow();
+  emitToMain('signer-review://open', null);
+}
 
 /**
  * Reads the notification stream until it ends. The stream is the
@@ -45,7 +55,11 @@ async function runNotificationStream(signal: AbortSignal): Promise<void> {
       emit: (batch) => {
         emitToMain('daemon-notification', batch);
         for (const dto of batch.filter(raisesDesktopNotification)) {
-          showDesktopNotification(dto.title, dto.body);
+          showDesktopNotification(
+            dto.title,
+            dto.body,
+            isSignerAlert(dto) ? openSignerReview : undefined,
+          );
         }
         // Keep reading with no window: the stream is the heartbeat, and desktop
         // notifications still show.

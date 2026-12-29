@@ -84,25 +84,11 @@
   min-width: 0;
 }
 
-.signature {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 10px;
-}
-
-.signer,
 .path,
 .times dd {
   overflow-wrap: anywhere;
   user-select: text;
   -webkit-user-select: text;
-}
-
-.signer {
-  color: var(--t1);
-  font-size: 13px;
-  font-weight: 500;
 }
 
 .path {

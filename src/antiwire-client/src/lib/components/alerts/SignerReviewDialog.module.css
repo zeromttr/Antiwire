@@ -1,0 +1,149 @@
+.body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.intro {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--t2);
+  font-size: 13px;
+}
+
+.intro p,
+.problem,
+.checking,
+.note {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.checking {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--t2);
+  font-size: 12.5px;
+}
+
+.problem {
+  color: var(--bad);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.note {
+  color: var(--t3);
+  font-size: 12px;
+}
+
+.cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--ln);
+  border-radius: 10px;
+  background: var(--well-soft);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.what {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.what h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--t1);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.path {
+  overflow-wrap: anywhere;
+  color: var(--t2);
+  font-size: 11.5px;
+  line-height: 1.45;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.signers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px 20px;
+  margin: 0;
+}
+
+.signers dt {
+  color: var(--t3);
+  font-size: 11.5px;
+}
+
+.signers dd {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 4px 0 0;
+}
+
+.option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--t2);
+  font-size: 12.5px;
+}
+
+.confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.confirm p {
+  margin: 0;
+  color: var(--t1);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.decided {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.decided h3 {
+  margin: 0;
+  color: var(--t2);
+  font-size: 12.5px;
+  font-weight: 600;
+}

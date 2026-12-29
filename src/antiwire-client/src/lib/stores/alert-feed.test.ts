@@ -2,6 +2,7 @@ import { beforeEach, expect, test } from 'bun:test';
 import type { NotificationEvent } from '#lib/types/index.ts';
 import { AlertFeedStore } from './alert-feed.ts';
 import { FirewallRulesStore } from './firewall-rules.ts';
+import { SignerChangesStore } from './signer-changes.ts';
 import { deferred, foundation, settle, stub, installStoreFixture } from './store-fixture.ts';
 
 installStoreFixture();
@@ -24,9 +25,15 @@ beforeEach(() => {
     support: { applicationRules: true, enforcementWarning },
   }));
   stub('getAlerts', async () => []);
+  stub('getSignerChanges', async () => []);
   daemon = foundation();
   rules = new FirewallRulesStore(daemon.link);
-  feed = new AlertFeedStore(daemon.link, daemon.history, rules);
+  feed = new AlertFeedStore(
+    daemon.link,
+    daemon.history,
+    rules,
+    new SignerChangesStore(daemon.link, rules),
+  );
 });
 
 test('a batch lands newest first, in one update, without the ones already held', () => {
@@ -49,6 +56,15 @@ test('the saved alerts join the ones the stream brought while they were read', a
   feed.add([alert('live', 5)]);
   await answers.answer([alert('old', 1), alert('older', 0)]);
   expect(ids()).toEqual(['live', 'old', 'older']);
+});
+
+test('an alert about a changed signer reads what there is to decide on again', async () => {
+  const reads = stub('getSignerChanges', async () => []);
+  await daemon.connect();
+  feed.add([alert('other', 1, 'NEW_APP')]);
+  expect(reads).toHaveBeenCalledTimes(1);
+  feed.add([alert('signer', 2, 'APP_SIGNER_CHANGED')]);
+  expect(reads).toHaveBeenCalledTimes(2);
 });
 
 test('an enforcement alert reads the state of the firewall again', async () => {

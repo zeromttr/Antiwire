@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { ApplicationHistory } from '../models/application-history';
+import { normalizeSignerChanges } from '../models/signer-changes';
 import { createPreviewBackend } from './backend';
 import { resolvePreviewMode } from './mode';
 
@@ -71,6 +72,19 @@ describe('sample backend', () => {
       }
     }
     expect(() => history(0)).toThrow('Browser preview');
+  });
+
+  test('a changed signer is decided on once', () => {
+    const backend = createPreviewBackend(() => now);
+    const changes = () => normalizeSignerChanges(backend.call('get_signer_changes'));
+    const [first, second] = changes();
+    const decide = (decision: string) =>
+      backend.call('decide_signer_change', { id: first!.id, revision: 1, decision }) as {
+        success: boolean;
+      };
+    expect(decide('trust_signer').success).toBe(true);
+    expect(decide('trust_signer').success).toBe(false);
+    expect(changes().map((change) => change.state)).toEqual(['accepted', second!.state]);
   });
 
   test('mutations update only one session and return detached data', () => {

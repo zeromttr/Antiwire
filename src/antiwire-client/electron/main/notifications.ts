@@ -25,7 +25,14 @@ function createNotification(
 }
 
 /**
- * Shows a native desktop notification with the application icon. On Windows
+ * The notifications that do something when clicked. Their listeners stop working once they are
+ * garbage-collected.
+ */
+const clickable = new Set<Notification>();
+
+/**
+ * Shows a native desktop notification with the application icon, which runs `onClick` when the
+ * user clicks it. On Windows
  * the toast is attributed through the AppUserModelID set in `index.ts`, which
  * the installer's Start Menu shortcut registers.
  *
@@ -33,10 +40,24 @@ function createNotification(
  * `displayText` like the same text in the window: a name must not reorder or hide what
  * the notification says.
  */
-export function showDesktopNotification(title: string, body: string): void {
+export function showDesktopNotification(title: string, body: string, onClick?: () => void): void {
   if (!Notification.isSupported()) return;
   try {
-    createNotification(title, body).show();
+    const notification = createNotification(title, body);
+    if (onClick) {
+      const forget = () => clickable.delete(notification);
+      clickable.add(notification);
+      notification.on('click', () => {
+        forget();
+        onClick();
+      });
+      notification.on('close', ({ reason }) => {
+        // One that Windows moved to the notification center can still be clicked.
+        if (reason !== 'timedOut') forget();
+      });
+      notification.on('failed', forget);
+    }
+    notification.show();
   } catch (error) {
     console.warn('[antiwire] desktop notification failed', title, error);
   }
