@@ -639,7 +639,7 @@ mod tests {
 
     #[test]
     fn recomputing_verdicts_follows_a_raised_then_lowered_threshold() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = antiwire_store::test_support::tempdir().expect("tempdir");
         let store = antiwire_store::Store::open(dir.path().join("antiwire.libsql")).expect("open");
         let edge = classified("edge.example", 0.82, "block");
         let solid = classified("solid.example", 0.95, "block");

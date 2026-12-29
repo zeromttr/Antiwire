@@ -6,27 +6,12 @@ use crate::models::{Alert, NewAlert, format_timestamp};
 use crate::store::get_timestamp;
 
 impl crate::store::Store {
-    /// Stores one notification and returns its database id.
-    pub fn insert_alert(&self, alert: &NewAlert) -> Result<i64> {
-        self.db.execute_insert(
-            "INSERT INTO alerts (alert_type, title, message, timestamp, severity)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![
-                alert.alert_type,
-                alert.title,
-                alert.message,
-                format_timestamp(alert.timestamp),
-                alert.severity,
-            ],
-        )
-    }
-
     /// Inserts `alerts` in one transaction and returns their ids, in order.
     pub fn insert_alerts(&self, alerts: &[NewAlert]) -> Result<Vec<i64>> {
         if alerts.is_empty() {
             return Ok(Vec::new());
         }
-        self.db.transaction_with(|tx| {
+        self.db.transaction(|tx| {
             let mut insert = tx.prepare_cached(
                 "INSERT INTO alerts (alert_type, title, message, timestamp, severity)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -48,15 +33,15 @@ impl crate::store::Store {
     }
 
     /// Returns at most 10000 saved alerts with the newest event first.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn list_alerts(&self) -> Result<Vec<Alert>> {
         self.list_recent_alerts(10_000)
     }
 
     /// Returns at most `limit` saved alerts with the newest event first.
     ///
-    /// The dashboard only ever renders the latest rows, so callers should prefer
-    /// this over [`Self::list_alerts`] on an alerts table that grows for the
-    /// lifetime of the daemon.
+    /// The dashboard only ever renders the latest rows, while the alerts table
+    /// grows for as long as retention keeps them.
     pub fn list_recent_alerts(&self, limit: usize) -> Result<Vec<Alert>> {
         let limit = i64::try_from(limit.min(10_000)).unwrap_or(10_000);
         self.db.query_map(

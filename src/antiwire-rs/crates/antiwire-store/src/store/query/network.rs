@@ -140,7 +140,7 @@ impl Store {
     /// that range; the delete and insert commit together, so a failed insert
     /// keeps the original.
     pub fn save_scan_range(&self, range: &NetworkScanRange) -> Result<i32> {
-        self.db.transaction_with(|tx| {
+        self.db.transaction(|tx| {
             if range.id > 0 {
                 tx.execute(
                     "DELETE FROM network_scan_ranges WHERE id = ?1",
@@ -189,7 +189,7 @@ impl Store {
     /// [`StoreError::WatchAlreadyExists`] when another watch has the same
     /// IPv4 address or MAC address.
     pub fn save_device_watch(&self, watch: &NetworkDeviceWatch) -> Result<i32> {
-        self.db.transaction_with(|tx| {
+        self.db.transaction(|tx| {
             let duplicate = tx
                 .query_row(
                     "SELECT 1 FROM network_device_watches
@@ -217,7 +217,7 @@ impl Store {
     /// Inserts a network device watch and returns its id.
     #[cfg(any(test, feature = "test-support"))]
     pub fn insert_device_watch(&self, watch: &NetworkDeviceWatch) -> Result<i32> {
-        self.db.transaction_with(|tx| insert_watch(tx, watch))
+        self.db.transaction(|tx| insert_watch(tx, watch))
     }
 
     /// Records the result of one scheduled device presence check.

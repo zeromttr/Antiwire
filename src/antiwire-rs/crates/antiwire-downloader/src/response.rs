@@ -74,3 +74,53 @@ pub(crate) async fn fetch_limited_bytes(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use antiwire_http::test_support::serve_once;
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+    use crate::DownloadClient;
+
+    /// Each chunk arrives within the idle timeout, and all of them together take longer.
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_resets_on_progress() {
+        const LINE: &[u8] = b"0.0.0.0 a.example.com\n";
+        const LINES: usize = 3;
+        // A paused clock jumps to the next timeout while a line is still on its way
+        // through the socket, but not while a blocking task runs. This one runs until the
+        // test ends, so time passes only with `advance`.
+        let (_running, test_ended) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || test_ended.recv());
+        let (send_line, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let addr = serve_once(move |mut socket| async move {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                LINE.len() * LINES
+            );
+            socket.write_all(header.as_bytes()).await.expect("header");
+            while let Some(()) = requests.recv().await {
+                socket.write_all(LINE).await.expect("line");
+            }
+        })
+        .await;
+        let config = DownloadConfig {
+            max_bytes: 1024,
+            idle_timeout: Duration::from_millis(250),
+        };
+        let client = DownloadClient::for_local_tests();
+        let request = client.inner.get(&format!("http://{addr}/")).expect("url");
+        let response = send(request, &config).await.expect("response");
+        let mut body = LimitedBody::new(response, &config, config.max_bytes);
+
+        for _ in 0..LINES {
+            let (chunk, ()) = tokio::join!(body.next(), async {
+                tokio::time::advance(Duration::from_millis(150)).await;
+                send_line.send(()).expect("the server is running");
+            });
+            assert_eq!(chunk.expect("no timeout").as_deref(), Some(LINE));
+        }
+        assert_eq!(body.next().await.expect("no timeout"), None);
+    }
+}
