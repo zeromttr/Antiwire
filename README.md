@@ -59,6 +59,14 @@ settings. The system resolver itself and Antiwire are let through, and Windows r
 by itself if Antiwire stops unexpectedly. With neither WinDivert nor the block, such queries
 reach the resolver they were sent to, unfiltered.
 
+The DNS-over-HTTPS block covers known resolver addresses on TCP and UDP port 443,
+including the selected provider. User-created rules still apply to the daemon.
+Windows exempts the daemon executable by path. Linux with nftables requires both
+a root-owned socket and the resolver's socket mark. A network capability that lets
+a non-root program set a mark is insufficient on its own. The iptables fallback
+and macOS exempt all root-owned sockets. Existing macOS connections tracked by
+PF can continue until their state expires.
+
 The iptables fallback is for a Linux system without `nft`. Its firewall rules cover IPv4 only:
 a rule on an IPv6 address is refused there, and the blocks Antiwire builds itself, on public
 DNS-over-HTTPS resolvers and on countries, leave their IPv6 addresses out and say so in the log.

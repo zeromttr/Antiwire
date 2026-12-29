@@ -37,8 +37,8 @@ pub enum EnforcementOp {
         rule_id: i32,
         ip: String,
     },
-    /// Blocks outbound TCP and UDP to public `DoH` resolvers for every process,
-    /// replacing any previous `DoH` block.
+    /// Blocks outbound TCP and UDP to public `DoH` resolvers for every process
+    /// but the daemon, replacing any previous `DoH` block.
     AddDohBlock {
         doh_ips: Vec<String>,
         port: u16,

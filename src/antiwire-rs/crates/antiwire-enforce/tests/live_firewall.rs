@@ -87,6 +87,82 @@ fn live_doh_block_rules() {
     client.stop().expect("stop");
 }
 
+/// A documentation address, which nothing answers at.
+#[cfg(windows)]
+fn test_host() -> String {
+    "203.0.113.97".to_owned()
+}
+
+/// This machine's own address, where a test can listen. It is not loopback, which an IP
+/// rule never covers.
+#[cfg(unix)]
+fn test_host() -> String {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind");
+    // Connecting a UDP socket sends nothing. It picks the address to send from.
+    socket.connect("203.0.113.97:443").expect("route");
+    socket.local_addr().expect("address").ip().to_string()
+}
+
+/// Whether the firewall keeps the daemon's own connection from `host`. Windows fails a TCP
+/// connection it blocks, but drops a blocked datagram and reports it sent.
+#[cfg(windows)]
+fn daemon_is_kept_from(host: &str) -> bool {
+    let address = std::net::SocketAddr::new(host.parse().expect("address"), 443);
+    let error = std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1))
+        .expect_err("nothing listens on a documentation address");
+    error.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// Whether the firewall keeps the daemon's own datagram from arriving at `host`. macOS
+/// drops a blocked one and reports it sent, so only its arrival tells.
+#[cfg(unix)]
+fn daemon_is_kept_from(host: &str) -> bool {
+    let server = std::net::UdpSocket::bind((host, 443)).expect("listen");
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .expect("timeout");
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind");
+    #[cfg(target_os = "linux")]
+    netmetrics::dns_divert::exempt_socket(&socket).expect("mark");
+    let sent = socket.send_to(b"x", (host, 443));
+    let received = server.recv(&mut [0]);
+    println!("sent {sent:?}, received {received:?}");
+    received.is_err()
+}
+
+/// The resolver has to reach the servers the block keeps other programs from.
+/// A rule of the user's own exempts nobody.
+#[test]
+#[ignore = "requires administrator or root and native firewall access"]
+fn live_doh_block_leaves_the_daemon_alone() {
+    let host = test_host();
+    let (_data_dir, client) = started_client();
+    client
+        .apply(EnforcementOp::AddDohBlock {
+            doh_ips: vec![host.clone()],
+            port: 443,
+        })
+        .expect("doh block");
+    assert!(
+        !daemon_is_kept_from(&host),
+        "the DoH block stops the daemon"
+    );
+
+    client
+        .apply(EnforcementOp::AddIpRule {
+            rule_id: 1,
+            ip: host.clone(),
+            verdict: Verdict::Block,
+            direction: RuleDirection::Outbound,
+        })
+        .expect("ip rule");
+    assert!(
+        daemon_is_kept_from(&host),
+        "the user's rule spares the daemon"
+    );
+    client.stop().expect("stop");
+}
+
 /// Installs a country block that must split, so the resulting native rules can
 /// be inspected in the Windows firewall UI.
 #[test]

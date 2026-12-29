@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
-use firew_core::{Action, Direction, Error, ErrorKind, PortRange, Protocol, Rule, RuleKey};
+use firew_core::{
+    Action, Direction, Error, ErrorKind, Exemption, PortRange, Protocol, Rule, RuleKey,
+};
 use ipnet::IpNet;
 
 use crate::marker::ManagedMarker;
@@ -64,6 +66,8 @@ pub trait NativeRow {
     fn remote_port(&self) -> Option<PortRange>;
     /// The local port range this row matches.
     fn local_port(&self) -> Option<PortRange>;
+    /// Whose traffic the row leaves alone.
+    fn exemption(&self) -> Option<&Exemption>;
     /// The named address set this row matches remote addresses against, when
     /// it uses one instead of a direct address.
     fn remote_set(&self) -> Option<&str>;
@@ -71,8 +75,9 @@ pub trait NativeRow {
 
 /// Implements [`NativeRow`] for a struct with the fields `marker`, `action`,
 /// `direction`, `protocol`, `remote_address`, `local_address`, `remote_port`,
-/// and `local_port`, of the types the trait returns, plus the named
-/// `Option<String>` field holding the row's remote address set.
+/// `local_port`, and `exemption`, of the types the trait returns (`exemption`
+/// owned), plus the named `Option<String>` field holding the row's remote
+/// address set.
 #[macro_export]
 macro_rules! impl_native_row {
     ($row:ty, remote_set = $set:ident) => {
@@ -103,6 +108,9 @@ macro_rules! impl_native_row {
             }
             fn local_port(&self) -> ::core::option::Option<$crate::__private::PortRange> {
                 self.local_port
+            }
+            fn exemption(&self) -> ::core::option::Option<&$crate::__private::Exemption> {
+                self.exemption.as_ref()
             }
         }
     };
@@ -142,12 +150,13 @@ pub fn rebuild_rule<R: NativeRow>(
         ));
     };
     let first = &rows[0];
-    if rows
-        .iter()
-        .any(|row| row.action() != first.action() || row.protocol() != first.protocol())
-    {
+    if rows.iter().any(|row| {
+        row.action() != first.action()
+            || row.protocol() != first.protocol()
+            || row.exemption() != first.exemption()
+    }) {
         return Err(corrupt(
-            "native rule parts disagree on action or protocol".to_owned(),
+            "native rule parts disagree on action, protocol, or exemption".to_owned(),
         ));
     }
     let Some(direction) = merged_direction(rows.iter().map(NativeRow::direction)) else {
@@ -179,6 +188,9 @@ pub fn rebuild_rule<R: NativeRow>(
 
     let mut builder =
         Rule::builder(key.as_str(), first.action(), direction).protocol(first.protocol());
+    if let Some(exemption) = first.exemption() {
+        builder = builder.exempt(exemption.clone());
+    }
     match remote_set(rows)? {
         Some(entries) if entries.is_empty() => {
             return Err(corrupt(
@@ -258,6 +270,7 @@ mod tests {
         local_address: Option<IpNet>,
         remote_port: Option<PortRange>,
         local_port: Option<PortRange>,
+        exemption: Option<Exemption>,
         remote_set: Option<String>,
     }
 
@@ -273,6 +286,7 @@ mod tests {
             local_address: None,
             remote_port: PortRange::single(remote_port).ok(),
             local_port: None,
+            exemption: None,
             remote_set: None,
         }
     }
@@ -307,6 +321,20 @@ mod tests {
         ];
         let error = rebuild(&mut rows).expect_err("duplicate combination");
         assert_eq!(error.kind(), ErrorKind::CorruptNativeState);
+    }
+
+    #[test]
+    fn rebuild_rule_takes_an_exemption_only_when_every_part_has_it() {
+        let exempting = |part: u16, remote: &str| Row {
+            exemption: Some(Exemption::UnixUser(0)),
+            ..row(part, 2, remote, 443)
+        };
+        let mut rows = [exempting(0, "192.0.2.1/32"), exempting(1, "192.0.2.2/32")];
+        let rule = rebuild(&mut rows).expect("complete");
+        assert_eq!(rule.exemption(), Some(&Exemption::UnixUser(0)));
+
+        let mut rows = [exempting(0, "192.0.2.1/32"), row(1, 2, "192.0.2.2/32", 443)];
+        assert!(rebuild(&mut rows).is_err());
     }
 
     #[test]

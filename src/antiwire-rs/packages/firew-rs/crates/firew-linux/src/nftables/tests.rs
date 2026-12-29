@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use firew_core::{Action, Direction, ErrorKind, PortRange, Protocol, Rule, RuleKey};
+use firew_core::{Action, Direction, ErrorKind, Exemption, PortRange, Protocol, Rule, RuleKey};
 use firew_sys::{Backend, BackendConfig, DriftTracker};
 use ipnet::IpNet;
 use nftables::expr::{Expression, MetaKey, NamedExpression};
@@ -375,6 +375,48 @@ fn a_negated_address_match_is_not_read_as_a_positive_one() {
         "`daddr != X` blocks everything but X; it is not the rule that blocks X"
     );
     assert!(backend.orphan_handles.contains_key(&key));
+}
+
+#[test]
+fn an_exempt_mark_is_left_alone_and_reads_back() {
+    let mut backend = test_backend();
+    let rule = |exemption| {
+        Rule::builder("exempt", Action::Block, Direction::Outbound)
+            .protocol(Protocol::Tcp)
+            .remote_address("203.0.113.5/32".parse::<IpNet>().expect("net"))
+            .remote_port(PortRange::single(443).expect("port"))
+            .exempt(exemption)
+            .build()
+            .expect("rule")
+    };
+    let marked = rule(Exemption::SocketMark(0x2035));
+    let rows = backend.build_cartesian_rules(&marked).expect("rows");
+    let json = serde_json::to_value(&rows[0]).expect("serialize");
+    let statements = json["expr"].as_array().expect("statements");
+    assert_eq!(
+        statements[statements.len() - 2],
+        serde_json::json!({
+            "match": {"left": {"socket": {"key": "mark"}}, "right": 0x2035, "op": "!="}
+        })
+    );
+    backend.apply_reconstructed_ruleset(&listing(Vec::new(), rows.clone()));
+    let key = marked.logical_key();
+    assert_eq!(backend.rules.get(key).expect("read back").rule, marked);
+
+    // `mark X` instead of `mark != X` applies to nothing but the exempt sockets.
+    let mut inverted = rows;
+    for stmt in inverted[0].expr.to_mut() {
+        if let Statement::Match(m) = stmt {
+            m.op = nftables::stmt::Operator::EQ;
+        }
+    }
+    backend.apply_reconstructed_ruleset(&listing(Vec::new(), inverted));
+    assert!(!backend.rules.contains_key(key));
+
+    let owner = rule(Exemption::UnixUser(0));
+    let rows = backend.build_cartesian_rules(&owner).expect("owner rows");
+    backend.apply_reconstructed_ruleset(&listing(Vec::new(), rows));
+    assert_eq!(backend.rules.get(key).expect("owner").rule, owner);
 }
 
 #[test]

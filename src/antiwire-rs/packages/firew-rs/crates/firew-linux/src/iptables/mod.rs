@@ -444,7 +444,7 @@ impl Backend for IptablesBackend {
 
     fn validate_rule(&self, rule: &Rule) -> Result<(), Error> {
         firew_sys::validate_native_rule(self, "iptables", rule)?;
-        firew_sys::reject_application_matchers("iptables", "iptables", rule)?;
+        crate::reject_unsupported_matchers("iptables", rule, false)?;
         if rule
             .remote_addresses()
             .iter()

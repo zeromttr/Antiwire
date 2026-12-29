@@ -269,11 +269,7 @@ mod tests {
         let settings = antiwire_store::DaemonSetting::default();
         let config = dns_config_from_settings(&settings);
         assert_eq!(config.protocol, DnsProtocol::Https);
-        let dialled = crate::upstream::dialled_addresses(config.protocol, &config.upstreams);
-        assert!(
-            dialled.contains(&"1.1.1.1".parse().expect("ip")),
-            "{dialled:?}"
-        );
+        assert_eq!(config.upstreams, ["https://cloudflare-dns.com/dns-query"]);
     }
 
     #[test]
@@ -284,12 +280,13 @@ mod tests {
         };
         let config = dns_config_from_settings(&settings);
         assert_eq!(config.protocol, DnsProtocol::Tls);
-        let dialled = crate::upstream::dialled_addresses(config.protocol, &config.upstreams);
-        assert!(
-            dialled.contains(&"1.1.1.1".parse().expect("ip")),
-            "{dialled:?}"
+        assert_eq!(
+            config.upstreams,
+            [
+                "cloudflare-dns.com:853",
+                "https://cloudflare-dns.com/dns-query"
+            ]
         );
-        assert!(config.upstreams[0].ends_with(":853"));
     }
 
     #[test]

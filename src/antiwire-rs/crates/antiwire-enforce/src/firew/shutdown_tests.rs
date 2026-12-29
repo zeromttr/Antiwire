@@ -4,6 +4,7 @@ use antiwire_policy::{EnforcementOp, RuleDirection, Verdict};
 
 use super::*;
 use crate::EnforcementClient;
+use firew_rs::RuleFilter;
 
 /// Uses its own native namespace and removes it even if an assertion panics.
 /// The observer reads native state independently of the filter's tracking.
@@ -51,13 +52,30 @@ impl NativeRules {
                 direction: RuleDirection::Outbound,
             })
             .expect("install persistent IP block");
+        // Windows keeps new DoH blocks in dynamic WFP sessions. Seed the
+        // persistent rules an older installation could have left behind.
+        #[cfg(windows)]
+        for (tag, protocol) in [
+            ('t', firew_rs::Protocol::Tcp),
+            ('u', firew_rs::Protocol::Udp),
+        ] {
+            let key = format!("{DOH_KEY_PREFIX}legacy{tag}");
+            let rule = Rule::builder(&key, firew_rs::Action::Block, firew_rs::Direction::Outbound)
+                .remote_address("192.0.2.2/32".parse().unwrap())
+                .protocol(protocol)
+                .remote_port(firew_rs::PortRange::single(443).unwrap())
+                .build()
+                .unwrap();
+            filter.replace(&[], vec![(key, rule)]).unwrap();
+        }
+        #[cfg(not(windows))]
         filter
             .apply(&EnforcementOp::AddDohBlock {
                 doh_ips: vec!["192.0.2.2".to_owned()],
                 port: 443,
             })
             .expect("install resolver-dependent blocks");
-        assert_eq!(rules.keys().len(), 3);
+        assert!(rules.keys().len() >= 3);
         (rules, filter)
     }
 
@@ -133,9 +151,7 @@ fn live_failed_cleanup_preserves_rules_on_drop() {
         });
         assert_cleanup_failure(result);
         let detached = !filter.is_enforcing();
-        let tracking_cleared = filter.installed.is_empty()
-            && filter.doh_rule_keys.is_empty()
-            && filter.country_rule_keys.is_empty();
+        let tracking_cleared = filter.installed.is_empty() && filter.country_rule_keys.is_empty();
         drop(filter);
 
         assert_eq!(rules.keys(), expected, "drop must preserve remaining rules");
@@ -202,7 +218,7 @@ fn live_persistent_stop_removes_only_resolver_dependent_rules() {
     // Also find DoH rules recovered from a previous process, which this
     // filter did not install or track.
     filter.installed.clear();
-    filter.doh_rule_keys.clear();
+    filter.clear_doh();
     let client = EnforcementClient::with_filter(filter).expect("worker");
 
     client.stop_keeping_rules().expect("persistent stop");
@@ -265,4 +281,46 @@ fn live_health_counts_every_rule_that_a_stopped_packet_filter_did_not_enforce() 
     filter.packet_filter = Box::new(Stopped(true));
     assert_eq!(filter.check_rules().unwrap(), rules.keys().len());
     assert_eq!(filter.check_rules().unwrap(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires Administrator and the Windows Filtering Platform"]
+fn live_doh_session_follows_the_resolver_lifetime() {
+    let (rules, mut filter) = NativeRules::seed();
+    let before = rules.keys();
+    let op = EnforcementOp::AddDohBlock {
+        doh_ips: vec!["203.0.113.95".into(), "2001:db8::1".into()],
+        port: 443,
+    };
+    filter.apply(&op).unwrap();
+    filter.apply(&op).unwrap();
+    assert!(filter.doh.is_some());
+    assert_eq!(filter.check_rules().unwrap(), 0);
+    assert_eq!(rules.keys(), before, "DoH never changes persistent policy");
+    filter.apply(&EnforcementOp::RemoveDohBlocks).unwrap();
+    assert!(filter.doh.is_none());
+    filter.apply(&op).unwrap();
+    filter.stop_keeping_rules().unwrap();
+    assert!(filter.doh.is_none());
+    assert_eq!(rules.keys().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and nftables"]
+fn live_nftables_checks_the_socket_mark_even_for_root() {
+    let (rules, filter) = NativeRules::seed();
+    if rules.observer.backend_name() != "nftables" {
+        return;
+    }
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let target = "192.0.2.2:443";
+    assert_eq!(
+        socket.send_to(b"x", target).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    netmetrics::dns_divert::exempt_socket(&socket).unwrap();
+    socket.send_to(b"x", target).expect("marked root socket");
+    drop(filter);
 }

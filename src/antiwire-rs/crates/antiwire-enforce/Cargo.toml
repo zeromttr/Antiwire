@@ -21,8 +21,16 @@ ipnet = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
+# For the mark on the resolver's sockets.
+[target.'cfg(target_os = "linux")'.dependencies]
+netmetrics = { workspace = true }
+
 # For the pf reference it holds.
 [target.'cfg(target_os = "macos")'.dependencies]
+netmetrics = { workspace = true }
+
+# Dynamic WFP DNS filters.
+[target.'cfg(windows)'.dependencies]
 netmetrics = { workspace = true }
 
 [dev-dependencies]

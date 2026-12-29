@@ -202,7 +202,7 @@ impl Backend for MacOsBackend {
         if matches!(rule.protocol(), Protocol::Other(_)) {
             return unsupported(rule, "custom protocol numbers");
         }
-        Ok(())
+        crate::pf_table::validate_exemption(rule)
     }
 
     fn add_rule(&mut self, rule: &Rule) -> Result<NativeRuleRef, Error> {
@@ -379,7 +379,7 @@ mod tests {
             transaction_snapshot: None,
         };
         backend.transaction_snapshot = Some(backend.snapshot());
-        assert!(backend.list_rules(&RuleFilter::new()).unwrap().is_empty());
+        assert_eq!(backend.list_rules(&RuleFilter::new()).unwrap(), Vec::new());
         backend.commit_transaction().unwrap();
         assert!(backend.transaction_snapshot.is_none());
 

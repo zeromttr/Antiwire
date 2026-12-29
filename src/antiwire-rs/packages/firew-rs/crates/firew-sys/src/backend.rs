@@ -1,6 +1,6 @@
 //! Platform backend trait.
 
-use firew_core::{AddressSetMode, Error, ErrorKind, Rule, RuleKey};
+use firew_core::{AddressSetMode, Error, ErrorKind, Exemption, Rule, RuleKey};
 
 use crate::config::BackendConfig;
 use crate::filter::RuleFilter;
@@ -193,6 +193,29 @@ pub fn reject_application_matchers(
         return Err(unsupported_matcher(display, platform, rule, "package SID"));
     }
     Ok(())
+}
+
+/// Rejects an exemption the backend cannot express: any that `expressible`
+/// does not accept.
+///
+/// # Errors
+///
+/// [`ErrorKind::UnsupportedMatcher`] when `rule` has one.
+pub fn reject_exemptions_other_than(
+    display: &str,
+    platform: &str,
+    rule: &Rule,
+    expressible: impl FnOnce(&Exemption) -> bool,
+) -> Result<(), Error> {
+    match rule.exemption() {
+        Some(exemption) if !expressible(exemption) => Err(unsupported_matcher(
+            display,
+            platform,
+            rule,
+            &format!("the exemption {exemption:?}"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Native firewall backend contract.

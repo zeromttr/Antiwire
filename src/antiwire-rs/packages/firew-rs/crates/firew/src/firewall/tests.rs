@@ -535,6 +535,30 @@ fn removing_a_damaged_rule_deletes_its_remaining_rows() {
 }
 
 #[test]
+fn prefix_cleanup_includes_damaged_rules_and_preserves_other_keys() {
+    let (backend, control) = ScriptedBackend::new(false);
+    let mut firewall = firewall(backend, false);
+    let kept = rule("keep", 1, Action::Block);
+    firewall.add_rule(kept.clone()).unwrap();
+    for (key, host) in [("dns-one", 2), ("dns-two", 3), ("other", 4)] {
+        firewall.add_rule(rule(key, host, Action::Block)).unwrap();
+    }
+    control.damage("dns-two");
+    control.damage("other");
+    let prefix = RuleKey::try_from("dns-").unwrap();
+    let ids = firewall.rule_ids_with_prefix(&prefix).unwrap();
+    assert_eq!(ids.len(), 2);
+    for id in ids {
+        firewall.remove_rule(&id).unwrap();
+    }
+    assert_eq!(control.rules(), vec![kept]);
+    assert_eq!(
+        control.fragments(),
+        vec![RuleKey::try_from("other").unwrap()]
+    );
+}
+
+#[test]
 fn reconcile_removes_damaged_undesired_rules_and_reinstalls_desired_ones() {
     let (backend, control) = ScriptedBackend::new(false);
     let mut firewall = firewall(backend, false);

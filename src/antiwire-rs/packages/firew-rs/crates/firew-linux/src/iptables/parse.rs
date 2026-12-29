@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use firew_core::{Action, Direction, Error, ErrorKind, PortRange, Protocol, RuleKey};
+use firew_core::{Action, Direction, Error, ErrorKind, Exemption, PortRange, Protocol, RuleKey};
 use firew_sys::{ManagedMarker, ManagedNamespace};
 
 use super::{BrokenIptablesRecord, IptablesRecord};
@@ -27,6 +27,7 @@ pub(super) struct ParsedRow {
     pub(super) local_address: Option<ipnet::IpNet>,
     pub(super) remote_port: Option<PortRange>,
     pub(super) local_port: Option<PortRange>,
+    pub(super) exemption: Option<Exemption>,
     pub(super) remote_set: Option<String>,
 }
 
@@ -38,6 +39,7 @@ struct ParsedMatchers {
     destination_address: Option<ipnet::IpNet>,
     source_port: Option<PortRange>,
     destination_port: Option<PortRange>,
+    exemption: Option<Exemption>,
     action: Option<Action>,
     remote_set: Option<String>,
     /// The `src` or `dst` flag after the set name: which packet address the
@@ -61,6 +63,7 @@ fn parse_spec_tokens(tokens: &[&str], key: &RuleKey) -> Result<ParsedMatchers, E
     let mut destination_address = None;
     let mut source_port = None;
     let mut destination_port = None;
+    let mut exemption = None;
     let mut action = None;
     let mut remote_set = None;
     let mut remote_set_selector = None;
@@ -91,6 +94,19 @@ fn parse_spec_tokens(tokens: &[&str], key: &RuleKey) -> Result<ParsedMatchers, E
                 remote_set_selector = tokens.get(index + 2).map(|flag| (*flag).to_owned());
                 step = 3;
             }
+            // iptables-extensions(8), owner. An uninverted or duplicate
+            // match changes the rule, as does a range in place of one UID.
+            "-m" if value == Some("owner")
+                && exemption.is_none()
+                && tokens.get(index + 2..index + 4) == Some(&["!", "--uid-owner"][..]) =>
+            {
+                let raw = tokens.get(index + 4).copied().unwrap_or_default();
+                let uid = raw
+                    .parse()
+                    .map_err(|source| native_parse_error(key, "owner UID", source))?;
+                exemption = Some(Exemption::UnixUser(uid));
+                step = 5;
+            }
             "--comment" => {}
             "--reject-with" if matches!(value, Some("icmp-port-unreachable")) => {}
             unknown => {
@@ -110,6 +126,7 @@ fn parse_spec_tokens(tokens: &[&str], key: &RuleKey) -> Result<ParsedMatchers, E
         destination_address,
         source_port,
         destination_port,
+        exemption,
         action,
         remote_set,
         remote_set_selector,
@@ -158,6 +175,7 @@ pub(super) fn parse_native_row(
         destination_address,
         source_port,
         destination_port,
+        exemption,
         action,
         remote_set,
         remote_set_selector,
@@ -218,6 +236,7 @@ pub(super) fn parse_native_row(
         local_address,
         remote_port,
         local_port,
+        exemption,
         remote_set,
     })
 }

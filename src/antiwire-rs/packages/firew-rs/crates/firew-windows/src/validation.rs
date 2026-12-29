@@ -31,6 +31,17 @@ pub(crate) fn validate_application_path(backend: &str, rule: &Rule) -> Result<()
     Ok(())
 }
 
+/// Windows account lists cannot express an exact sender exclusion.
+///
+/// `display` and `platform` are as for [`refuse_reject`].
+pub(crate) fn refuse_foreign_exemption(
+    display: &str,
+    platform: &str,
+    rule: &Rule,
+) -> Result<(), Error> {
+    firew_sys::reject_exemptions_other_than(display, platform, rule, |_| false)
+}
+
 /// Rejects `Action::Reject`: neither Windows API can answer with a reset or an
 /// ICMP error, only allow or block.
 ///

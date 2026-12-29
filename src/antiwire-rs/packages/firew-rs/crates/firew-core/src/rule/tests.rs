@@ -295,3 +295,52 @@ fn rejects_incompatible_address_families_and_counts_same_family_pairs() {
     // (1 v4 * 1 v4) + (1 v6 * 1 v6) = 2 pairs, not 4.
     assert_eq!(dual_stack.native_expansion().expect("expansion"), 2);
 }
+
+fn exempting(direction: Direction, exemption: Exemption) -> Result<Rule, Error> {
+    Rule::builder("exempt", Action::Block, direction)
+        .remote_address("192.0.2.1/32".parse().expect("net"))
+        .exempt(exemption)
+        .build()
+}
+
+#[test]
+fn an_exemption_is_part_of_what_the_rule_matches() {
+    let rule = exempting(Direction::Outbound, Exemption::UnixUser(0)).expect("rule");
+    assert_eq!(rule.exemption(), Some(&Exemption::UnixUser(0)));
+    assert_eq!(rule.to_builder().build().expect("copy"), rule);
+
+    let other = exempting(Direction::Outbound, Exemption::UnixUser(501)).expect("rule");
+    assert_ne!(rule, other);
+    let json = serde_json::to_string(&rule).expect("serialize");
+    assert_eq!(serde_json::from_str::<Rule>(&json).expect("read"), rule);
+}
+
+/// The Windows Filtering Platform backend keeps this payload in the filter it
+/// installs, and has to recognise one an earlier version wrote.
+#[test]
+fn a_rule_without_an_exemption_keeps_its_payload() {
+    let rule = Rule::builder("plain", Action::Block, Direction::Outbound)
+        .remote_address("192.0.2.1/32".parse().expect("net"))
+        .build()
+        .expect("rule");
+    let json = serde_json::to_string(&rule).expect("serialize");
+    assert!(!json.contains("exemption"), "{json}");
+    assert_eq!(serde_json::from_str::<Rule>(&json).expect("read"), rule);
+}
+
+#[test]
+fn an_exemption_names_a_local_sender_that_can_exist() {
+    assert!(exempting(Direction::Outbound, Exemption::SocketMark(1)).is_ok());
+
+    for direction in [Direction::Inbound, Direction::Both] {
+        assert!(exempting(direction, Exemption::UnixUser(0)).is_err());
+    }
+    assert!(exempting(Direction::Outbound, Exemption::SocketMark(0)).is_err());
+    let nothing_matched = Rule::builder("exempt", Action::Block, Direction::Outbound)
+        .exempt(Exemption::UnixUser(0))
+        .build();
+    assert!(
+        nothing_matched.is_err(),
+        "an exemption alone matches nothing"
+    );
+}

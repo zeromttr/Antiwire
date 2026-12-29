@@ -47,6 +47,7 @@ fn the_plan_refuses_each_family_protocol_and_port_and_spares_each_exempt_program
             for port in [53, 853] {
                 let block = FilterSpec {
                     family,
+                    remote: None,
                     protocol,
                     port,
                     permitted_app: None,
@@ -68,6 +69,27 @@ fn the_plan_refuses_each_family_protocol_and_port_and_spares_each_exempt_program
     // built that way; this only shows the blocks do not depend on the permits.
     let blocks: Vec<FilterSpec<'_>> = blocks.into_iter().copied().collect();
     assert_eq!(filter_plan(&[]), blocks);
+}
+
+#[test]
+fn doh_is_scoped_to_each_endpoint_and_only_this_application() {
+    let addresses = [NOWHERE, RESOLVERS_V6[0]];
+    let app = current_app().expect("this program");
+    let plan = doh_plan(&addresses, 443, &app);
+    assert_eq!(plan.len(), 8);
+    for (remote, family) in addresses.into_iter().zip([Family::V4, Family::V6]) {
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            for permitted_app in [Some(app.as_slice()), None] {
+                assert!(plan.contains(&FilterSpec {
+                    remote: Some(remote),
+                    family,
+                    protocol,
+                    port: 443,
+                    permitted_app
+                }));
+            }
+        }
+    }
 }
 
 #[test]
@@ -94,7 +116,7 @@ fn windows_names_this_program_and_the_service_host() {
 fn a_session_writes_nothing_without_administrator_and_knows_no_stray_filter() {
     let engine = wfp::Engine::open().expect("open a session");
     match engine.add(&[]) {
-        Ok(filters) => assert!(filters.is_empty()),
+        Ok(filters) => assert_eq!(filters, [] as [u64; 0]),
         Err(error) => assert!(error.contains("failed with status"), "{error}"),
     }
     assert!(engine.filter_is_there(u64::MAX).is_err());
@@ -236,4 +258,34 @@ fn live_block_refuses_another_programs_dns_and_spares_this_one() {
     assert_eq!(after, before, "the block outlived its owner");
 
     let _ = std::fs::remove_file(&copy);
+}
+
+/// Use the same destination and account for both checks. The only change is which
+/// executable WFP identifies as the resolver. No public resolver is touched.
+#[test]
+#[ignore = "requires Administrator and the Windows Filtering Platform"]
+fn live_doh_exempts_only_the_named_program() {
+    let addresses = vec![NOWHERE, "2001:db8::1".parse().unwrap()];
+    assert_ne!(tcp_outcome(NOWHERE, 443), REFUSED);
+    let mut block = None;
+    DohBlock::replace(&mut block, addresses.clone(), 443).unwrap();
+    assert_ne!(tcp_outcome(NOWHERE, 443), REFUSED);
+    assert!(!block.as_mut().unwrap().repair().unwrap());
+
+    // Simulate a stale filter ID so the health check must replace the session.
+    let active = block.as_mut().unwrap();
+    active.installed.filters.push(u64::MAX);
+    assert!(active.repair().unwrap());
+    assert!(!active.repair().unwrap());
+
+    let other = wfp::app_id(&system_directory().unwrap().join(SERVICE_HOST)).unwrap();
+    let control = Installed::new(&doh_plan(&addresses, 443, &other)).unwrap();
+    assert_eq!(tcp_outcome(NOWHERE, 443), REFUSED);
+    assert_ne!(tcp_outcome(NOWHERE, 80), REFUSED);
+    drop(control);
+    assert_ne!(tcp_outcome(NOWHERE, 443), REFUSED);
+
+    DohBlock::replace(&mut block, Vec::new(), 443).unwrap();
+    assert!(block.is_none());
+    assert_ne!(tcp_outcome(NOWHERE, 443), REFUSED);
 }

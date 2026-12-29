@@ -22,7 +22,6 @@ mod tests;
 mod tier;
 mod tls;
 
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -45,7 +44,6 @@ use super::providers::resolve_upstream_urls;
 pub(super) use self::error_kind::is_dns_level_error;
 pub(crate) use self::exchange::UpstreamAnswer;
 #[cfg(test)]
-pub(super) use self::named::remember;
 #[cfg(test)]
 pub(crate) use self::tier::RecoveryHold;
 
@@ -189,23 +187,6 @@ pub(crate) fn check_upstream_endpoints(protocol: DnsProtocol, upstreams: &[Strin
     collect_upstream_endpoints(protocol, upstreams).map(|_| ())
 }
 
-/// The addresses [`build_upstream_dns`] may dial for `upstreams`: both
-/// families of a built-in service, and those a custom hostname was last found
-/// at, which are none before its first lookup.
-pub(crate) fn dialled_addresses(protocol: DnsProtocol, upstreams: &[String]) -> Vec<IpAddr> {
-    let Ok((endpoints, _)) = collect_upstream_endpoints(protocol, upstreams) else {
-        return Vec::new();
-    };
-    endpoints
-        .into_iter()
-        .flat_map(|endpoint| match (endpoint.ip, endpoint.tls_dns_name) {
-            (Some(ip), _) => vec![ip],
-            (None, Some(host)) => named::known_addresses(&host),
-            (None, None) => Vec::new(),
-        })
-        .collect()
-}
-
 /// Builds an upstream exchange handle with failover across configured endpoints.
 pub(crate) fn build_upstream_dns(
     protocol: DnsProtocol,
@@ -264,8 +245,7 @@ fn build_from_tiers(
 }
 
 /// Where the hostname of a custom upstream is looked up: the default built-in
-/// provider over `DoT`, then its `DoH`. Port 853 comes first because the `DoH`
-/// block covers that provider's port 443 while another one is in use.
+/// provider over `DoT`, then its `DoH`.
 fn name_lookups(context: &Arc<PoolContext>) -> Result<UpstreamDns> {
     let protocol = DnsProtocol::Tls;
     let (mut endpoints, _) =

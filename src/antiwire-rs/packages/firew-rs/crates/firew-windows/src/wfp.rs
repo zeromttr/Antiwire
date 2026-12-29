@@ -9,7 +9,7 @@ use firew_sys::{
 };
 
 use crate::sys::{layers_for_empty_remote, WfpEngine};
-use crate::validation::{refuse_reject, validate_application_path};
+use crate::validation::{refuse_foreign_exemption, refuse_reject, validate_application_path};
 use crate::worker::{forward_to_worker, WorkerClient};
 
 struct WfpWorker {
@@ -283,6 +283,7 @@ impl Backend for WfpBackend {
     fn validate_rule(&self, rule: &Rule) -> Result<(), Error> {
         firew_sys::validate_native_rule(self, "WFP", rule)?;
         refuse_reject("WFP", "wfp", rule)?;
+        refuse_foreign_exemption("WFP", "wfp", rule)?;
         if !rule.local_addresses().is_empty() {
             return unsupported(rule, "local addresses");
         }
