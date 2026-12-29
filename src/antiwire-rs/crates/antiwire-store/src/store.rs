@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use antiwire_secrets::{DB_KEY_LEN, KeyStore, KeyStoreError, SecretBytes};
 use parking_lot::Mutex;
@@ -46,6 +45,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         6,
         include_str!("../migrations/006_update_check_interval.sql"),
     ),
+    (7, include_str!("../migrations/007_drop_dns_cache.sql")),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.
@@ -65,13 +65,9 @@ pub struct Store {
     path: PathBuf,
     db: Db,
     db_key: Option<SecretBytes>,
-    dns_front: crate::dns_front::DnsFrontCache,
     decision_cache: crate::store::query::domain_decisions::DecisionCache,
     /// Orders decision writes and cache-miss fills without blocking cache hits.
     decision_write_lock: Mutex<()>,
-    /// Serializes DNS database commits with front-cache publication. This
-    /// keeps commit order and publication order identical for equal timestamps.
-    dns_write_lock: Mutex<()>,
     /// Serializes writes to the settings row, so a read-merge-write cannot
     /// overwrite a column saved in between.
     settings_write_lock: Mutex<()>,
@@ -81,11 +77,6 @@ pub struct Store {
     /// here. Never persisted — a fresh `Store` starts empty so historical
     /// rows are `unknown`, never `active`.
     active_conns: Mutex<HashSet<(i64, i32, String)>>,
-    #[cfg(test)]
-    dns_after_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Last retention-purge attempt for `dns_cache_entries`. Starts unset so
-    /// the first write pass purges immediately and bounds restart growth.
-    dns_purge_at: Mutex<Option<Instant>>,
 }
 
 impl Store {
@@ -128,15 +119,10 @@ impl Store {
             path: path.to_path_buf(),
             db,
             db_key,
-            dns_front: crate::dns_front::DnsFrontCache::new(),
             decision_cache: crate::store::query::domain_decisions::DecisionCache::new(),
             decision_write_lock: Mutex::new(()),
-            dns_write_lock: Mutex::new(()),
             settings_write_lock: Mutex::new(()),
             active_conns: Mutex::new(HashSet::new()),
-            #[cfg(test)]
-            dns_after_commit: Mutex::new(None),
-            dns_purge_at: Mutex::new(None),
         }
     }
 

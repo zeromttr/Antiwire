@@ -10,7 +10,7 @@ use antiwire_geo::GeoIpLookup;
 use antiwire_platform::SiemExporter;
 use antiwire_policy::{DomainBlockSource, FIREWALL_RULE_LABEL, RuleEngine, Verdict};
 use antiwire_store::NewConnectionLog;
-use antiwire_tuning::{FLOW_FLUSH_INTERVAL, SEEN_DOMAINS_CAP};
+use antiwire_tuning::SEEN_DOMAINS_CAP;
 use arc_swap::ArcSwap;
 use lru::LruCache;
 use netmetrics_core::{
@@ -36,7 +36,7 @@ mod newly_named;
 mod system_attribution;
 
 use closed_names::{ClosedNames, ReadyUpgrade};
-use dns_answers::DnsAnswerBuffer;
+use dns_answers::DnsAnswers;
 use domain_names::{needs_dns_sanitization, strip_inferred_suffix};
 use hint_scopes::HintScopes;
 pub(crate) use hint_scopes::Opening;
@@ -122,8 +122,8 @@ pub struct FlowProcessor {
     siem: SiemExporter,
     correlator: Arc<DnsQueryCorrelator>,
     dns_hints: RwLock<HintScopes>,
-    /// DNS answers not yet in the store, and the thread that saves them.
-    dns_answers: DnsAnswerBuffer,
+    /// The last name each address was an answer for, for what no hint names.
+    dns_answers: DnsAnswers,
     /// Domains already recorded in `seen_domains`, so a repeated close does not
     /// compile and run an `INSERT OR IGNORE` for a domain it has already seen.
     /// A domain that falls out is announced again, which the store ignores.
@@ -131,7 +131,7 @@ pub struct FlowProcessor {
     /// Inferred-to-confirmed domain upgrades performed by enrichment.
     domain_upgrades: AtomicU64,
     /// Which lookup step named each connection, and where hints came from.
-    domain_stats: Arc<DomainLookupStats>,
+    domain_stats: DomainLookupStats,
     /// Closed connections whose name could still change.
     closed_names: Mutex<ClosedNames>,
     /// Addresses DNS evidence has arrived for since the tracker last asked.
@@ -168,40 +168,25 @@ impl FlowProcessor {
         siem: SiemExporter,
         correlator: Arc<DnsQueryCorrelator>,
     ) -> Self {
-        let store: Arc<dyn DomainStore> = store;
-        let domain_stats = Arc::new(DomainLookupStats::default());
         Self {
             app_resolver,
             geo,
             rule_engine,
-            dns_answers: DnsAnswerBuffer::start(
-                Arc::clone(&store),
-                Arc::clone(&domain_stats),
-                FLOW_FLUSH_INTERVAL,
-            ),
             store,
             traffic_hub,
             alerts,
             siem,
             correlator,
             dns_hints: RwLock::new(HintScopes::new()),
+            dns_answers: DnsAnswers::new(),
             seen_domains: Mutex::new(bounded(SEEN_DOMAINS_CAP)),
             domain_upgrades: AtomicU64::new(0),
-            domain_stats,
+            domain_stats: DomainLookupStats::default(),
             closed_names: Mutex::new(ClosedNames::default()),
             newly_named: Mutex::new(NewlyNamed::default()),
             ready_domain_upgrades: Mutex::new(Vec::new()),
             system_attributor: SystemAttributor::new(),
         }
-    }
-
-    /// Saves the DNS answers still buffered and stops their writer thread,
-    /// waiting a bounded time for it.
-    ///
-    /// Call it once nothing records answers any more: after the resolver
-    /// and the flow tracker have stopped.
-    pub async fn shutdown(&self) {
-        self.dns_answers.shutdown().await;
     }
 
     /// Number of inferred domains that process-scoped evidence upgraded.

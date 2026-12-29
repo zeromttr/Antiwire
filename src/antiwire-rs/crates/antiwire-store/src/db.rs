@@ -2,12 +2,8 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(test)]
-use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, MutexGuard};
-#[cfg(test)]
-use rusqlite::StatementStatus;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction};
 
 use crate::error::{Result, StoreError};
@@ -141,21 +137,6 @@ impl Db {
         Ok(affected as u64)
     }
 
-    #[cfg(test)]
-    pub(crate) fn execute_profiled<P: rusqlite::Params>(
-        &self,
-        sql: &str,
-        params: P,
-    ) -> Result<(u64, i32, i32, Duration)> {
-        let conn = self.conn.lock();
-        let started = Instant::now();
-        let mut statement = conn.prepare(sql)?;
-        let affected = statement.execute(params)? as u64;
-        let vm_steps = statement.get_status(StatementStatus::VmStep);
-        let fullscan_steps = statement.get_status(StatementStatus::FullscanStep);
-        Ok((affected, vm_steps, fullscan_steps, started.elapsed()))
-    }
-
     /// Executes one insert and returns its row id while holding the connection lock.
     pub(crate) fn execute_insert<P: rusqlite::Params>(&self, sql: &str, params: P) -> Result<i64> {
         let conn = self.conn.lock();
@@ -238,6 +219,7 @@ impl Db {
 mod tests {
     use super::*;
     use std::sync::{Arc, mpsc};
+    use std::time::Duration;
 
     #[test]
     fn reader_sees_committed_data_without_waiting_for_writer() {

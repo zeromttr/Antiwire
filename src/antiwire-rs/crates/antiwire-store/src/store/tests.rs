@@ -1,8 +1,8 @@
 use super::*;
 use crate::models::{
     Application, ConnectionDomainUpgrade, ConnectionLogAttribution, ConnectionLogQuery,
-    DaemonSetting, DnsBypass, DnsCacheEntry, DomainDecision, FirewallRule, NetworkDevice,
-    NetworkDeviceWatch, NewAlert, NewConnectionLog, activity_bucket_start, format_timestamp,
+    DaemonSetting, DnsBypass, DomainDecision, FirewallRule, NetworkDevice, NetworkDeviceWatch,
+    NewAlert, NewConnectionLog, activity_bucket_start, format_timestamp,
 };
 use crate::test_support::test_decision;
 use antiwire_policy::RuleTargetKind;
@@ -43,6 +43,26 @@ impl KeyStore for FixedKeyStore {
 fn temp_store() -> (NamedTempFile, Store) {
     let file = NamedTempFile::with_suffix(".libsql").expect("temp file");
     let store = Store::open(file.path()).expect("open store");
+    (file, store)
+}
+
+/// A store as a build that knew only `migrations` left it.
+fn store_with_migrations(migrations: &[(i64, &str)]) -> (NamedTempFile, Store) {
+    let file = NamedTempFile::with_suffix(".libsql").expect("temp file");
+    let db = crate::db::Db::open_local(file.path()).expect("open db");
+    let store = Store::from_database(file.path(), db, None);
+    store
+        .db
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY NOT NULL,
+                applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );",
+        )
+        .expect("migration ledger");
+    store
+        .apply_new_migrations(migrations)
+        .expect("apply migrations");
     (file, store)
 }
 
@@ -105,33 +125,38 @@ fn a_newer_database_is_refused_until_the_daemon_is_upgraded() {
     );
 }
 
+/// Earlier builds saved the address-to-name cache in the database.
 #[test]
-fn incremental_migrations_apply_once_and_stamp_versions() {
-    let file = NamedTempFile::with_suffix(".libsql").expect("temp file");
-    let db = crate::db::Db::open_local(file.path()).expect("open db");
-    let store = Store {
-        path: file.path().to_path_buf(),
-        db,
-        db_key: None,
-        dns_front: crate::dns_front::DnsFrontCache::new(),
-        decision_cache: crate::store::query::domain_decisions::DecisionCache::new(),
-        decision_write_lock: Mutex::new(()),
-        dns_write_lock: Mutex::new(()),
-        settings_write_lock: Mutex::new(()),
-        active_conns: Mutex::new(HashSet::new()),
-        #[cfg(test)]
-        dns_after_commit: Mutex::new(None),
-        dns_purge_at: Mutex::new(None),
+fn an_upgrade_drops_the_dns_cache() {
+    let (_file, store) = store_with_migrations(&MIGRATIONS[..5]);
+    let cache_objects = || {
+        store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE tbl_name = 'dns_cache_entries'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("schema")
     };
     store
         .db
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY NOT NULL,
-                applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-            );",
+        .execute(
+            "INSERT INTO dns_cache_entries (id, domain, last_seen)
+             VALUES ('192.0.2.1', 'saved.example', '2026-01-01T00:00:00.000000000Z')",
+            [],
         )
-        .expect("migration ledger");
+        .expect("seed cache");
+    assert!(cache_objects() > 0);
+
+    store.migrate().expect("upgrade");
+
+    assert_eq!(cache_objects(), 0, "the table and its indexes are gone");
+}
+
+#[test]
+fn incremental_migrations_apply_once_and_stamp_versions() {
+    let (_file, store) = store_with_migrations(&[]);
 
     let steps: &[(i64, &str)] = &[
         (1, "CREATE TABLE incremental_test (value TEXT NOT NULL);"),
@@ -2745,550 +2770,6 @@ fn late_attribution_repoints_only_the_matching_connection() {
 }
 
 #[test]
-fn dns_cache_skips_write_when_unchanged_and_recent() {
-    let (_file, store) = temp_store();
-    let base = OffsetDateTime::now_utc() - time::Duration::minutes(10);
-    let entry = DnsCacheEntry {
-        id: "93.184.216.34".to_owned(),
-        domain: "example.com".to_owned(),
-        last_seen: base,
-    };
-    store.upsert_dns_cache(&entry).expect("initial upsert");
-
-    let refresh = DnsCacheEntry {
-        id: entry.id.clone(),
-        domain: entry.domain.clone(),
-        last_seen: base + time::Duration::seconds(30),
-    };
-    store.upsert_dns_cache(&refresh).expect("throttled upsert");
-
-    // The stored row keeps its throttled timestamp...
-    let row = store
-        .get_dns_cache_row("93.184.216.34")
-        .expect("row")
-        .expect("entry");
-    assert_eq!(row.last_seen, base);
-    // ...while reads serve the latest observation from the front cache.
-    let loaded = store
-        .get_dns_cache("93.184.216.34")
-        .expect("lookup")
-        .expect("entry");
-    assert_eq!(loaded.last_seen, base + time::Duration::seconds(30));
-
-    let later = DnsCacheEntry {
-        id: entry.id,
-        domain: entry.domain,
-        last_seen: base + time::Duration::minutes(6),
-    };
-    store.upsert_dns_cache(&later).expect("interval upsert");
-    let loaded = store
-        .get_dns_cache("93.184.216.34")
-        .expect("lookup")
-        .expect("entry");
-    assert_eq!(loaded.last_seen, later.last_seen);
-}
-
-#[test]
-fn dns_front_cache_serves_repeated_positive_lookups_without_sqlite() {
-    let (_file, store) = temp_store();
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: "93.184.216.34".to_owned(),
-            domain: "example.test".to_owned(),
-            last_seen: OffsetDateTime::now_utc() - time::Duration::minutes(1),
-        })
-        .expect("upsert");
-
-    // The upsert already populated the front cache, so even the first
-    // lookup is a hit: none of these may touch SQLite.
-    assert_eq!(store.dns_front.sqlite_reads(), 0);
-    for _ in 0..5 {
-        let loaded = store
-            .get_dns_cache("93.184.216.34")
-            .expect("lookup")
-            .expect("entry");
-        assert_eq!(loaded.domain, "example.test");
-    }
-    assert_eq!(
-        store.dns_front.sqlite_reads(),
-        0,
-        "front hits must not touch SQLite"
-    );
-    assert!(
-        store.dns_front.hits() >= 4,
-        "repeat lookups must be front hits"
-    );
-}
-
-#[test]
-fn dns_front_cache_populates_from_sqlite_on_first_miss() {
-    let (file, store) = temp_store();
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: "93.184.216.34".to_owned(),
-            domain: "example.test".to_owned(),
-            last_seen: OffsetDateTime::now_utc() - time::Duration::minutes(1),
-        })
-        .expect("upsert");
-    drop(store);
-
-    // A fresh handle starts with an empty front cache: the first lookup
-    // reads SQLite once and populates it, the rest are hits.
-    let reopened = Store::open(file.path()).expect("reopen");
-    let loaded = reopened
-        .get_dns_cache("93.184.216.34")
-        .expect("lookup")
-        .expect("entry");
-    assert_eq!(loaded.domain, "example.test");
-    assert_eq!(reopened.dns_front.sqlite_reads(), 1);
-    for _ in 0..4 {
-        reopened
-            .get_dns_cache("93.184.216.34")
-            .expect("lookup")
-            .expect("entry");
-    }
-    assert_eq!(
-        reopened.dns_front.sqlite_reads(),
-        1,
-        "only the populating lookup may touch SQLite"
-    );
-}
-
-#[test]
-fn dns_front_cache_serves_repeated_misses_without_sqlite() {
-    let (_file, store) = temp_store();
-    assert!(store.get_dns_cache("192.0.2.9").expect("lookup").is_none());
-    assert_eq!(store.dns_front.sqlite_reads(), 1);
-    for _ in 0..5 {
-        assert!(store.get_dns_cache("192.0.2.9").expect("lookup").is_none());
-    }
-    assert_eq!(
-        store.dns_front.sqlite_reads(),
-        1,
-        "repeat misses must be served from the front cache"
-    );
-}
-
-#[test]
-fn newly_recorded_answer_replaces_a_cached_miss_immediately() {
-    let (_file, store) = temp_store();
-    let observed = OffsetDateTime::now_utc();
-    assert!(
-        store
-            .get_dns_cache("198.51.100.7")
-            .expect("lookup")
-            .is_none()
-    );
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: "198.51.100.7".to_owned(),
-            domain: "fresh.test".to_owned(),
-            last_seen: observed,
-        })
-        .expect("upsert");
-    let loaded = store
-        .get_dns_cache("198.51.100.7")
-        .expect("lookup")
-        .expect("entry");
-    assert_eq!(loaded.domain, "fresh.test");
-    assert_eq!(loaded.last_seen, observed);
-}
-
-#[test]
-fn dns_cache_keys_are_canonicalized_across_spellings() {
-    let (_file, store) = temp_store();
-    let observed = OffsetDateTime::now_utc();
-    // Uppercase spelling on write...
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: "2001:DB8::1".to_owned(),
-            domain: "v6.test".to_owned(),
-            last_seen: observed,
-        })
-        .expect("upsert");
-    // ...is found through the canonical spelling as a single row.
-    let loaded = store
-        .get_dns_cache("2001:db8::1")
-        .expect("lookup")
-        .expect("entry");
-    assert_eq!(loaded.domain, "v6.test");
-    assert_eq!(loaded.id, "2001:db8::1");
-    let row_count: i64 = store
-        .db
-        .query_row("SELECT COUNT(*) FROM dns_cache_entries", [], |row| {
-            row.get(0)
-        })
-        .expect("count");
-    assert_eq!(row_count, 1);
-}
-
-#[test]
-fn dns_cache_changed_domain_with_older_observation_is_rejected() {
-    let (_file, store) = temp_store();
-    let newer = OffsetDateTime::now_utc() - time::Duration::minutes(1);
-    let older = newer - time::Duration::minutes(10);
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: "93.184.216.34".to_owned(),
-            domain: "new.test".to_owned(),
-            last_seen: newer,
-        })
-        .expect("initial upsert");
-    // A delayed observation for a different domain must not regress the row.
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: "93.184.216.34".to_owned(),
-            domain: "old.test".to_owned(),
-            last_seen: older,
-        })
-        .expect("stale upsert");
-
-    let row = store
-        .get_dns_cache_row("93.184.216.34")
-        .expect("row")
-        .expect("entry");
-    assert_eq!(row.domain, "new.test");
-    assert_eq!(row.last_seen, newer);
-    let loaded = store
-        .get_dns_cache("93.184.216.34")
-        .expect("lookup")
-        .expect("entry");
-    assert_eq!(loaded.domain, "new.test");
-}
-
-#[test]
-fn dns_cache_equal_timestamps_go_to_the_later_writer_for_changed_domains() {
-    let (_file, store) = temp_store();
-    let at = OffsetDateTime::now_utc() - time::Duration::minutes(1);
-    for domain in ["first.test", "second.test"] {
-        store
-            .upsert_dns_cache(&DnsCacheEntry {
-                id: "93.184.216.34".to_owned(),
-                domain: domain.to_owned(),
-                last_seen: at,
-            })
-            .expect("upsert");
-    }
-    let row = store
-        .get_dns_cache_row("93.184.216.34")
-        .expect("row")
-        .expect("entry");
-    assert_eq!(row.domain, "second.test");
-}
-
-#[test]
-fn dns_cache_unchanged_equal_timestamp_stays_throttled() {
-    let (_file, store) = temp_store();
-    let at = OffsetDateTime::now_utc() - time::Duration::minutes(1);
-    let entry = DnsCacheEntry {
-        id: "93.184.216.34".to_owned(),
-        domain: "same.test".to_owned(),
-        last_seen: at,
-    };
-    store.upsert_dns_cache(&entry).expect("initial upsert");
-    store.upsert_dns_cache(&entry).expect("repeat upsert");
-    let row = store
-        .get_dns_cache_row("93.184.216.34")
-        .expect("row")
-        .expect("entry");
-    assert_eq!(row.last_seen, at);
-}
-
-#[test]
-fn dns_cache_throttle_boundary_refreshes_only_past_the_interval() {
-    use antiwire_tuning::DNS_PERSISTENT_LAST_SEEN_INTERVAL;
-
-    let (_file, store) = temp_store();
-    let base = OffsetDateTime::now_utc() - time::Duration::minutes(10);
-    let entry = |last_seen| DnsCacheEntry {
-        id: "93.184.216.34".to_owned(),
-        domain: "steady.test".to_owned(),
-        last_seen,
-    };
-    store.upsert_dns_cache(&entry(base)).expect("initial");
-
-    let throttle_secs =
-        i64::try_from(DNS_PERSISTENT_LAST_SEEN_INTERVAL.as_secs()).unwrap_or(i64::MAX);
-    let within = base + time::Duration::new(throttle_secs - 1, 0);
-    store.upsert_dns_cache(&entry(within)).expect("within");
-    let row = store
-        .get_dns_cache_row("93.184.216.34")
-        .expect("row")
-        .expect("entry");
-    assert_eq!(
-        row.last_seen, base,
-        "just inside the window stays throttled"
-    );
-
-    let past = base + time::Duration::new(throttle_secs + 60, 0);
-    store.upsert_dns_cache(&entry(past)).expect("past");
-    let row = store
-        .get_dns_cache_row("93.184.216.34")
-        .expect("row")
-        .expect("entry");
-    assert_eq!(row.last_seen, past, "past the window refreshes");
-}
-
-#[test]
-fn delayed_changed_observation_is_ordered_after_throttled_refresh() {
-    let (_file, store) = temp_store();
-    let base = OffsetDateTime::now_utc() - time::Duration::minutes(10);
-    let refreshed = base + time::Duration::minutes(4);
-    let delayed = base + time::Duration::minutes(2);
-    let write = |domain: &str, last_seen: OffsetDateTime| DnsCacheEntry {
-        id: "192.0.2.77".to_owned(),
-        domain: domain.to_owned(),
-        last_seen,
-    };
-    store
-        .upsert_dns_cache(&write("a.test", base))
-        .expect("initial");
-    store
-        .upsert_dns_cache(&write("a.test", refreshed))
-        .expect("refresh");
-    store
-        .upsert_dns_cache(&write("b.test", delayed))
-        .expect("delayed");
-
-    let row = store
-        .get_dns_cache_row("192.0.2.77")
-        .expect("row")
-        .expect("entry");
-    assert_eq!(row.domain, "a.test");
-    assert_eq!(row.last_seen, base);
-    assert_eq!(
-        row.latest_seen, refreshed,
-        "latest observation remains separate from throttled persistence"
-    );
-}
-
-#[test]
-fn submicrosecond_order_survives_reopen() {
-    let (file, store) = temp_store();
-    let base = OffsetDateTime::now_utc() - time::Duration::minutes(10);
-    let older = base + time::Duration::microseconds(100);
-    let newer = base + time::Duration::microseconds(400);
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: "192.0.2.78".to_owned(),
-            domain: "new.test".to_owned(),
-            last_seen: newer,
-        })
-        .expect("newer");
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: "192.0.2.78".to_owned(),
-            domain: "old.test".to_owned(),
-            last_seen: older,
-        })
-        .expect("older");
-    drop(store);
-    let reopened = Store::open(file.path()).expect("reopen");
-    let row = reopened
-        .get_dns_cache_row("192.0.2.78")
-        .expect("row")
-        .expect("entry");
-    assert_eq!(row.domain, "new.test");
-    assert_eq!(row.last_seen, newer);
-}
-
-#[test]
-fn dns_cache_out_of_order_batches_converge_on_the_newest_observation() {
-    let (_file, store) = temp_store();
-    let base = OffsetDateTime::now_utc() - time::Duration::minutes(30);
-    let older = DnsCacheEntry {
-        id: String::new(),
-        domain: "old.test".to_owned(),
-        last_seen: base,
-    };
-    let newer = DnsCacheEntry {
-        id: String::new(),
-        domain: "new.test".to_owned(),
-        last_seen: base + time::Duration::minutes(1),
-    };
-
-    // Old-before-new in one batch...
-    let mut first = older.clone();
-    first.id = "192.0.2.21".to_owned();
-    let mut second = newer.clone();
-    second.id = "192.0.2.21".to_owned();
-    store
-        .upsert_dns_cache_batch(&[first, second])
-        .expect("old-then-new batch");
-    // ...and new-before-old in another: both must converge on newest.
-    let mut third = newer.clone();
-    third.id = "192.0.2.22".to_owned();
-    let mut fourth = older.clone();
-    fourth.id = "192.0.2.22".to_owned();
-    store
-        .upsert_dns_cache_batch(&[third, fourth])
-        .expect("new-then-old batch");
-
-    for ip in ["192.0.2.21", "192.0.2.22"] {
-        let row = store.get_dns_cache_row(ip).expect("row").expect("entry");
-        assert_eq!(
-            row.domain, "new.test",
-            "batch order must not matter for {ip}"
-        );
-        let loaded = store.get_dns_cache(ip).expect("lookup").expect("entry");
-        assert_eq!(
-            loaded.domain, "new.test",
-            "the front cache must agree with the row for {ip}"
-        );
-    }
-}
-
-#[test]
-fn purge_expired_dns_cache_removes_only_eligible_rows_in_batches() {
-    let (_file, store) = temp_store();
-    // Prime the purge gate with a throwaway write so the old rows below
-    // persist until the explicit purge calls.
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: "192.0.2.200".to_owned(),
-            domain: "prime.test".to_owned(),
-            last_seen: OffsetDateTime::now_utc(),
-        })
-        .expect("prime");
-
-    let old = OffsetDateTime::now_utc() - time::Duration::hours(25);
-    for (index, ip) in ["192.0.2.201", "192.0.2.202", "192.0.2.203"]
-        .iter()
-        .enumerate()
-    {
-        store
-            .upsert_dns_cache(&DnsCacheEntry {
-                id: (*ip).to_owned(),
-                domain: format!("old{index}.test"),
-                last_seen: old,
-            })
-            .expect("upsert old");
-    }
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: "192.0.2.204".to_owned(),
-            domain: "fresh.test".to_owned(),
-            last_seen: OffsetDateTime::now_utc(),
-        })
-        .expect("upsert fresh");
-
-    let cutoff = OffsetDateTime::now_utc() - time::Duration::hours(24);
-    assert_eq!(store.purge_expired_dns_cache(cutoff, 2).expect("purge"), 2);
-    assert_eq!(store.purge_expired_dns_cache(cutoff, 2).expect("purge"), 1);
-    assert_eq!(store.purge_expired_dns_cache(cutoff, 2).expect("purge"), 0);
-
-    for ip in ["192.0.2.201", "192.0.2.202", "192.0.2.203"] {
-        assert!(
-            store.get_dns_cache_row(ip).expect("row").is_none(),
-            "{ip} must be purged"
-        );
-    }
-    assert_eq!(
-        store
-            .get_dns_cache_row("192.0.2.204")
-            .expect("row")
-            .expect("fresh entry")
-            .domain,
-        "fresh.test"
-    );
-    assert_eq!(
-        store.dns_front.len(),
-        2,
-        "only the prime and fresh positives may remain resident"
-    );
-}
-
-#[test]
-fn dns_writes_drive_one_retention_purge_then_gate_on_interval() {
-    let (_file, store) = temp_store();
-    let old = OffsetDateTime::now_utc() - time::Duration::hours(25);
-    let entry = DnsCacheEntry {
-        id: "192.0.2.210".to_owned(),
-        domain: "old.test".to_owned(),
-        last_seen: old,
-    };
-    // A fresh store purges on its first write pass: the already-expired
-    // row never survives the call that wrote it.
-    store
-        .upsert_dns_cache_batch(std::slice::from_ref(&entry))
-        .expect("batch");
-    assert!(
-        store
-            .get_dns_cache_row("192.0.2.210")
-            .expect("row")
-            .is_none()
-    );
-    // The next write finds the interval gate closed, so its expired row
-    // persists until a later pass.
-    store
-        .upsert_dns_cache_batch(std::slice::from_ref(&entry))
-        .expect("batch");
-    assert!(
-        store
-            .get_dns_cache_row("192.0.2.210")
-            .expect("row")
-            .is_some()
-    );
-}
-
-#[test]
-fn dns_retention_range_scan_is_indexed_for_expired_and_empty_passes() {
-    use crate::models::format_dns_timestamp;
-
-    let (_file, store) = temp_store();
-    let old = OffsetDateTime::now_utc() - time::Duration::days(2);
-    let cutoff = OffsetDateTime::now_utc() - time::Duration::hours(24);
-    store
-        .db
-        .execute(
-            "INSERT INTO dns_cache_entries (id, domain, last_seen, latest_seen)
-             VALUES (?1, 'expired.test', ?2, ?2)",
-            rusqlite::params!["seed", format_dns_timestamp(old)],
-        )
-        .expect("seed row");
-    store
-        .db
-        .execute_batch(
-            "WITH RECURSIVE ids(n) AS (
-                SELECT 1 UNION ALL SELECT n + 1 FROM ids WHERE n < 100000
-             )
-             INSERT INTO dns_cache_entries (id, domain, last_seen, latest_seen)
-             SELECT printf('bulk-%d', n), 'expired.test',
-                    '2020-01-01T00:00:00.000000000Z',
-                    '2020-01-01T00:00:00.000000000Z'
-             FROM ids;",
-        )
-        .expect("seed large expired table");
-
-    let sql = Store::DNS_RETENTION_SQL;
-    let (removed, vm_steps, fullscan_steps, elapsed) = store
-        .db
-        .execute_profiled(sql, rusqlite::params![format_dns_timestamp(cutoff), 1000])
-        .expect("profile expired pass");
-    assert_eq!(removed, 1000);
-    assert!(
-        fullscan_steps < 10_000,
-        "unexpected full scan work: {fullscan_steps}"
-    );
-    assert!(vm_steps < 100_000, "unexpected VM work: {vm_steps}");
-
-    // Keep the large table populated: this cutoff has no qualifying rows.
-    let (removed, empty_vm_steps, empty_fullscan_steps, empty_elapsed) = store
-        .db
-        .execute_profiled(
-            sql,
-            rusqlite::params![format_dns_timestamp(OffsetDateTime::UNIX_EPOCH), 1000],
-        )
-        .expect("profile empty pass");
-    assert_eq!(removed, 0);
-    assert_eq!(empty_fullscan_steps, 0);
-    assert!(empty_vm_steps < 100);
-    eprintln!(
-        "dns retention profile: expired={elapsed:?} ({vm_steps} vm, {fullscan_steps} fullscan), empty={empty_elapsed:?} ({empty_vm_steps} vm, {empty_fullscan_steps} fullscan)"
-    );
-}
-
-#[test]
 fn connection_log_conn_lookup_uses_the_identity_index() {
     let (_file, store) = temp_store();
     // Mirrors the lookup in `insert_connection_logs`: the identity triple
@@ -3373,67 +2854,6 @@ fn dropped_indexes_leave_every_filter_on_an_index() {
             "{sql} must use {index}: {plan:?}"
         );
     }
-}
-
-#[test]
-fn concurrent_dns_reads_and_writes_stay_coherent() {
-    use std::sync::{Arc, Barrier};
-
-    let (_file, store) = temp_store();
-    let store = Arc::new(store);
-    let ip = "203.0.113.44";
-    let start = OffsetDateTime::now_utc();
-    let barrier = Arc::new(Barrier::new(5));
-
-    let writer_store = Arc::clone(&store);
-    let writer_barrier = Arc::clone(&barrier);
-    let writer = std::thread::spawn(move || {
-        writer_barrier.wait();
-        for seq in 0..100 {
-            writer_store
-                .upsert_dns_cache(&DnsCacheEntry {
-                    id: ip.to_owned(),
-                    domain: format!("w{seq}.test"),
-                    last_seen: start + time::Duration::seconds(seq),
-                })
-                .expect("upsert");
-        }
-    });
-
-    let mut readers = Vec::new();
-    for _ in 0..4 {
-        let reader_store = Arc::clone(&store);
-        let reader_barrier = Arc::clone(&barrier);
-        readers.push(std::thread::spawn(move || {
-            reader_barrier.wait();
-            let mut seen: Vec<OffsetDateTime> = Vec::new();
-            for _ in 0..500 {
-                if let Some(entry) = reader_store.get_dns_cache(ip).expect("lookup") {
-                    seen.push(entry.last_seen);
-                }
-            }
-            seen
-        }));
-    }
-
-    writer.join().expect("writer");
-    for reader in readers {
-        let seen = reader.join().expect("reader");
-        let mut previous: Option<OffsetDateTime> = None;
-        for observed in &seen {
-            if let Some(previous) = previous {
-                assert!(
-                    *observed >= previous,
-                    "a reader must never see an older mapping after a newer one ({previous} then {observed})"
-                );
-            }
-            previous = Some(*observed);
-        }
-    }
-
-    let loaded = store.get_dns_cache(ip).expect("lookup").expect("entry");
-    assert_eq!(loaded.domain, "w99.test");
-    assert_eq!(loaded.last_seen, start + time::Duration::seconds(99));
 }
 
 #[test]
