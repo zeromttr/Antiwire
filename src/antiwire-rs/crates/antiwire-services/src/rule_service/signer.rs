@@ -49,13 +49,15 @@ impl fmt::Display for HeldAllow {
     }
 }
 
-/// The allow rules that matter to one program of an application.
-#[derive(Debug, Default)]
+/// How many allow rules of an application matter to one of its programs.
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct ProgramAllows {
     /// Those on its own path, which are for whatever program is there.
-    pub(crate) here: Vec<FirewallRule>,
-    /// Those given to another version of the application, which may not be given to this one.
-    pub(crate) held: Vec<FirewallRule>,
+    pub(crate) here: usize,
+    /// Those on the path of another version that may not be given to this program.
+    pub(crate) held: usize,
+    /// Those that were given to somebody else than the program's signer, wherever they are.
+    pub(crate) of_others: usize,
 }
 
 /// Whether `rule` is one that a signer is recorded with: an allow on an application. Any other
@@ -119,14 +121,18 @@ impl RuleService {
     pub(crate) fn allows_for(&self, path: &str, finding: &Finding) -> Result<ProgramAllows> {
         let path = normalize_target(TargetType::App, path)?;
         let _gate = self.hold_gate();
-        let (here, others) = self
-            .family_rules(&app_rule_identity(&path))?
-            .into_iter()
-            .filter(may_have_signer)
-            .partition(|rule| same_app_path(&rule.target_value, &path));
-        let mut held: Vec<_> = others;
-        held.retain(|rule| reason_to_hold(rule, finding).is_some());
-        Ok(ProgramAllows { here, held })
+        let mut allows = ProgramAllows::default();
+        for rule in self.family_rules(&app_rule_identity(&path))? {
+            if !may_have_signer(&rule) {
+                continue;
+            }
+            let is_here = same_app_path(&rule.target_value, &path);
+            let is_held = reason_to_hold(&rule, finding).is_some();
+            allows.here += usize::from(is_here);
+            allows.held += usize::from(is_held && !is_here);
+            allows.of_others += usize::from(is_held);
+        }
+        Ok(allows)
     }
 
     /// What `check` found about the program at `path`, unless the program has been replaced

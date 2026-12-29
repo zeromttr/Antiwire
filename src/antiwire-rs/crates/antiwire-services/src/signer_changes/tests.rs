@@ -10,7 +10,7 @@ use antiwire_enforce::EnforcementClient;
 use antiwire_enforce::test_support::FakeFirewall;
 use antiwire_events::NotificationHub;
 use antiwire_policy::{AppIdentity, RuleDirection, RuleEngine, TargetType, Verdict};
-use antiwire_store::Alert;
+use antiwire_store::{Alert, RuleSigner, SignerChangeState};
 use parking_lot::RwLock;
 use time::Duration;
 use time::macros::datetime;
@@ -51,7 +51,12 @@ impl Harness {
         )
         .with_signatures(Arc::clone(&signatures) as Arc<dyn SignatureVerifier>);
         Self {
-            changes: SignerChangeService::new(store, Arc::new(rules), alerts),
+            changes: SignerChangeService::with_signatures(
+                store,
+                Arc::new(rules),
+                alerts,
+                Arc::clone(&signatures) as Arc<dyn SignatureVerifier>,
+            ),
             signatures,
             app_id,
             _dir: dir,
@@ -299,4 +304,170 @@ fn what_counts_as_a_change_is_what_is_told_here() {
     assert!(!is_change(signed_by("Contoso")));
     assert!(!is_change(Finding::Unknown(UnknownReason::Changed)));
     assert_eq!(app.alerts(), [], "asking tells nobody");
+}
+
+impl Harness {
+    /// The only change there is to decide on.
+    fn open(&self) -> SignerChangeReview {
+        let mut open = self.changes.list().expect("list");
+        open.retain(|review| review.change.state == SignerChangeState::Open);
+        assert_eq!(open.len(), 1);
+        open.remove(0)
+    }
+
+    fn decide(&self, decision: SignerDecision) -> Result<(), SignerDecisionError> {
+        let change = self.open().change;
+        self.changes.decide(change.id, change.revision, decision)
+    }
+}
+
+const TRUST: SignerDecision = SignerDecision::TrustSigner {
+    give_allow_rules: false,
+};
+
+#[test]
+fn a_change_is_listed_with_what_it_takes_to_decide_on_it() {
+    let app = Harness::new();
+    app.signatures.put(V1, signed_by("Contoso"));
+    app.allow(V1);
+    app.run(V1);
+    app.run_new(V2, signed_by("Fabrikam"));
+    let review = app.open();
+    assert_eq!(review.app_name, "app.exe");
+    assert_eq!(review.change.app_path, V2);
+    assert_eq!(review.previous_signer.as_deref(), Some("Contoso"));
+    assert_eq!(review.found_signer.as_deref(), Some("Fabrikam"));
+    assert_eq!(
+        review.previous_accepted,
+        Some((START, AcceptedBy::FirstSeen))
+    );
+    assert_eq!((review.allows_here, review.allows_of_others), (0, 1));
+
+    app.run_new(V2, Finding::Unsigned);
+    assert_eq!(app.open().found_signer, None);
+}
+
+#[test]
+fn a_signer_the_user_trusts_is_the_one_expected() {
+    let app = Harness::new();
+    app.signatures.put(V1, signed_by("Contoso"));
+    app.allow(V1);
+    app.run(V1);
+    app.run_new(V2, signed_by("Fabrikam"));
+    app.decide(TRUST).expect("trust");
+
+    app.run_new(V2, signed_by("Fabrikam"));
+    assert_eq!(app.alerts().len(), 1, "the new version is as expected");
+    let rules = app.changes.store.list_application_rules().expect("rules");
+    assert_eq!(rules[0].target_value, V1, "the rule was not given to them");
+
+    app.run_new(V2, signed_by("Contoso"));
+    let review = app.open();
+    assert_eq!(review.previous_signer.as_deref(), Some("Fabrikam"));
+    assert_eq!(
+        review.previous_accepted.map(|(_, by)| by),
+        Some(AcceptedBy::User)
+    );
+}
+
+#[test]
+fn a_trusted_signer_is_given_the_allow_rules_when_asked() {
+    let app = Harness::new();
+    app.signatures.put(V1, signed_by("Contoso"));
+    app.allow(V1);
+    app.run(V1);
+    app.run_new(V2, signed_by("Fabrikam"));
+    app.decide(SignerDecision::TrustSigner {
+        give_allow_rules: true,
+    })
+    .expect("trust");
+    let rules = app.changes.store.list_application_rules().expect("rules");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].target_value, V2);
+    assert_eq!(
+        rules[0].signer,
+        RuleSigner::Known(signer("Fabrikam").to_key())
+    );
+}
+
+/// The user decided on what they were shown, not on what is there now.
+#[test]
+fn a_program_replaced_since_it_was_found_is_not_trusted() {
+    let app = Harness::new();
+    app.run_new(V1, signed_by("Contoso"));
+    app.run_new(V1, signed_by("Fabrikam"));
+    app.signatures.put(V1, signed_by("Stranger"));
+    let refused = app.decide(TRUST).expect_err("another program");
+    assert!(
+        matches!(&refused, SignerDecisionError::Replaced(found) if **found == signed_by("Stranger"))
+    );
+    assert_eq!(app.open().found_signer.as_deref(), Some("Stranger"));
+
+    app.signatures.remove(V1);
+    let refused = app.decide(TRUST).expect_err("no program");
+    assert!(matches!(refused, SignerDecisionError::Replaced(_)));
+    assert_eq!(app.open().found_signer.as_deref(), Some("Stranger"));
+}
+
+#[test]
+fn an_unsigned_version_is_accepted_only_as_the_very_file_that_was_found() {
+    let app = Harness::new();
+    app.run_new(V1, signed_by("Contoso"));
+    app.run_new(V1, Finding::Unsigned);
+    app.signatures.put(V1, Finding::Unsigned);
+    app.decide(SignerDecision::AcceptUnsigned)
+        .expect_err("another file");
+    app.decide(SignerDecision::AcceptUnsigned).expect("accept");
+
+    app.run_new(V1, Finding::Unsigned);
+    assert_eq!(app.alerts().len(), 2, "no signer is expected any more");
+}
+
+#[test]
+fn a_decision_has_to_fit_what_was_found() {
+    for (finding, misfits) in [
+        (signed_by("Fabrikam"), vec![SignerDecision::AcceptUnsigned]),
+        (Finding::Unsigned, vec![TRUST]),
+        (
+            Finding::Invalid,
+            vec![TRUST, SignerDecision::AcceptUnsigned],
+        ),
+        (
+            Finding::Expired(signer("Fabrikam")),
+            vec![TRUST, SignerDecision::AcceptUnsigned],
+        ),
+    ] {
+        let app = Harness::new();
+        app.run_new(V1, signed_by("Contoso"));
+        app.run_new(V1, finding);
+        for misfit in misfits {
+            assert!(matches!(
+                app.decide(misfit),
+                Err(SignerDecisionError::DoesNotFit)
+            ));
+        }
+        app.decide(SignerDecision::Acknowledge)
+            .expect("acknowledge");
+    }
+}
+
+#[test]
+fn a_known_program_changes_nothing_about_who_is_expected() {
+    let app = Harness::new();
+    app.run_new(V1, signed_by("Contoso"));
+    app.run_new(V1, Finding::Invalid);
+    let change = app.open().change;
+    app.decide(SignerDecision::Acknowledge)
+        .expect("acknowledge");
+    app.run(V1);
+    assert_eq!(app.alerts().len(), 1);
+    assert!(matches!(
+        app.changes
+            .decide(change.id, change.revision, SignerDecision::Acknowledge),
+        Err(SignerDecisionError::Stale)
+    ));
+
+    app.run_new(V1, signed_by("Contoso"));
+    app.run_new(V1, Finding::Invalid);
+    assert_eq!(app.alerts().len(), 2, "another damaged file is news");
 }

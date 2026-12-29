@@ -227,3 +227,108 @@ fn only_so_many_past_changes_are_kept() {
     let kept = i64::try_from(app.all().len()).expect("count");
     assert_eq!(kept, RESOLVED_SIGNER_CHANGE_LIMIT + 1, "and the open one");
 }
+
+#[test]
+fn the_signature_found_is_expected_once_the_user_accepts_it() {
+    let app = Changes::new();
+    let by_b = app.find(V1, Some(&signed("B")), 1, 0).expect("news");
+    let unsigned_one = app.find(V2, Some(&unsigned()), 1, 0).expect("news");
+    let accept = |revision| {
+        app.store
+            .accept_signer_change(by_b.id, revision, true, START, |other| {
+                other.found == Some(signed("B"))
+            })
+            .expect("accept")
+    };
+    assert!(!accept(by_b.revision + 1), "the user saw another state");
+    assert!(accept(by_b.revision));
+    assert!(!accept(by_b.revision), "it is decided");
+
+    let expected = app
+        .store
+        .accepted_signature(app.app_id)
+        .expect("read")
+        .expect("one");
+    assert_eq!(expected.signature, signed("B"));
+    assert_eq!(
+        (expected.accepted_by, expected.revision),
+        (AcceptedBy::User, 2)
+    );
+    assert_eq!(app.change(by_b.id).state, SignerChangeState::Accepted);
+    let other = app.change(unsigned_one.id);
+    assert_eq!(
+        (other.state, other.revision),
+        (SignerChangeState::Open, unsigned_one.revision + 1),
+        "it is to be looked at again"
+    );
+}
+
+#[test]
+fn accepting_a_signature_settles_the_changes_it_explains() {
+    let app = Changes::new();
+    let other = app.find(V2, Some(&signed("B2")), 1, 0).expect("news");
+    let by_b = app.find(V1, Some(&signed("B")), 1, 0).expect("news");
+    assert!(
+        app.store
+            .accept_signer_change(by_b.id, by_b.revision, true, START, |_| true)
+            .expect("accept")
+    );
+    assert_eq!(app.change(other.id).state, SignerChangeState::Accepted);
+}
+
+#[test]
+fn nothing_can_be_expected_of_a_program_that_was_not_checked() {
+    let app = Changes::new();
+    let unchecked = app.find(V1, None, 1, 0).expect("news");
+    assert!(
+        !app.store
+            .accept_signer_change(unchecked.id, unchecked.revision, true, START, |_| true)
+            .expect("accept")
+    );
+    assert_eq!(app.change(unchecked.id), unchecked);
+}
+
+#[test]
+fn a_program_the_user_knows_of_is_no_news_until_it_changes() {
+    let app = Changes::new();
+    let news = app.find(V1, Some(&unsigned()), 1, 0).expect("news");
+    let acknowledge = || {
+        app.store
+            .acknowledge_signer_change(news.id, news.revision)
+            .expect("acknowledge")
+    };
+    assert!(acknowledge());
+    assert!(!acknowledge(), "it is decided");
+    assert_eq!(app.find(V1, Some(&unsigned()), 1, 1), None);
+    assert_eq!(app.change(news.id).state, SignerChangeState::Acknowledged);
+    app.find(V1, Some(&signed("B")), 1, 2).expect("news");
+}
+
+#[test]
+fn the_open_changes_and_the_latest_decisions_are_listed() {
+    let app = Changes::new();
+    let open = app.find(V2, Some(&signed("B")), 1, 0).expect("news");
+    for round in 0..LISTED_DECISION_LIMIT + 5 {
+        let news = app
+            .find(V1, Some(&signed(&format!("{round}"))), 1, round)
+            .expect("news");
+        assert!(
+            app.store
+                .acknowledge_signer_change(news.id, news.revision)
+                .expect("acknowledge")
+        );
+    }
+    app.find(V1, None, 1, 100).expect("news");
+    app.find(V1, Some(&signed("C")), 1, 101).expect("news");
+    let listed = app.store.list_signer_changes().expect("list");
+    assert_eq!(
+        listed.first().map(|change| change.found.clone()),
+        Some(Some(signed("C")))
+    );
+    assert_eq!(listed.last().map(|change| change.id), Some(open.id));
+    assert_eq!(
+        i64::try_from(listed.len()).expect("count"),
+        LISTED_DECISION_LIMIT + 2,
+        "what was superseded is not listed"
+    );
+}

@@ -9,7 +9,9 @@ use crate::models::{
     AcceptedBy, AcceptedSignature, NewSignerChange, RecordedSignature, SignatureStatus,
     SignerChange, SignerChangeState, to_unix_nanos,
 };
-use crate::store::{RESOLVED_SIGNER_CHANGE_LIMIT, get_stored, get_unix_nanos};
+use crate::store::{
+    LISTED_DECISION_LIMIT, RESOLVED_SIGNER_CHANGE_LIMIT, get_stored, get_unix_nanos,
+};
 
 macro_rules! select_changes {
     ($clause:literal) => {
@@ -51,30 +53,86 @@ impl crate::store::Store {
             if baseline_of(tx, app_id)? != baseline_revision {
                 return Ok(false);
             }
-            tx.execute(
-                "INSERT INTO application_signers
-                     (app_id, status, in_file, accepted_by, accepted_at, revision)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 1)
-                 ON CONFLICT (app_id) DO UPDATE SET
-                     status = excluded.status,
-                     in_file = excluded.in_file,
-                     accepted_by = excluded.accepted_by,
-                     accepted_at = excluded.accepted_at,
-                     revision = revision + 1",
-                rusqlite::params![
-                    app_id,
-                    signature.status.as_str(),
-                    in_file,
-                    accepted_by.as_str(),
-                    to_unix_nanos(accepted_at),
-                ],
-            )?;
-            tx.execute(
-                "UPDATE applications SET signature_fingerprint = ?2 WHERE id = ?1",
-                rusqlite::params![app_id, signature.signer_key.as_deref().unwrap_or_default()],
-            )?;
+            write_accepted(tx, app_id, signature, in_file, accepted_by, accepted_at)?;
             Ok(true)
         })
+    }
+
+    /// The changes nobody has decided on, and the latest of those that were, the latest first.
+    pub fn list_signer_changes(&self) -> Result<Vec<SignerChange>> {
+        self.db.query_map(
+            select_changes!(
+                "WHERE state = 'open' OR id IN (
+                     SELECT id FROM application_signer_changes
+                     WHERE state IN ('accepted', 'acknowledged')
+                     ORDER BY id DESC LIMIT ?1
+                 )
+                 ORDER BY id DESC"
+            ),
+            [LISTED_DECISION_LIMIT],
+            map_change,
+        )
+    }
+
+    /// Expects the signature found with the change `id` from now on, as the user wants. The
+    /// other open changes of the application for which `is_settled` holds are settled with it.
+    ///
+    /// Returns `false`, and does nothing, when the change is no longer at `revision`, or no
+    /// signature was found with it.
+    pub fn accept_signer_change(
+        &self,
+        id: i64,
+        revision: i64,
+        in_file: bool,
+        accepted_at: OffsetDateTime,
+        is_settled: impl Fn(&SignerChange) -> bool,
+    ) -> Result<bool> {
+        self.db.transaction(|tx| {
+            let change = tx
+                .query_row(select_changes!("WHERE id = ?1"), [id], map_change)
+                .optional()?
+                .filter(|change| change.revision == revision && change.state.stands());
+            let Some((change, found)) =
+                change.and_then(|change| change.found.clone().map(|found| (change, found)))
+            else {
+                return Ok(false);
+            };
+            write_accepted(
+                tx,
+                change.app_id,
+                &found,
+                in_file,
+                AcceptedBy::User,
+                accepted_at,
+            )?;
+            set_state(tx, id, SignerChangeState::Accepted)?;
+            let others: Vec<SignerChange> = tx
+                .prepare_cached(select_changes!("WHERE app_id = ?1 AND state = 'open'"))?
+                .query_map([change.app_id], map_change)?
+                .collect::<rusqlite::Result<_>>()?;
+            for other in others {
+                // One that stays open is compared with something else now, so whoever looks at
+                // it has to look again.
+                let state = if is_settled(&other) {
+                    SignerChangeState::Accepted
+                } else {
+                    SignerChangeState::Open
+                };
+                set_state(tx, other.id, state)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Notes that the user knows of the change `id`, and that nothing else is to be expected.
+    /// Returns `false` when it is no longer open at `revision`.
+    pub fn acknowledge_signer_change(&self, id: i64, revision: i64) -> Result<bool> {
+        let acknowledged = self.db.execute(
+            "UPDATE application_signer_changes SET state = ?3, revision = revision + 1
+             WHERE id = ?1 AND revision = ?2 AND state = 'open'",
+            rusqlite::params![id, revision, SignerChangeState::Acknowledged.as_str()],
+        )?;
+        Ok(acknowledged > 0)
     }
 
     /// Records `change`, and returns it when the user has not been told of it.
@@ -192,7 +250,6 @@ impl crate::store::Store {
     }
 
     /// The change `id`, or `None` when there is none.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn get_signer_change(&self, id: i64) -> Result<Option<SignerChange>> {
         self.db
             .query_optional(select_changes!("WHERE id = ?1"), [id], map_change)
@@ -215,6 +272,40 @@ impl crate::store::Store {
         )?;
         Ok(())
     }
+}
+
+/// Has `app_id` expected to carry `signature`.
+fn write_accepted(
+    tx: &rusqlite::Transaction<'_>,
+    app_id: i32,
+    signature: &RecordedSignature,
+    in_file: bool,
+    accepted_by: AcceptedBy,
+    accepted_at: OffsetDateTime,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO application_signers
+             (app_id, status, in_file, accepted_by, accepted_at, revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1)
+         ON CONFLICT (app_id) DO UPDATE SET
+             status = excluded.status,
+             in_file = excluded.in_file,
+             accepted_by = excluded.accepted_by,
+             accepted_at = excluded.accepted_at,
+             revision = revision + 1",
+        rusqlite::params![
+            app_id,
+            signature.status.as_str(),
+            in_file,
+            accepted_by.as_str(),
+            to_unix_nanos(accepted_at),
+        ],
+    )?;
+    tx.execute(
+        "UPDATE applications SET signature_fingerprint = ?2 WHERE id = ?1",
+        rusqlite::params![app_id, signature.signer_key.as_deref().unwrap_or_default()],
+    )?;
+    Ok(())
 }
 
 /// The revision of what is expected of `app_id`, or 0 when nothing is.

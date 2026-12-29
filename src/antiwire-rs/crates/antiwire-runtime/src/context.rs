@@ -85,6 +85,7 @@ fn rule_service(
 /// What becomes of the programs that the flow layer reports.
 struct ApplicationWatch {
     history: Arc<ApplicationHistoryService>,
+    changes: Arc<SignerChangeService>,
     retargeter: Arc<RuleRetargeter>,
     recorder: Arc<ApplicationRecorder>,
 }
@@ -100,6 +101,7 @@ impl ApplicationWatch {
             Arc::clone(store),
             Arc::clone(rules),
             alerts.clone(),
+            shutdown.clone(),
         ));
         let history = Arc::new(ApplicationHistoryService::new(
             Arc::clone(store),
@@ -114,10 +116,11 @@ impl ApplicationWatch {
             )),
             recorder: Arc::new(ApplicationRecorder::spawn(
                 Arc::clone(&history),
-                changes,
+                Arc::clone(&changes),
                 shutdown.clone(),
             )),
             history,
+            changes,
         }
     }
 }
@@ -147,6 +150,7 @@ pub(crate) fn assemble_daemon_context(
     let shutdown = CancellationToken::new();
     let ApplicationWatch {
         history: application_history,
+        changes: signer_changes,
         retargeter: rule_retargeter,
         recorder: application_recorder,
     } = ApplicationWatch::start(&store, &rule_service, &alerts, &shutdown);
@@ -194,6 +198,7 @@ pub(crate) fn assemble_daemon_context(
         },
         rules: rule_service,
         application_history,
+        signer_changes,
         engine: rule_engine,
         geo,
         dns_interceptor: Arc::clone(&dns_interceptor),

@@ -48,7 +48,9 @@ pub use rule_service::{
     RetargetOutcome, RuleListing, RuleSelector, RuleService, RuleServiceError,
 };
 pub use settings_service::{SettingsError, SettingsService, SettingsServiceParts, SettingsUpdate};
-pub use signer_changes::SignerChangeService;
+pub use signer_changes::{
+    SignerChangeReview, SignerChangeService, SignerDecision, SignerDecisionError,
+};
 
 /// Run synchronous store work outside the async runtime.
 async fn blocking<E, T>(

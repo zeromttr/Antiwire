@@ -87,6 +87,9 @@ pub(crate) const APPLICATION_SIGNATURE_LIMIT: i64 = 50;
 /// application.
 pub(crate) const RESOLVED_SIGNER_CHANGE_LIMIT: i64 = 50;
 
+/// How many changes of signer that the user decided on are listed beside the open ones.
+pub(crate) const LISTED_DECISION_LIMIT: i64 = 30;
+
 /// How many other programs of one name are listed beside an application.
 pub(crate) const SAME_NAME_LIMIT: i64 = 50;
 

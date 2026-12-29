@@ -28,6 +28,12 @@ service AntiwireService {
   // Where one application has run from, and what signatures its programs carried
   rpc GetApplicationHistory (ApplicationHistoryRequest) returns (ApplicationHistoryResponse);
 
+  // Programs that are not signed by whoever had signed their application: those the user has
+  // not decided on, and their latest decisions.
+  rpc GetSignerChanges (Empty) returns (SignerChangesResponse);
+  // Checks the program again first unless it is only acknowledged, which can take minutes.
+  rpc DecideSignerChange (SignerDecisionRequest) returns (ActionResponse);
+
   // Query 30-minute activity buckets for the dashboard heatmap
   rpc GetActivityBuckets (ActivityBucketsRequest) returns (ActivityBucketsResponse);
 
@@ -583,6 +589,70 @@ message ApplicationSignature {
   string signer = 3;
   uint64 first_seen = 4;
   uint64 last_seen = 5;
+}
+
+// The latest first.
+message SignerChangesResponse {
+  repeated SignerChange changes = 1;
+}
+
+enum SignerChangeState {
+  SIGNER_CHANGE_STATE_UNSPECIFIED = 0;
+  // Nobody has decided on it.
+  SIGNER_CHANGE_STATE_OPEN = 1;
+  // What was found is what is expected since.
+  SIGNER_CHANGE_STATE_ACCEPTED = 2;
+  // The user knows of the program, and the earlier signature is still the one expected.
+  SIGNER_CHANGE_STATE_ACKNOWLEDGED = 3;
+}
+
+message SignerChange {
+  int64 id = 1;
+  // Goes up when anything about it changes. A decision made on an older one is refused.
+  int64 revision = 2;
+  SignerChangeState state = 3;
+  string app_name = 4;
+  // The program it was found on.
+  string app_path = 5;
+  // What was expected. Unspecified when nothing was yet.
+  SignatureStatus previous_status = 6;
+  string previous_signer = 7;
+  // Since when that was expected, in unix seconds. 0 when it no longer is.
+  uint64 previous_accepted_at = 8;
+  // Whether the user had said so. Otherwise it is what the application had at first.
+  bool previous_accepted_by_user = 9;
+  // Unspecified when the program could not be checked.
+  SignatureStatus found_status = 10;
+  string found_signer = 11;
+  // Of a program that no signer vouches for. Empty otherwise.
+  string sha256 = 12;
+  // Whether the program is certainly not by the signer that was expected.
+  bool certain = 13;
+  uint64 first_seen = 14;
+  uint64 last_seen = 15;
+  // The allow rules on this very path, which are in effect for the program. Counted while it is
+  // open.
+  uint32 allow_rules_here = 16;
+  // The application's allow rules that were given to somebody else than the signer found.
+  uint32 allow_rules_of_others = 17;
+}
+
+enum SignerDecision {
+  SIGNER_DECISION_UNSPECIFIED = 0;
+  // Expect the signer that was found from now on. Needs a verified one.
+  SIGNER_DECISION_TRUST_SIGNER = 1;
+  // Expect no signer any more. Needs a program without one.
+  SIGNER_DECISION_ACCEPT_UNSIGNED = 2;
+  // Keep expecting the earlier signature, and say no more about this program.
+  SIGNER_DECISION_ACKNOWLEDGE = 3;
+}
+
+message SignerDecisionRequest {
+  int64 id = 1;
+  int64 revision = 2;
+  SignerDecision decision = 3;
+  // With TRUST_SIGNER: give them the application's allow rules as well.
+  bool give_allow_rules = 4;
 }
 
 message SameNamedApplication {

@@ -115,6 +115,7 @@ mod tests {
             Arc::clone(&store),
             Arc::new(rules),
             alerts,
+            CancellationToken::new(),
         ));
         let last_seen = || {
             let history = history.of(app_id).expect("read").expect("application");

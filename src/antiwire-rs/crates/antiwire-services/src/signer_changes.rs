@@ -2,12 +2,13 @@
 
 mod alert;
 mod judge;
+mod review;
 #[cfg(test)]
 mod tests;
 
 use std::sync::Arc;
 
-use antiwire_code_signing::{Finding, UnknownReason, Verification};
+use antiwire_code_signing::{Finding, SignatureVerifier, UnknownReason, Verification};
 use antiwire_events::AlertPublisher;
 use antiwire_store::{AcceptedBy, NewSignerChange, SignerChange, Store, StoreError};
 use antiwire_tuning::{
@@ -15,10 +16,14 @@ use antiwire_tuning::{
 };
 use moka::sync::Cache;
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
 
+use crate::bounded_verifier::BoundedVerifier;
 use crate::recorded_signature::{Conclusion, finding_on_record};
 use crate::rule_service::{ProgramAllows, RuleService};
 use judge::{Judgement, judge};
+
+pub use review::{SignerChangeReview, SignerDecision, SignerDecisionError};
 
 /// Remembers whose signature each application is expected to carry, and tells the user of a
 /// program that carries another.
@@ -29,6 +34,7 @@ pub struct SignerChangeService {
     store: Arc<Store>,
     rules: Arc<RuleService>,
     alerts: AlertPublisher,
+    signatures: Arc<dyn SignatureVerifier>,
     /// The programs of an application with a signer that could not be checked, by path.
     unchecked: Cache<String, Unchecked>,
 }
@@ -41,12 +47,29 @@ struct Unchecked {
 }
 
 impl SignerChangeService {
+    /// A check that is being made when `shutdown` is cancelled is given up on.
     #[must_use]
-    pub fn new(store: Arc<Store>, rules: Arc<RuleService>, alerts: AlertPublisher) -> Self {
+    pub fn new(
+        store: Arc<Store>,
+        rules: Arc<RuleService>,
+        alerts: AlertPublisher,
+        shutdown: CancellationToken,
+    ) -> Self {
+        let signatures = Arc::new(BoundedVerifier::new(shutdown));
+        Self::with_signatures(store, rules, alerts, signatures)
+    }
+
+    fn with_signatures(
+        store: Arc<Store>,
+        rules: Arc<RuleService>,
+        alerts: AlertPublisher,
+        signatures: Arc<dyn SignatureVerifier>,
+    ) -> Self {
         Self {
             store,
             rules,
             alerts,
+            signatures,
             unchecked: Cache::new(CHECKED_PROGRAMS_CACHE_CAP),
         }
     }
@@ -102,14 +125,12 @@ impl SignerChangeService {
             certain,
             seen_at,
         };
-        let news = self.store.record_signer_change(&change, |known| {
-            known.sha256 == change.sha256
-                && match (&known.found, &found) {
-                    (Some(known), Some(found)) => found.is(known),
-                    (None, None) => true,
-                    _ => false,
-                }
-        })?;
+        let news = self
+            .store
+            .record_signer_change(&change, |known| match &found {
+                Some(found) => found.is_of(known, check),
+                None => known.found.is_none(),
+            })?;
         news.map_or(Ok(()), |change| self.tell(&change))
     }
 
@@ -156,20 +177,24 @@ impl SignerChangeService {
 
     /// Tells the user of `change`, and notes that once the alert is saved.
     fn tell(&self, change: &SignerChange) -> Result<(), StoreError> {
-        let finding = change.found.as_ref().map_or(
-            Finding::Unknown(UnknownReason::CheckFailed),
-            finding_on_record,
-        );
         let allows = self
             .rules
-            .allows_for(&change.app_path, &finding)
+            .allows_for(&change.app_path, &finding_of(change))
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "could not read the allow rules of a changed program");
                 ProgramAllows::default()
             });
-        if self.alerts.publish_and_wait(alert::alert(change, &allows)) {
+        if self.alerts.publish_and_wait(alert::alert(change, allows)) {
             self.store.mark_signer_change_alerted(change.id)?;
         }
         Ok(())
     }
+}
+
+/// What was found about the program of `change`.
+fn finding_of(change: &SignerChange) -> Finding {
+    change.found.as_ref().map_or(
+        Finding::Unknown(UnknownReason::CheckFailed),
+        finding_on_record,
+    )
 }

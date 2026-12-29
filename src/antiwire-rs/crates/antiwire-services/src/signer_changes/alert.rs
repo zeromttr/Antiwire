@@ -11,7 +11,7 @@ use crate::rule_service::ProgramAllows;
 const MAX_PATH_CHARS: usize = 512;
 
 /// The alert for `change`, about a program that `allows` matter to.
-pub(super) fn alert(change: &SignerChange, allows: &ProgramAllows) -> Alert {
+pub(super) fn alert(change: &SignerChange, allows: ProgramAllows) -> Alert {
     let status = change.found.as_ref().map(|found| found.status);
     let title = match status {
         None => "Application Signature Could Not Be Checked",
@@ -48,10 +48,10 @@ pub(super) fn alert(change: &SignerChange, allows: &ProgramAllows) -> Alert {
             message.push("It could not be confirmed that this is the same publisher.".to_owned());
         }
     }
-    if !allows.here.is_empty() {
+    if allows.here > 0 {
         message.push("An allow rule on this path stays in place.".to_owned());
     }
-    if !allows.held.is_empty() {
+    if allows.held > 0 {
         message.push("Allow rules given to another version were not moved to it.".to_owned());
     }
     let seen_at = u64::try_from(change.first_seen.unix_timestamp()).unwrap_or_default();

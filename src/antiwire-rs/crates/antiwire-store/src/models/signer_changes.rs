@@ -97,8 +97,9 @@ impl SignerChangeState {
     }
 
     /// Whether it still answers for its program, so that one seen again as it was then is no
-    /// news.
-    pub(crate) const fn stands(self) -> bool {
+    /// news, and so that it can still be decided on.
+    #[must_use]
+    pub const fn stands(self) -> bool {
         matches!(self, Self::Open | Self::Acknowledged)
     }
 }

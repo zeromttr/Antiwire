@@ -1,7 +1,7 @@
 //! Signatures in the form the store keeps them.
 
-use antiwire_code_signing::{Comparison, Finding, Signer, Signers, UnknownReason};
-use antiwire_store::{RecordedSignature, SignatureStatus};
+use antiwire_code_signing::{Comparison, Finding, Signer, Signers, UnknownReason, Verification};
+use antiwire_store::{RecordedSignature, SignatureStatus, SignerChange};
 
 /// What a check says about the signature of a program.
 pub(crate) struct Conclusion {
@@ -29,6 +29,11 @@ impl Conclusion {
             },
             signers,
         })
+    }
+
+    /// Whether `check`, which this is the conclusion of, came to what was found with `change`.
+    pub(crate) fn is_of(&self, change: &SignerChange, check: &Verification) -> bool {
+        change.sha256 == check.sha256 && change.found.as_ref().is_some_and(|found| self.is(found))
     }
 
     /// Whether the program carries the signature itself, rather than being listed in a catalog.
