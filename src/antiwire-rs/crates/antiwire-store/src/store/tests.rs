@@ -33,20 +33,6 @@ impl KeyStore for MemoryKeyStore {
     }
 }
 
-struct FixedKeyStore;
-
-impl KeyStore for FixedKeyStore {
-    fn load_key(
-        &self,
-    ) -> std::result::Result<Option<SecretBytes>, antiwire_secrets::KeyStoreError> {
-        Ok(Some(SecretBytes::new(vec![7; DB_KEY_LEN])))
-    }
-
-    fn save_key(&self, _key: &[u8]) -> std::result::Result<(), antiwire_secrets::KeyStoreError> {
-        unreachable!("fixed key is always available")
-    }
-}
-
 fn temp_store() -> (NamedTempFile, Store) {
     let file = NamedTempFile::with_suffix(".libsql").expect("temp file");
     let store = Store::open(file.path()).expect("open store");

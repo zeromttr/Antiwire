@@ -86,15 +86,11 @@ pub struct DomainDecisionPage {
     pub clean_count: u64,
 }
 
-pub(crate) fn default_scan_tier() -> String {
-    "basic".to_owned()
-}
-
 /// Coerces a stored scan tier to `basic` or `advanced`, defaulting to `basic`.
 pub(crate) fn normalize_scan_tier(tier: &str) -> String {
     if tier == "advanced" {
         "advanced".to_owned()
     } else {
-        default_scan_tier()
+        "basic".to_owned()
     }
 }

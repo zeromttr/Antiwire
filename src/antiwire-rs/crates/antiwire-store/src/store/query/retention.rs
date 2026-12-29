@@ -8,18 +8,45 @@
 
 use antiwire_tuning::LOG_RETENTION_PURGE_BATCH_SIZE;
 
-use crate::models::format_timestamp;
+use crate::models::{activity_bucket_start, format_timestamp, to_unix_nanos};
 use crate::{Store, StoreError};
+use rusqlite::ToSql;
 use time::OffsetDateTime;
 
 impl Store {
-    /// Runs one retention batch per auxiliary history table, using the log policy.
-    pub fn purge_history_before(&self, cutoff: Option<OffsetDateTime>) -> Result<u64, StoreError> {
-        let Some(cutoff) = cutoff else {
-            return Ok(0);
-        };
+    /// Deletes history from before `cutoff`, at most one batch per table, and
+    /// returns the number of rows deleted.
+    ///
+    /// An activity bucket is a 30-minute total keyed by its start, so the one
+    /// that `cutoff` falls in is kept whole.
+    ///
+    /// The space the rows took stays in the database file for new ones to use,
+    /// until [`Self::reclaim_space`] returns it.
+    pub fn purge_history_before(&self, cutoff: OffsetDateTime) -> Result<u64, StoreError> {
+        let connection_cutoff = to_unix_nanos(cutoff);
+        let connections = self.purge_batch(
+            "DELETE FROM connection_logs WHERE id IN (
+                SELECT id FROM connection_logs WHERE timestamp < ?1 ORDER BY timestamp LIMIT ?2)",
+            connection_cutoff,
+        )?;
+        // Bound the liveness set: a query can never again return a connection
+        // whose start was purged. A full batch may leave older rows for the
+        // next pass, and those keep their liveness until they are gone.
+        if connections < u64::from(LOG_RETENTION_PURGE_BATCH_SIZE) {
+            self.active_conns
+                .lock()
+                .retain(|(_, _, start)| *start >= connection_cutoff);
+        }
+
+        let buckets = self.purge_batch(
+            "DELETE FROM activity_buckets WHERE bucket_start IN (
+                SELECT bucket_start FROM activity_buckets WHERE bucket_start < ?1
+                ORDER BY bucket_start LIMIT ?2)",
+            format_timestamp(activity_bucket_start(cutoff)),
+        )?;
+
+        let mut removed = connections + buckets;
         let cutoff = format_timestamp(cutoff);
-        let mut removed = 0;
         for sql in [
             "DELETE FROM alerts WHERE id IN (SELECT id FROM alerts WHERE timestamp < ?1 ORDER BY timestamp LIMIT ?2)",
             "DELETE FROM domain_lookups WHERE domain IN (SELECT domain FROM domain_lookups WHERE fetched_at < ?1 ORDER BY fetched_at LIMIT ?2)",
@@ -30,12 +57,17 @@ impl Store {
                     (w.ip_address <> '' AND w.ip_address = d.ip_address))
                 ORDER BY d.last_seen LIMIT ?2)",
         ] {
-            removed += self.db.execute_cached(
-                sql,
-                rusqlite::params![cutoff, LOG_RETENTION_PURGE_BATCH_SIZE],
-            )?;
+            removed += self.purge_batch(sql, &cutoff)?;
         }
         Ok(removed)
+    }
+
+    /// Runs a `DELETE` that takes the cutoff as `?1` and the batch size as `?2`.
+    fn purge_batch(&self, sql: &str, cutoff: impl ToSql) -> Result<u64, StoreError> {
+        self.db.execute_cached(
+            sql,
+            rusqlite::params![cutoff, LOG_RETENTION_PURGE_BATCH_SIZE],
+        )
     }
 
     /// Returns one batch of the space deleted rows left to the filesystem, and
@@ -51,7 +83,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retention_batches_are_bounded_and_none_disables_deletion() {
+    fn retention_deletes_at_most_one_batch_per_table() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("db.sqlite")).unwrap();
         store
@@ -64,12 +96,9 @@ mod tests {
             INSERT INTO connection_logs(timestamp,last_seen) SELECT 0, 0 FROM n;",
             )
             .unwrap();
-        assert_eq!(store.purge_history_before(None).unwrap(), 0);
-        assert_eq!(store.purge_connection_logs_before(None).unwrap(), 0);
-        let cutoff = Some(OffsetDateTime::now_utc());
-        assert_eq!(store.purge_history_before(cutoff).unwrap(), 1000);
+        let cutoff = OffsetDateTime::now_utc();
+        assert_eq!(store.purge_history_before(cutoff).unwrap(), 2000);
         assert_eq!(store.list_alerts().unwrap().len(), 5);
-        assert_eq!(store.purge_connection_logs_before(cutoff).unwrap(), 1000);
         assert_eq!(
             store
                 .query_connection_logs(&crate::ConnectionLogQuery::default())
@@ -77,8 +106,8 @@ mod tests {
                 .total_count,
             5
         );
-        assert_eq!(store.purge_history_before(cutoff).unwrap(), 5);
-        assert_eq!(store.purge_connection_logs_before(cutoff).unwrap(), 5);
+        assert_eq!(store.purge_history_before(cutoff).unwrap(), 10);
+        assert_eq!(store.purge_history_before(cutoff).unwrap(), 0);
     }
 
     #[test]
@@ -94,10 +123,9 @@ mod tests {
             ('online','192.168.1.3','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z',1);
             INSERT INTO network_device_watches(mac_address) VALUES ('watched');
             INSERT INTO seen_domains(domain, first_seen) VALUES ('daily.test', 0);").unwrap();
-        assert_eq!(store.purge_history_before(None).unwrap(), 0);
         assert_eq!(
             store
-                .purge_history_before(Some(OffsetDateTime::now_utc()))
+                .purge_history_before(OffsetDateTime::now_utc())
                 .unwrap(),
             1
         );

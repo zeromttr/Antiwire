@@ -16,9 +16,7 @@ ring = { workspace = true }
 antiwire-policy = { workspace = true }
 antiwire-secrets = { workspace = true }
 antiwire-tuning = { workspace = true }
-aes = "0.9"
 data-encoding = { workspace = true }
-cbc = "0.2"
 getrandom = "0.4"
 parking_lot = { workspace = true }
 moka = { workspace = true, features = ["sync"] }

@@ -1,10 +1,9 @@
-//! Writing connection history: batches of updates, late attribution and
-//! domains, and the purge of old rows.
+//! Writing connection history: batches of updates, and late attribution
+//! and domains.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use antiwire_tuning::LOG_RETENTION_PURGE_BATCH_SIZE;
 use rusqlite::{OptionalExtension, types::Value};
 use time::OffsetDateTime;
 
@@ -51,7 +50,7 @@ impl Store {
         //
         // The in-memory liveness set (`active_conns`) is updated only after the
         // transaction commits: a rolled-back batch must not mark triples active.
-        let pending_liveness = self.db.transaction_with(|tx| {
+        let pending_liveness = self.db.transaction(|tx| {
             // Rows already persisted, plus rows inserted earlier in this batch:
             // two flushes for one connection may arrive in a single call, and
             // the second must advance the first rather than fork a duplicate.
@@ -190,7 +189,7 @@ impl Store {
         if upgrades.is_empty() {
             return Ok(Vec::new());
         }
-        self.db.transaction_with(|tx| {
+        self.db.transaction(|tx| {
             let mut find = tx.prepare_cached(
                 "SELECT id, dst_domain FROM connection_logs
                   WHERE conn_id = ?1 AND conn_pid = ?2 AND timestamp = ?3
@@ -227,29 +226,6 @@ impl Store {
             }
             Ok(found)
         })
-    }
-
-    /// Deletes one batch of old connection logs. A missing cutoff disables retention.
-    pub fn purge_connection_logs_before(&self, cutoff: Option<OffsetDateTime>) -> Result<u64> {
-        let Some(cutoff) = cutoff else {
-            return Ok(0);
-        };
-        let cutoff = to_unix_nanos(cutoff);
-        let deleted = self.db.execute(
-            "DELETE FROM connection_logs WHERE id IN (
-                SELECT id FROM connection_logs WHERE timestamp < ?1 ORDER BY timestamp LIMIT ?2
-             )",
-            rusqlite::params![cutoff, LOG_RETENTION_PURGE_BATCH_SIZE],
-        )?;
-        // Bound the liveness set: triples whose connection start was purged
-        // can never be returned by a query again.
-        if deleted < u64::from(LOG_RETENTION_PURGE_BATCH_SIZE) {
-            let mut active = self.active_conns.lock();
-            // A bounded pass may leave older rows for the next pass. Do not
-            // drop their liveness until all old rows have been removed.
-            active.retain(|(_, _, start)| *start >= cutoff);
-        }
-        Ok(deleted)
     }
 }
 

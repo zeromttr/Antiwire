@@ -6,7 +6,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::retention::{RetentionPolicy, purge_connection_logs};
+use crate::retention::{RetentionPolicy, purge_expired_history};
 
 /// Runs `work` on the blocking pool: SQLite calls must not hold a runtime
 /// worker. `None` when the blocking task panicked or was cancelled.
@@ -48,7 +48,7 @@ async fn drain(
 /// Deletes one batch of expired history by the saved retention policy.
 fn purge_expired(store: &Store) -> Result<bool, StoreError> {
     let policy = RetentionPolicy::from_settings(&store.get_settings()?);
-    let removed = purge_connection_logs(store, &policy)?;
+    let removed = purge_expired_history(store, &policy)?;
     if removed > 0 {
         info!(removed, "purged expired history");
     }
@@ -111,6 +111,7 @@ impl Drop for RetentionScheduler {
 mod tests {
     use super::*;
     use antiwire_secrets::UnixSecureFileKeyProvider;
+    use antiwire_store::DnsBlock;
     use std::time::Duration;
     use tempfile::tempdir;
 
@@ -133,16 +134,19 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path().join("db.sqlite")).unwrap());
         let now = time::OffsetDateTime::now_utc();
-        let names: Vec<_> = (0..2_000)
-            .map(|index| {
-                let domain = format!("{index}.{}.example", "long".repeat(50));
-                (0, domain, now, String::new(), String::new())
+        let blocks: Vec<_> = (0..2_000)
+            .map(|index| DnsBlock {
+                app_id: 0,
+                app_path: String::new(),
+                domain: format!("{index}.{}.example", "long".repeat(50)),
+                timestamp: now,
+                blocklist_names: String::new(),
             })
             .collect();
-        store.insert_dns_block_logs(&names).unwrap();
+        store.insert_dns_block_logs(&blocks).unwrap();
         let full = store.disk_size_bytes().unwrap();
         while store
-            .purge_connection_logs_before(Some(now + time::Duration::hours(1)))
+            .purge_history_before(now + time::Duration::hours(1))
             .unwrap()
             > 0
         {}

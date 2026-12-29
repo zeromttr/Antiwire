@@ -118,25 +118,12 @@ pub struct DaemonSetting {
     pub updated_at: OffsetDateTime,
 }
 
-fn default_wazuh_transport() -> String {
-    "file".to_owned()
-}
-
-fn default_wazuh_port() -> i32 {
-    514
-}
-
-fn default_wazuh_protocol() -> String {
-    "udp".to_owned()
-}
-
-pub(crate) fn default_ai_decision_mode() -> String {
+fn default_ai_decision_mode() -> String {
     "retroactive".to_owned()
 }
 
-pub(crate) fn default_ai_confidence() -> i32 {
-    80
-}
+/// The score a category requires until the user picks another.
+const DEFAULT_AI_CONFIDENCE: i32 = 80;
 
 /// Lowest score a category can require. Below this, classifications are too
 /// uncertain to treat as a decision.
@@ -154,7 +141,7 @@ pub(crate) fn normalize_ai_decision_mode(mode: &str) -> String {
     }
 }
 
-pub(crate) fn default_ai_action() -> String {
+fn default_ai_action() -> String {
     "record".to_owned()
 }
 
@@ -181,42 +168,6 @@ pub(crate) fn normalize_ai_action(action: &str) -> String {
     } else {
         default_ai_action()
     }
-}
-
-fn default_log_retention_days() -> i32 {
-    antiwire_tuning::DEFAULT_LOG_RETENTION_DAYS
-}
-
-fn default_dns_protocol() -> String {
-    "doh".to_owned()
-}
-
-fn default_doh_provider() -> String {
-    "cloudflare".to_owned()
-}
-
-fn default_hosts_lists() -> String {
-    "hagezi_light".to_owned()
-}
-
-fn default_hosts_frequency() -> String {
-    "24hours".to_owned()
-}
-
-fn default_dns_block_mode() -> String {
-    "sinkhole".to_owned()
-}
-
-fn default_new_domain_max_age_days() -> u32 {
-    30
-}
-
-fn default_mapping_interval() -> i32 {
-    30
-}
-
-fn default_min_datetime() -> OffsetDateTime {
-    OffsetDateTime::UNIX_EPOCH
 }
 
 impl DaemonSetting {
@@ -273,11 +224,11 @@ impl Default for DaemonSetting {
         Self {
             id: 1,
             siem_enabled: false,
-            wazuh_transport: default_wazuh_transport(),
+            wazuh_transport: "file".to_owned(),
             wazuh_file_path: String::new(),
             wazuh_manager_host: String::new(),
-            wazuh_manager_port: default_wazuh_port(),
-            wazuh_protocol: default_wazuh_protocol(),
+            wazuh_manager_port: 514,
+            wazuh_protocol: "udp".to_owned(),
             siem_file_enabled: true,
             siem_syslog_enabled: false,
             siem_webhook_enabled: false,
@@ -292,14 +243,14 @@ impl Default for DaemonSetting {
             ai_enabled: false,
             ai_api_key: SecretBytes::default(),
             ai_decision_mode: default_ai_decision_mode(),
-            ai_confidence_advertising: default_ai_confidence(),
-            ai_confidence_tracking: default_ai_confidence(),
-            ai_confidence_telemetry: default_ai_confidence(),
-            ai_confidence_analytics: default_ai_confidence(),
-            ai_confidence_malicious: default_ai_confidence(),
-            ai_confidence_fraud: default_ai_confidence(),
-            ai_confidence_cryptomining: default_ai_confidence(),
-            ai_confidence_tunnel: default_ai_confidence(),
+            ai_confidence_advertising: DEFAULT_AI_CONFIDENCE,
+            ai_confidence_tracking: DEFAULT_AI_CONFIDENCE,
+            ai_confidence_telemetry: DEFAULT_AI_CONFIDENCE,
+            ai_confidence_analytics: DEFAULT_AI_CONFIDENCE,
+            ai_confidence_malicious: DEFAULT_AI_CONFIDENCE,
+            ai_confidence_fraud: DEFAULT_AI_CONFIDENCE,
+            ai_confidence_cryptomining: DEFAULT_AI_CONFIDENCE,
+            ai_confidence_tunnel: DEFAULT_AI_CONFIDENCE,
             ai_advertising_enabled: true,
             ai_advertising_action: default_ai_action(),
             ai_tracking_enabled: true,
@@ -318,16 +269,16 @@ impl Default for DaemonSetting {
             ai_tunnel_action: default_ai_action(),
             save_domain_lookups: false,
             log_retention_enabled: true,
-            log_retention_days: default_log_retention_days(),
+            log_retention_days: antiwire_tuning::DEFAULT_LOG_RETENTION_DAYS,
             dns_resolver_enabled: true,
-            dns_protocol: default_dns_protocol(),
+            dns_protocol: "doh".to_owned(),
             doh_blocking_enabled: true,
-            doh_provider: default_doh_provider(),
+            doh_provider: "cloudflare".to_owned(),
             doh_custom_url: String::new(),
             hosts_blocklist_enabled: false,
-            hosts_blocklist_selected_lists: default_hosts_lists(),
-            hosts_blocklist_update_frequency: default_hosts_frequency(),
-            hosts_blocklist_last_updated: default_min_datetime(),
+            hosts_blocklist_selected_lists: "hagezi_light".to_owned(),
+            hosts_blocklist_update_frequency: "24hours".to_owned(),
+            hosts_blocklist_last_updated: OffsetDateTime::UNIX_EPOCH,
             hosts_blocklist_custom_urls: String::new(),
             notify_every_connection: false,
             notify_new_connection: false,
@@ -337,22 +288,22 @@ impl Default for DaemonSetting {
             geoip_enabled: false,
             log_daemon_connections: false,
             power_user_settings_enabled: false,
-            dns_block_response_mode: default_dns_block_mode(),
+            dns_block_response_mode: "sinkhole".to_owned(),
             dns_block_custom_ip: String::new(),
             dns_rebinding_protection_enabled: false,
             dns_answer_local_names_enabled: true,
             dns_new_domain_blocking_enabled: false,
-            dns_new_domain_max_age_days: default_new_domain_max_age_days(),
+            dns_new_domain_max_age_days: 30,
             update_channel: default_update_channel(),
             update_check_interval_hours: antiwire_tuning::DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
             private_relay_compatibility: false,
             windivert_enabled: false,
             dns_bypass_blocking_enabled: false,
             network_mapping_auto_enabled: false,
-            network_mapping_interval_minutes: default_mapping_interval(),
+            network_mapping_interval_minutes: 30,
             network_mapping_baseline_established: false,
-            oui_database_last_updated: default_min_datetime(),
-            geoip_database_last_updated: default_min_datetime(),
+            oui_database_last_updated: OffsetDateTime::UNIX_EPOCH,
+            geoip_database_last_updated: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::now_utc(),
         }
     }

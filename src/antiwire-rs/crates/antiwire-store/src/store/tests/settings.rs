@@ -1,4 +1,3 @@
-use antiwire_secrets::SecretBytes;
 use tempfile::NamedTempFile;
 use time::macros::datetime;
 
@@ -261,41 +260,6 @@ fn settings_encrypt_siem_token_and_read_a_legacy_plaintext_one() {
         store.get_settings().expect("reload").siem_auth_token,
         "Bearer hunter2"
     );
-}
-
-#[test]
-fn legacy_v1_setting_is_rewritten_on_update() {
-    let file = NamedTempFile::with_suffix(".libsql").expect("temp file");
-    let store =
-        Store::open_with_keystore(file.path(), &FixedKeyStore).expect("open with fixed key");
-    let key = SecretBytes::new(vec![7; DB_KEY_LEN]);
-    let legacy = crate::crypto::encrypt_v1_for_test("legacy-token", &key);
-    store
-        .db
-        .execute(
-            "UPDATE daemon_settings SET ai_api_key = ?1 WHERE id = 1",
-            [&legacy],
-        )
-        .expect("insert legacy setting");
-
-    let settings = store.get_settings().expect("read legacy setting");
-    assert_eq!(
-        settings.ai_api_key.expose_secret(),
-        b"legacy-token".as_slice()
-    );
-    store
-        .update_settings(&settings)
-        .expect("rewrite legacy setting");
-
-    let stored: String = store
-        .db
-        .query_row(
-            "SELECT ai_api_key FROM daemon_settings WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )
-        .expect("raw encrypted setting");
-    assert!(stored.starts_with("enc:v2:"));
 }
 
 #[test]

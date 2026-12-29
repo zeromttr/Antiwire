@@ -95,7 +95,7 @@ fn a_failed_transaction_leaves_no_rule_behind() {
     let (_file, store) = temp_store();
     let rule = country_rule();
 
-    let outcome: Result<i32> = store.db.transaction_with(|tx| {
+    let outcome: Result<i32> = store.db.transaction(|tx| {
         tx.execute(
             "INSERT INTO firewall_rules (target_type, target_value, action, direction, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",

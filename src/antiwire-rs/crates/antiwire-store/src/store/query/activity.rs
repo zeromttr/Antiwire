@@ -8,8 +8,6 @@ use std::collections::HashMap;
 use rusqlite::Row;
 use time::OffsetDateTime;
 
-use antiwire_tuning::LOG_RETENTION_PURGE_BATCH_SIZE;
-
 use crate::error::Result;
 use crate::models::{ActivityBucket, format_timestamp};
 
@@ -17,20 +15,6 @@ use crate::store::Store;
 use crate::store::get_timestamp;
 
 impl Store {
-    /// Deletes one batch of activity buckets that start before `cutoff`.
-    pub fn purge_activity_buckets_before(&self, cutoff: Option<OffsetDateTime>) -> Result<u64> {
-        let Some(cutoff) = cutoff else {
-            return Ok(0);
-        };
-        let cutoff = format_timestamp(cutoff);
-        self.db.execute(
-            "DELETE FROM activity_buckets WHERE bucket_start IN (
-                SELECT bucket_start FROM activity_buckets WHERE bucket_start < ?1 ORDER BY bucket_start LIMIT ?2
-             )",
-            rusqlite::params![cutoff, LOG_RETENTION_PURGE_BATCH_SIZE],
-        )
-    }
-
     /// Returns 30-minute activity buckets from `since` (inclusive) through `until` (exclusive).
     ///
     /// The result is bounded: an inverted window returns no rows without

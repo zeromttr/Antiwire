@@ -156,13 +156,6 @@ impl Db {
         Ok(affected as u64)
     }
 
-    /// Executes one insert and returns its row id while holding the connection lock.
-    pub(crate) fn execute_insert<P: rusqlite::Params>(&self, sql: &str, params: P) -> Result<i64> {
-        let conn = self.conn.lock();
-        conn.execute(sql, params)?;
-        Ok(conn.last_insert_rowid())
-    }
-
     pub(crate) fn query_row<T, F, P>(&self, sql: &str, params: P, map: F) -> Result<T>
     where
         P: rusqlite::Params,
@@ -198,13 +191,6 @@ impl Db {
             .map_err(StoreError::from)
     }
 
-    pub(crate) fn transaction<F>(&self, f: F) -> Result<()>
-    where
-        F: FnOnce(&Transaction<'_>) -> Result<()>,
-    {
-        self.transaction_with(f)
-    }
-
     /// Reads multiple results from one committed WAL snapshot.
     pub(crate) fn read_snapshot<T, F>(&self, read: F) -> Result<T>
     where
@@ -217,12 +203,9 @@ impl Db {
         Ok(value)
     }
 
-    /// Runs `f` in a transaction and returns its value.
-    ///
-    /// Use when the work inside the transaction produces something the caller
-    /// needs — an inserted row id, say — which [`Self::transaction`] cannot
-    /// hand back.
-    pub(crate) fn transaction_with<T, F>(&self, f: F) -> Result<T>
+    /// Runs `f` in a transaction and returns its value. An error from `f`
+    /// undoes everything it wrote.
+    pub(crate) fn transaction<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&Transaction<'_>) -> Result<T>,
     {
