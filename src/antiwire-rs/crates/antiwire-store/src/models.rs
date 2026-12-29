@@ -36,13 +36,10 @@ pub struct ApplicationSighting {
     pub app_id: i32,
     /// A new application row was inserted for this executable path.
     pub is_new_application: bool,
-    /// An existing identity's stored location moved to a new path, typically a
-    /// version bump inside the same install family.
-    pub path_changed: bool,
-    /// Another row already carried this name from a different location, so the
-    /// new row is a move (or an impersonation) rather than a first sighting.
-    /// For an existing identity whose path moved, this is the previous
-    /// location of the same row.
+    /// For a new row, the location of another one that already carried this name, which
+    /// makes the new row a move (or an impersonation) rather than a first sighting. For
+    /// a known row whose program moved, typically by a version bump inside the same
+    /// install family, the location it had before.
     pub previous_path: Option<String>,
 }
 
@@ -404,7 +401,7 @@ pub struct DomainDecision {
     pub verdict: String,
     pub top_category: String,
     pub top_score: f64,
-    /// `basic` or `advanced`; advanced scans are not implemented yet.
+    /// `basic` or `advanced`.
     pub scan_tier: String,
     pub first_seen: OffsetDateTime,
     pub updated_at: OffsetDateTime,

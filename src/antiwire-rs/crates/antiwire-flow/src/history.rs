@@ -45,7 +45,7 @@ const RETRY: Backoff = Backoff::new(Duration::from_millis(100), Duration::from_s
 const PASSES_AT_STOP: u32 = 4;
 
 /// What is done once a row is written.
-pub type Then = Box<dyn FnOnce() + Send>;
+type Then = Box<dyn FnOnce() + Send>;
 
 /// What a connection's row is to be given.
 pub struct RowChange {

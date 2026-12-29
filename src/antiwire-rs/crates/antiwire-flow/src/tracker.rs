@@ -61,7 +61,7 @@ const TOP_DESTINATIONS: usize = 3;
 
 /// One application owning live flows (see [`FlowTracker::active_applications`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ActiveApplication {
+pub(crate) struct ActiveApplication {
     /// Stable identity (see `program_key`), for pairing snapshots.
     pub key: String,
     pub app_name: String,
@@ -379,7 +379,7 @@ impl<S: FlowStore> FlowTracker<S> {
     /// and their busiest destinations. Unattributed flows are left out, as in
     /// [`Self::active_application_count`].
     #[must_use]
-    pub fn active_applications(&self) -> Vec<ActiveApplication> {
+    pub(crate) fn active_applications(&self) -> Vec<ActiveApplication> {
         struct Acc {
             app_name: String,
             app_path: String,

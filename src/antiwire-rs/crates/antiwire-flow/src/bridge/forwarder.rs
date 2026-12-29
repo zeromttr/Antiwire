@@ -10,9 +10,9 @@
 //! tracker in queue order and waits for channel room, so one queue holds
 //! everything the tracker has not taken yet.
 //!
-//! Evidence does not wait in that queue. What is told of a process, a DNS
-//! query or its answer helps to name other events, and a blocked lookup waits
-//! only a moment for it, less than the tracker can fall behind during a burst.
+//! Evidence does not wait in that queue. A DNS answer names the connections
+//! opened to its addresses, and one of them can be looked up before the
+//! tracker, which falls behind during a burst, would have got to the answer.
 //! The collector hands each event to the forwarder's `take_evidence` first,
 //! and queues only what that leaves.
 //!

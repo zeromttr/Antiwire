@@ -71,9 +71,9 @@ pub fn executable_name(path: &str) -> String {
 }
 
 /// Returns true when `path` is an absolute executable location acceptable from
-/// untrusted metadata (`FlowMeta`), rather than a path-shaped display string.
+/// untrusted metadata (`ProcessIdentity`), rather than a path-shaped display string.
 ///
-/// The producer today is netmet, but `FlowMeta` is a plain struct with public
+/// The producer today is netmet, but `ProcessIdentity` is a plain struct with public
 /// fields, which any code can build. Anything that later feeds metadata from
 /// an IPC or plugin boundary must not be able to claim a relative name, a
 /// synthetic identity, or a string carrying control characters. A path that

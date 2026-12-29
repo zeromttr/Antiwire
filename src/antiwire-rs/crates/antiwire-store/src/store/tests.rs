@@ -436,7 +436,6 @@ fn a_version_bump_joins_the_existing_application_and_reports_the_move() {
         )
         .expect("first version");
     assert!(first.is_new_application);
-    assert!(!first.path_changed);
 
     let updated = store
         .record_application_sighting(
@@ -450,7 +449,6 @@ fn a_version_bump_joins_the_existing_application_and_reports_the_move() {
 
     assert_eq!(updated.app_id, first.app_id);
     assert!(!updated.is_new_application);
-    assert!(updated.path_changed);
     assert_eq!(
         updated.previous_path.as_deref(),
         Some(r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.5\GitHubDesktop.exe")
@@ -479,7 +477,6 @@ fn a_version_bump_joins_the_existing_application_and_reports_the_move() {
         )
         .expect("same version");
     assert_eq!(again.app_id, first.app_id);
-    assert!(!again.path_changed);
     assert_eq!(again.previous_path, None);
 }
 

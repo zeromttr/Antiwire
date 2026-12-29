@@ -133,8 +133,7 @@ pub(super) fn connection_log_to_traffic_event<S: BuildHasher>(
         blocklist_names: antiwire_store::decode_blocklist_names(&log.blocklist_names),
         id: log.id,
         closed_at: log.closed_at.map_or(0, datetime_to_unix_secs),
-        // A closed row is never active, even if its triple is still tracked
-        // for a reopened successor. Legacy rows stay inactive.
+        // A closed row is never active, whatever its flag still says.
         is_active: log.is_active && log.closed_at.is_none(),
     }
 }

@@ -26,7 +26,7 @@ impl crate::store::Store {
     /// returned [`ApplicationSighting`] carries that location in
     /// `previous_path` so the caller can raise the move (or the impersonation).
     /// An existing identity whose path moved reports the same way with
-    /// `is_new_application` false and `path_changed` true.
+    /// `is_new_application` false.
     ///
     /// A process known by name only carries no location, so it joins only the row of
     /// processes known by that name, and never a program's: the name cannot tell which
@@ -70,13 +70,12 @@ impl crate::store::Store {
                 if app.kind != AppKind::NameOnly {
                     record_path_history(tx, known.id, &app.path, seen_at)?;
                 }
-                let path_changed =
+                let moved =
                     app.kind == AppKind::Program && !known.path.eq_ignore_ascii_case(&app.path);
                 return Ok(ApplicationSighting {
                     app_id: known.id,
                     is_new_application: false,
-                    path_changed,
-                    previous_path: path_changed.then_some(known.path),
+                    previous_path: moved.then_some(known.path),
                 });
             }
 
@@ -113,7 +112,6 @@ impl crate::store::Store {
             Ok(ApplicationSighting {
                 app_id,
                 is_new_application: true,
-                path_changed: false,
                 previous_path,
             })
         })
