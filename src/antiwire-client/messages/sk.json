@@ -1306,7 +1306,7 @@
   "app_history_loading": "Načítava sa história…",
   "app_history_failed": "Históriu sa nepodarilo načítať",
   "app_history_signatures": "Podpisy",
-  "app_history_signatures_unchecked": "Zatiaľ neskontrolované. Antiwire kontroluje podpis programu, keď program používa sieť. Niektoré programy sa skontrolovať nedajú, napríklad aplikácie z Microsoft Store a služby, ktoré zdieľajú hostiteľský proces.",
+  "app_history_signatures_unchecked": "Zatiaľ neskontrolované. Antiwire kontroluje podpis programu, keď program používa sieť. Niektoré programy sa skontrolovať nedajú, napríklad služby, ktoré zdieľajú hostiteľský proces.",
   "app_history_signatures_unsupported": "Programy v tomto systéme nemajú podpis, ktorý by Antiwire mohol skontrolovať.",
   "app_history_signer_unreadable": "Meno podpisovateľa sa nepodarilo prečítať",
   "app_history_status_verified": "Overené",

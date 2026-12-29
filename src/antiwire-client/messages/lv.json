@@ -1306,7 +1306,7 @@
   "app_history_loading": "Notiek vēstures ielāde…",
   "app_history_failed": "Vēsturi neizdevās ielādēt",
   "app_history_signatures": "Paraksti",
-  "app_history_signatures_unchecked": "Vēl nav pārbaudīts. Antiwire pārbauda programmas parakstu, kad programma izmanto tīklu. Dažas programmas nevar pārbaudīt, piemēram, Microsoft Store lietotnes un pakalpojumus, kas koplieto resursdatora procesu.",
+  "app_history_signatures_unchecked": "Vēl nav pārbaudīts. Antiwire pārbauda programmas parakstu, kad programma izmanto tīklu. Dažas programmas nevar pārbaudīt, piemēram, pakalpojumus, kas koplieto resursdatora procesu.",
   "app_history_signatures_unsupported": "Šīs sistēmas programmām nav paraksta, ko Antiwire varētu pārbaudīt.",
   "app_history_signer_unreadable": "Parakstītāja vārdu neizdevās nolasīt",
   "app_history_status_verified": "Apstiprināts",

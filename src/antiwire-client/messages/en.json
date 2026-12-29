@@ -1306,7 +1306,7 @@
   "app_history_loading": "Loading the history…",
   "app_history_failed": "The history could not be loaded",
   "app_history_signatures": "Signatures",
-  "app_history_signatures_unchecked": "Not checked yet. Antiwire checks a program's signature when the program uses the network. Some programs cannot be checked, such as Microsoft Store apps and services that share a host process.",
+  "app_history_signatures_unchecked": "Not checked yet. Antiwire checks a program's signature when the program uses the network. Some programs cannot be checked, such as services that share a host process.",
   "app_history_signatures_unsupported": "Programs on this system carry no signature that Antiwire could check.",
   "app_history_signer_unreadable": "The signer's name could not be read",
   "app_history_status_verified": "Verified",

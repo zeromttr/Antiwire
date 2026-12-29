@@ -1306,7 +1306,7 @@
   "app_history_loading": "Nalaganje zgodovine…",
   "app_history_failed": "Zgodovine ni bilo mogoče naložiti",
   "app_history_signatures": "Podpisi",
-  "app_history_signatures_unchecked": "Še ni preverjeno. Antiwire preveri podpis programa, ko program uporablja omrežje. Nekaterih programov ni mogoče preveriti, na primer aplikacij iz trgovine Microsoft Store in storitev, ki si delijo gostiteljski proces.",
+  "app_history_signatures_unchecked": "Še ni preverjeno. Antiwire preveri podpis programa, ko program uporablja omrežje. Nekaterih programov ni mogoče preveriti, na primer storitev, ki si delijo gostiteljski proces.",
   "app_history_signatures_unsupported": "Programi v tem sistemu nimajo podpisa, ki bi ga Antiwire lahko preveril.",
   "app_history_signer_unreadable": "Imena podpisnika ni bilo mogoče prebrati",
   "app_history_status_verified": "Preverjeno",

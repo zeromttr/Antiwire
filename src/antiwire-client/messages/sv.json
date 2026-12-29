@@ -1306,7 +1306,7 @@
   "app_history_loading": "Läser in historiken…",
   "app_history_failed": "Historiken kunde inte läsas in",
   "app_history_signatures": "Signaturer",
-  "app_history_signatures_unchecked": "Inte kontrollerad ännu. Antiwire kontrollerar ett programs signatur när programmet använder nätverket. Vissa program kan inte kontrolleras, till exempel appar från Microsoft Store och tjänster som delar en värdprocess.",
+  "app_history_signatures_unchecked": "Inte kontrollerad ännu. Antiwire kontrollerar ett programs signatur när programmet använder nätverket. Vissa program kan inte kontrolleras, till exempel tjänster som delar en värdprocess.",
   "app_history_signatures_unsupported": "Program i det här systemet har ingen signatur som Antiwire kan kontrollera.",
   "app_history_signer_unreadable": "Undertecknarens namn kunde inte läsas",
   "app_history_status_verified": "Verifierad",

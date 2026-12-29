@@ -1306,7 +1306,7 @@
   "app_history_loading": "Geschiedenis laden…",
   "app_history_failed": "De geschiedenis kon niet worden geladen",
   "app_history_signatures": "Handtekeningen",
-  "app_history_signatures_unchecked": "Nog niet gecontroleerd. Antiwire controleert de handtekening van een programma wanneer het programma het netwerk gebruikt. Sommige programma’s kunnen niet worden gecontroleerd, zoals apps uit de Microsoft Store en services die een hostproces delen.",
+  "app_history_signatures_unchecked": "Nog niet gecontroleerd. Antiwire controleert de handtekening van een programma wanneer het programma het netwerk gebruikt. Sommige programma’s kunnen niet worden gecontroleerd, zoals services die een hostproces delen.",
   "app_history_signatures_unsupported": "Programma’s op dit systeem hebben geen handtekening die Antiwire kan controleren.",
   "app_history_signer_unreadable": "De naam van de ondertekenaar kon niet worden gelezen",
   "app_history_status_verified": "Geverifieerd",

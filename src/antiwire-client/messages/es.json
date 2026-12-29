@@ -1306,7 +1306,7 @@
   "app_history_loading": "Cargando el historial…",
   "app_history_failed": "No se pudo cargar el historial",
   "app_history_signatures": "Firmas",
-  "app_history_signatures_unchecked": "Aún sin comprobar. Antiwire comprueba la firma de un programa cuando este usa la red. Algunos programas no se pueden comprobar, como las aplicaciones de Microsoft Store y los servicios que comparten un proceso anfitrión.",
+  "app_history_signatures_unchecked": "Aún sin comprobar. Antiwire comprueba la firma de un programa cuando este usa la red. Algunos programas no se pueden comprobar, como los servicios que comparten un proceso anfitrión.",
   "app_history_signatures_unsupported": "Los programas de este sistema no llevan ninguna firma que Antiwire pueda comprobar.",
   "app_history_signer_unreadable": "No se pudo leer el nombre del firmante",
   "app_history_status_verified": "Verificada",

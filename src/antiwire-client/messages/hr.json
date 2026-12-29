@@ -1306,7 +1306,7 @@
   "app_history_loading": "Učitavanje povijesti…",
   "app_history_failed": "Povijest nije moguće učitati",
   "app_history_signatures": "Potpisi",
-  "app_history_signatures_unchecked": "Još nije provjereno. Antiwire provjerava potpis programa kada program koristi mrežu. Neke programe nije moguće provjeriti, primjerice aplikacije iz trgovine Microsoft Store i usluge koje dijele proces domaćina.",
+  "app_history_signatures_unchecked": "Još nije provjereno. Antiwire provjerava potpis programa kada program koristi mrežu. Neke programe nije moguće provjeriti, primjerice usluge koje dijele proces domaćina.",
   "app_history_signatures_unsupported": "Programi na ovom sustavu nemaju potpis koji bi Antiwire mogao provjeriti.",
   "app_history_signer_unreadable": "Ime potpisnika nije moguće pročitati",
   "app_history_status_verified": "Provjereno",

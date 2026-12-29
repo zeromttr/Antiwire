@@ -1306,7 +1306,7 @@
   "app_history_loading": "Előzmények betöltése…",
   "app_history_failed": "Az előzményeket nem sikerült betölteni",
   "app_history_signatures": "Aláírások",
-  "app_history_signatures_unchecked": "Még nincs ellenőrizve. Az Antiwire akkor ellenőrzi egy program aláírását, amikor a program a hálózatot használja. Egyes programok nem ellenőrizhetők, például a Microsoft Store alkalmazásai és a közös gazdafolyamatot használó szolgáltatások.",
+  "app_history_signatures_unchecked": "Még nincs ellenőrizve. Az Antiwire akkor ellenőrzi egy program aláírását, amikor a program a hálózatot használja. Egyes programok nem ellenőrizhetők, például a közös gazdafolyamatot használó szolgáltatások.",
   "app_history_signatures_unsupported": "Ezen a rendszeren a programoknak nincs olyan aláírásuk, amelyet az Antiwire ellenőrizhetne.",
   "app_history_signer_unreadable": "Az aláíró nevét nem sikerült kiolvasni",
   "app_history_status_verified": "Ellenőrzött",
