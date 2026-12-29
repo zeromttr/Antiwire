@@ -28,7 +28,8 @@ mod listing;
 mod tests;
 
 use conditions::{
-    map_filter_action, rule_conditions, AppIdBlob, ConditionStorage, FilterShape, ListedCondition,
+    goes_first, map_filter_action, rule_conditions, weight_of, AppIdBlob, ConditionStorage,
+    FilterShape, ListedCondition,
 };
 
 fn pwstr(h: &HSTRING) -> windows::core::PWSTR {
@@ -268,6 +269,7 @@ impl WfpEngine {
             providerKey: &raw mut provider_key,
             layerKey: layer,
             subLayerKey: self.sublayer_key,
+            weight: weight_of(rule),
             numFilterConditions: u32::try_from(conditions.len())
                 .map_err(|_| Error::new(ErrorKind::Internal, "too many WFP filter conditions"))?,
             filterCondition: conditions.as_ptr().cast_mut(),
@@ -313,6 +315,7 @@ fn expected_filter_shape(rule: &Rule, slot: &FilterSlot<'_>, app_id: Vec<u8>) ->
     FilterShape::new(
         slot.layer(),
         map_filter_action(rule.action()),
+        goes_first(rule),
         rule_conditions(rule, slot.remote)
             .chain(app_id.map(ListedCondition::AppId))
             .collect(),

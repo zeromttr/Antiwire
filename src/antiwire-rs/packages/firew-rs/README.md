@@ -20,6 +20,8 @@ rejected before native mutation with a structured capability error.
   processes with `CAP_NET_RAW` can set it too. PF reserves UID 2147483647 for unknown
   ownership and rejects that value and higher IDs here. Loading a PF anchor preserves
   existing connection states.
+- On Windows a block on an application wins over every allow rule of the same manager, also
+  over one that matches the traffic more closely.
 - DNS names are normalized lowercase ASCII hostnames. Domain-backed rules require
   memory mode because persistent DNS intent needs a separate long-running agent.
 

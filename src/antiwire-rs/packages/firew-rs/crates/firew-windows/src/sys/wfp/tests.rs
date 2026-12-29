@@ -1,8 +1,9 @@
 use firew_core::{Action, RuleKey};
 use firew_sys::{ManagedMarker, ManagedNamespace};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_RANGE,
-    FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT8, FWP_V4_ADDR_MASK,
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB_TYPE, FWP_EMPTY, FWP_MATCH_EQUAL,
+    FWP_MATCH_RANGE, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_MASK,
+    FWP_VALUE0, FWP_VALUE0_0,
 };
 
 use super::conditions::{match_type_for, FilterShape, ListedCondition};
@@ -69,7 +70,12 @@ fn grouping_keeps_complete_rules_and_quarantines_the_rest() {
             filter_id: 30,
             name: "renamed by hand".to_owned(),
             rule: None,
-            shape: FilterShape::new(windows::core::GUID::zeroed(), FWP_ACTION_BLOCK, Vec::new()),
+            shape: FilterShape::new(
+                windows::core::GUID::zeroed(),
+                FWP_ACTION_BLOCK,
+                false,
+                Vec::new(),
+            ),
         },
     ];
 
@@ -137,7 +143,7 @@ fn group_with_edited_part(rule: &Rule, edited: usize, shape: &FilterShape) -> bo
 fn edited(shape: &FilterShape, edit: impl FnOnce(&mut Vec<ListedCondition>)) -> FilterShape {
     let mut conditions = shape.conditions.clone();
     edit(&mut conditions);
-    FilterShape::new(shape.layer, shape.action, conditions)
+    FilterShape::new(shape.layer, shape.action, shape.first, conditions)
 }
 
 #[test]
@@ -192,6 +198,18 @@ fn a_filter_moved_to_another_layer_or_action_is_not_trusted_by_name() {
 }
 
 #[test]
+fn a_filter_that_lost_or_gained_precedence_is_not_trusted_by_name() {
+    let rule = tcp_https_block(Direction::Both);
+    let installed = shape_of(&rule, 1);
+    let moved = FilterShape {
+        first: !installed.first,
+        ..installed.clone()
+    };
+    assert!(group_with_edited_part(&rule, 1, &installed));
+    assert!(!group_with_edited_part(&rule, 1, &moved));
+}
+
+#[test]
 fn an_application_id_that_cannot_be_computed_matches_any_id_bytes() {
     let rule = Rule::builder("shaped", Action::Block, Direction::Outbound)
         .application_path(r"C:\missing\app.exe")
@@ -240,6 +258,52 @@ fn native_conditions_round_trip_for_both_families_and_port_kinds() {
         let listed = unsafe { FilterShape::of_listed(&filter) };
         assert_eq!(listed, expected);
     }
+}
+
+#[test]
+fn only_a_block_on_an_application_asks_for_the_first_weight_range() {
+    let on_application = |action| {
+        Rule::builder("first", action, Direction::Outbound)
+            .application_path(r"C:\apps\app.exe")
+            .build()
+            .expect("rule")
+    };
+    // A block on addresses leaves room for an allow rule on some of them.
+    for rule in [
+        tcp_https_block(Direction::Outbound),
+        on_application(Action::Allow),
+    ] {
+        assert_eq!(weight_of(&rule).r#type, FWP_EMPTY);
+    }
+    let weight = weight_of(&on_application(Action::Block));
+    assert_eq!(weight.r#type, FWP_UINT8);
+    // SAFETY: FWP_UINT8 selects the inline range number.
+    assert_eq!(unsafe { weight.Anonymous.uint8 }, 15);
+}
+
+#[test]
+fn the_weight_in_use_says_whether_a_filter_goes_first() {
+    for (mut weight, first) in [
+        (0xF000_0000_0000_0000_u64, true),
+        (u64::MAX, true),
+        (0xEFFF_FFFF_FFFF_FFFF, false),
+        (0x0FFF_FFFF_FFFF_FFFF, false),
+    ] {
+        let filter = FWPM_FILTER0 {
+            effectiveWeight: FWP_VALUE0 {
+                r#type: FWP_UINT64,
+                Anonymous: FWP_VALUE0_0 {
+                    uint64: &raw mut weight,
+                },
+            },
+            ..Default::default()
+        };
+        // SAFETY: The weight outlives the filter, which has no conditions.
+        assert_eq!(unsafe { FilterShape::of_listed(&filter) }.first, first);
+    }
+    // SAFETY: An empty weight points at nothing, and there are no conditions.
+    let unknown = unsafe { FilterShape::of_listed(&FWPM_FILTER0::default()) };
+    assert!(!unknown.first);
 }
 
 #[test]
