@@ -1,6 +1,5 @@
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use antiwire_events::{
@@ -124,8 +123,6 @@ pub struct FlowProcessor {
     siem: SiemExporter,
     dns_hints: RwLock<DnsHints>,
     sightings: DomainSightings,
-    /// Inferred-to-confirmed domain upgrades performed by enrichment.
-    domain_upgrades: AtomicU64,
     /// Which lookup step named each connection, and where hints came from.
     domain_stats: DomainLookupStats,
     /// Closed connections whose name could still change.
@@ -170,7 +167,6 @@ impl FlowProcessor {
             alerts,
             siem,
             dns_hints: RwLock::new(DnsHints::new()),
-            domain_upgrades: AtomicU64::new(0),
             domain_stats: DomainLookupStats::default(),
             closed_names: Mutex::new(ClosedNames::default()),
             newly_named: Mutex::new(NewlyNamed::default()),
@@ -187,12 +183,6 @@ impl FlowProcessor {
     /// Who had each PID, which the collector whose events this handles records.
     pub(crate) fn owners(&self) -> &Owners {
         self.app_resolver.processes().owners()
-    }
-
-    /// Number of inferred domains that process-scoped evidence upgraded.
-    #[must_use]
-    pub fn domain_upgrade_count(&self) -> u64 {
-        self.domain_upgrades.load(Ordering::Relaxed)
     }
 
     /// Counters for how connection domains were named.

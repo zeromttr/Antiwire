@@ -1,7 +1,6 @@
 //! Naming a connection's remote address, and recording DNS answers.
 
 use std::net::IpAddr;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use antiwire_store::{DomainEvidence, NewConnectionLog, RemoteName};
@@ -72,8 +71,7 @@ impl FlowProcessor {
         replaces: bool,
         log: &mut NewConnectionLog,
     ) -> Naming {
-        let prior = log.dst_domain.evidence();
-        if !replaces && prior == DomainEvidence::Confirmed {
+        if !replaces && log.dst_domain.evidence() == DomainEvidence::Confirmed {
             // Nothing is stronger than the name the row has.
             return Naming {
                 complete_at: complete_at(opening),
@@ -81,12 +79,7 @@ impl FlowProcessor {
             };
         }
         let judged = self.name_connection(&key.remote_addr, opening);
-        let chosen = judged.over(&log.dst_domain, replaces);
-        log.dst_domain = chosen;
-        let now = log.dst_domain.evidence();
-        if prior == DomainEvidence::Inferred && now == DomainEvidence::Confirmed {
-            self.domain_upgrades.fetch_add(1, Ordering::Relaxed);
-        }
+        log.dst_domain = judged.over(&log.dst_domain, replaces);
         judged.naming
     }
 

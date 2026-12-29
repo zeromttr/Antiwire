@@ -454,7 +454,6 @@ fn persisted_inferred_domain_upgrades_without_new_bytes() {
         "inferred.example",
         "process-scoped evidence must drop the (inferred) suffix"
     );
-    assert_eq!(processor.domain_upgrade_count(), 1);
 }
 
 /// The moment `unix_ms` dates, dated by a system clock that has since been set by
@@ -1087,7 +1086,6 @@ fn inferred_domain_is_replaced_by_a_different_confirmed_domain() {
     tracker.flush_active_flows();
 
     assert_eq!(single_persisted_domain(&store), "second.example");
-    assert_eq!(processor.domain_upgrade_count(), 1);
 }
 
 #[test]
@@ -1101,7 +1099,6 @@ fn shared_evidence_never_upgrades_an_inferred_domain() {
     tracker.flush_active_flows();
 
     assert_eq!(single_persisted_domain(&store), "shared.example (inferred)");
-    assert_eq!(processor.domain_upgrade_count(), 0);
 }
 
 #[test]
@@ -1114,7 +1111,6 @@ fn evidence_for_another_pid_never_upgrades_an_inferred_domain() {
     tracker.flush_active_flows();
 
     assert_eq!(single_persisted_domain(&store), "shared.example (inferred)");
-    assert_eq!(processor.domain_upgrade_count(), 0);
 }
 
 #[test]
@@ -1128,7 +1124,6 @@ fn an_existing_confirmed_domain_remains_stable() {
     tracker.flush_active_flows();
 
     assert_eq!(single_persisted_domain(&store), "stable.example");
-    assert_eq!(processor.domain_upgrade_count(), 0);
 }
 
 #[test]
@@ -1176,7 +1171,6 @@ fn repeated_identical_evidence_produces_no_extra_write() {
         1,
         "identical evidence must not rewrite the row"
     );
-    assert_eq!(processor.domain_upgrade_count(), 0);
 }
 
 /// The collector publishes an answer as shared when its completion arrives
@@ -1197,7 +1191,6 @@ fn recovered_process_caller_triggers_persisted_domain_upgrade() {
     tracker.flush_active_flows();
 
     assert_eq!(single_persisted_domain(&store), "recovered.example");
-    assert_eq!(processor.domain_upgrade_count(), 1);
 }
 
 #[test]
