@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use antiwire_capture::{FlowTuple, Transport};
 use antiwire_events::{ActiveApplicationSample, ActiveConnectionCounter, ActiveConnectionSample};
-use netmetrics_core::Protocol;
+use netmetrics::Protocol;
 use parking_lot::Mutex;
 
 use crate::history::FlowStore;

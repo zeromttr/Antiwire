@@ -10,12 +10,11 @@ use antiwire_platform::SiemExporter;
 use antiwire_policy::{AppIdentity, DomainBlockSource, FIREWALL_RULE_LABEL, RuleEngine, Verdict};
 use antiwire_store::{NewConnectionLog, Store};
 use arc_swap::ArcSwap;
-use netmetrics::{DnsHints, Opener, Owners};
-use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, Owner, Protocol, WINDOWS_SYSTEM_PID};
+use netmetrics::{ByteDelta, DnsHints, FlowEvent, FlowKey, Opener, Owners, Protocol};
 use parking_lot::{Mutex, RwLock};
 use time::OffsetDateTime;
 
-use crate::app_resolver::{AppIdResolver, ResolvedApplication};
+use crate::app_resolver::AppIdResolver;
 use crate::domain_stats::{DomainLookupSnapshot, DomainLookupStats, HintSource};
 use crate::history::HistoryWriter;
 use crate::sanitize;
@@ -244,13 +243,6 @@ impl FlowProcessor {
         );
     }
 
-    /// The application of the owner netmet names for a flow. netmet names the process
-    /// that had the PID when the flow opened, never one that took the PID over since.
-    pub(crate) fn resolve_app(&self, owner: &Owner) -> ResolvedApplication {
-        let identity = self.app_resolver.processes().identity_of(owner);
-        self.app_resolver.application_for(identity)
-    }
-
     /// Enrich a log whose byte counters represent the flow's lifetime totals.
     /// Persistence deltas cannot establish whether traffic was actually blocked.
     ///
@@ -439,15 +431,6 @@ impl FlowProcessor {
             )
             .at(unix_secs(log.last_seen)),
         );
-    }
-}
-
-/// The PID of `owner`, zero when it is no process. On Windows the kernel is the System
-/// process.
-pub(crate) fn owner_pid(owner: &Owner) -> u32 {
-    match owner {
-        Owner::Kernel if cfg!(windows) => WINDOWS_SYSTEM_PID,
-        owner => owner.pid().unwrap_or(0),
     }
 }
 

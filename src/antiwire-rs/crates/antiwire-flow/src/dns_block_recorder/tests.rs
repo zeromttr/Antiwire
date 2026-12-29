@@ -10,7 +10,7 @@ use antiwire_policy::AppIdentity;
 use crate::test_support;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_store::{ConnectionLogQuery, DaemonSetting};
-use netmetrics_core::Timestamp;
+use netmetrics::Timestamp;
 use serde_json::Value;
 use tempfile::tempdir;
 use time::OffsetDateTime;
@@ -527,10 +527,7 @@ fn block_whose_owner_has_exited_unnamed_says_so() {
 }
 
 fn block_key(domain: &str) -> DnsBlockKey {
-    DnsBlockKey {
-        pid: 42,
-        domain: domain.to_owned(),
-    }
+    recorded_key(42, domain)
 }
 
 #[test]
@@ -779,9 +776,10 @@ fn distinct_callers_for_same_domain_dedup_separately() {
     assert!(!recent.should_admit(first, now, window));
 }
 
+/// The key of a block of `domain` that `pid`, of which no more is known, asked for.
 fn recorded_key(pid: u32, domain: &str) -> DnsBlockKey {
     DnsBlockKey {
-        pid,
+        asker: test_support::owner(pid, None),
         domain: domain.to_owned(),
     }
 }
@@ -802,6 +800,15 @@ fn a_block_near_a_recorded_one_repeats_it_whichever_came_first() {
     assert!(
         !recent.repeats_recorded(&recorded_key(42, "blocked.test"), recorded),
         "another process's lookup has its own row"
+    );
+    let started_at = |start_ts| DnsBlockKey {
+        asker: test_support::program(41, &test_support::app_path("a"), "a.exe", start_ts),
+        domain: "blocked.test".to_owned(),
+    };
+    assert!(!recent.repeats_recorded(&started_at(1_000), recorded));
+    assert!(
+        !recent.repeats_recorded(&started_at(2_000), recorded),
+        "so has that of a later process with the PID"
     );
     assert!(
         !recent.repeats_recorded(&recorded_key(41, "other.test"), recorded),

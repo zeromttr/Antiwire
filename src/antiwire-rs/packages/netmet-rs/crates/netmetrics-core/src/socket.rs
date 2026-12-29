@@ -1,4 +1,4 @@
-use crate::{FlowKey, Protocol, UnknownCause, canonicalize_ip};
+use crate::{FlowKey, Protocol, UnknownCause};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -245,7 +245,7 @@ pub const fn wildcards_covering(address: IpAddr) -> &'static [IpAddr] {
 /// `endpoint` with its address in canonical form (see [`FlowKey::canonical`]).
 fn canonical_endpoint(endpoint: LocalEndpoint) -> LocalEndpoint {
     LocalEndpoint {
-        address: canonicalize_ip(endpoint.address),
+        address: endpoint.address.to_canonical(),
         ..endpoint
     }
 }

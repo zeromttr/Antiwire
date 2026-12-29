@@ -4,7 +4,7 @@ use crate::test_support::program;
 use crate::test_support::{allocations, processor, saved_fixture};
 use antiwire_events::TrafficStreamingHub;
 use antiwire_policy::AppIdentity;
-use netmetrics_core::Timestamp;
+use netmetrics::Timestamp;
 
 fn key(port: u16) -> FlowKey {
     FlowKey {

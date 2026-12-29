@@ -9,8 +9,7 @@ mod hosted;
 mod windows;
 
 use antiwire_policy::AppIdentity;
-use netmetrics::Owners;
-use netmetrics_core::Owner;
+use netmetrics::{Owner, Owners};
 #[cfg(test)]
 use parking_lot::Mutex;
 
@@ -144,8 +143,8 @@ fn named(executable: &str, name: &str) -> AppIdentity {
 mod tests {
     use std::time::Instant;
 
+    use netmetrics::{Ownership, UnknownCause};
     use netmetrics_core::test_support::moment;
-    use netmetrics_core::{Ownership, UnknownCause};
 
     use super::*;
     use crate::test_support::process;
@@ -255,7 +254,7 @@ mod tests {
 #[cfg(all(test, windows))]
 mod live_tests {
     use super::*;
-    use netmetrics_core::ProcessInfo;
+    use netmetrics::ProcessInfo;
 
     /// The image and creation time of a running process named `file`, from the system.
     fn running(file: &str) -> Option<ProcessInfo> {

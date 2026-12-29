@@ -173,7 +173,6 @@ dependencies = [
  "lru",
  "moka",
  "netmetrics",
- "netmetrics-core",
  "parking_lot",
  "psl",
  "quinn",

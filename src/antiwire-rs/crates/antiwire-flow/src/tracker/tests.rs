@@ -18,8 +18,8 @@ use futures_util::FutureExt;
 use antiwire_policy::{AppIdentity, RuleEngine};
 use antiwire_store::ConnectionLogQuery;
 use antiwire_store::Store;
+use netmetrics::{FlowMeta, Owner, Timestamp};
 use netmetrics_core::test_support::moment;
-use netmetrics_core::{FlowMeta, Owner, Timestamp};
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1778,7 +1778,7 @@ fn a_renamed_flow_leaves_the_application_ids_other_flows_hold() {
         "an unflushed flow still owns this ID"
     );
     let again = processor
-        .resolve_app(&program(453_003, "shared.exe", "shared.exe", 0))
+        .resolve_flow_app(&key, &program(453_003, "shared.exe", "shared.exe", 0))
         .app_id;
     assert!(
         store

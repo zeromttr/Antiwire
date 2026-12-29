@@ -7,8 +7,7 @@ use std::time::Instant;
 use antiwire_policy::RecentLru;
 use antiwire_tuning::{BLOCK_SIGNAL_THROTTLE, DNS_BLOCK_SIGNAL_QUEUE_CAPACITY};
 use hickory_proto::rr::RecordType;
-use netmetrics::{OwnerLookup, Ownership, TableUse};
-use netmetrics_core::Timestamp;
+use netmetrics::{OwnerLookup, Ownership, TableUse, Timestamp};
 use parking_lot::Mutex;
 use tracing::{info, warn};
 

@@ -4,8 +4,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use antiwire_store::{DomainEvidence, NewConnectionLog, RemoteName};
-use netmetrics::HintedName;
-use netmetrics_core::FlowKey;
+use netmetrics::{FlowKey, HintedName};
 
 use time::OffsetDateTime;
 use tracing::warn;

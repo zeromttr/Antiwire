@@ -1,14 +1,5 @@
 use std::net::IpAddr;
 
-/// Maps IPv4-mapped IPv6 addresses onto the IPv4 they represent.
-#[must_use]
-pub fn canonicalize_ip(addr: IpAddr) -> IpAddr {
-    match addr {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(addr, IpAddr::V4),
-        IpAddr::V4(_) => addr,
-    }
-}
-
 /// Parses Windows DNS-Client `QueryResults` text into canonical, deduplicated addresses and
 /// the shortest TTL, which is `None` when the text carries none.
 #[doc(hidden)]
@@ -17,7 +8,7 @@ pub fn parse_dns_result_addresses_with_ttl(text: &str) -> (Vec<IpAddr>, Option<u
     let mut answers = Vec::new();
     for token in text.split([';', ',', ' ', '\t', '\r', '\n']) {
         if let Ok(address) = token.trim().parse::<IpAddr>() {
-            let address = canonicalize_ip(address);
+            let address = address.to_canonical();
             if !answers.contains(&address) {
                 answers.push(address);
             }
@@ -86,15 +77,6 @@ mod tests {
                 IpAddr::V6("2001:db8::".parse().unwrap()),
                 IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             ]
-        );
-    }
-
-    #[test]
-    fn a_v4_mapped_address_is_canonically_its_v4_form() {
-        let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
-        assert_eq!(
-            canonicalize_ip(IpAddr::V6(Ipv4Addr::new(192, 0, 2, 9).to_ipv6_mapped())),
-            v4
         );
     }
 }

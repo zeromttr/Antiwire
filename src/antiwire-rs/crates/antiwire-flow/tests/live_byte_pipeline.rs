@@ -51,19 +51,19 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
         let mut rx = rx;
         while let Some(event) = rx.recv().await {
             let name = match &event {
-                netmetrics_core::FlowEvent::Opened(..) => "opened",
-                netmetrics_core::FlowEvent::OwnerChanged(..) => "owner changed",
-                netmetrics_core::FlowEvent::Closed(..) => "closed",
-                netmetrics_core::FlowEvent::Bytes(_, delta) => {
+                netmetrics::FlowEvent::Opened(..) => "opened",
+                netmetrics::FlowEvent::OwnerChanged(..) => "owner changed",
+                netmetrics::FlowEvent::Closed(..) => "closed",
+                netmetrics::FlowEvent::Bytes(_, delta) => {
                     let mut t = totals.lock().unwrap();
                     t.0 += delta.sent;
                     t.1 += delta.received;
                     "bytes"
                 }
-                netmetrics_core::FlowEvent::DnsResolvedWithMetadata { .. } => "dns",
-                netmetrics_core::FlowEvent::Degraded { .. } => "degraded",
-                netmetrics_core::FlowEvent::Restored { .. } => "restored",
-                netmetrics_core::FlowEvent::Finishing(_) => "finishing",
+                netmetrics::FlowEvent::DnsResolvedWithMetadata { .. } => "dns",
+                netmetrics::FlowEvent::Degraded { .. } => "degraded",
+                netmetrics::FlowEvent::Restored { .. } => "restored",
+                netmetrics::FlowEvent::Finishing(_) => "finishing",
             };
             *seen.lock().unwrap().entry(name).or_default() += 1;
             runner.handle_event(&event);

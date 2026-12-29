@@ -1,9 +1,7 @@
 #![allow(missing_docs)]
 
 use crate::expiring_map::ExpiringMap;
-use crate::{
-    DnsAnswer, DnsCallerIdentity, DnsCorrelationId, DnsQueryObservation, Protocol, canonicalize_ip,
-};
+use crate::{DnsAnswer, DnsCallerIdentity, DnsCorrelationId, DnsQueryObservation, Protocol};
 use hickory_proto::op::{Header, MessageType, Query};
 use hickory_proto::rr::{DNSClass, Name, RData, Record};
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
@@ -350,7 +348,7 @@ fn chased_answers(question: &str, records: &[AnswerRecord]) -> (Vec<IpAddr>, Opt
         if reached.contains(record.owner.as_str())
             && let AnswerValue::Address(address) = record.value
         {
-            let address = canonicalize_ip(address);
+            let address = address.to_canonical();
             if seen.insert(address) {
                 answers.push(address);
             }
@@ -788,7 +786,7 @@ mod tests {
             if contains(&relevant, &record.owner)
                 && let AnswerValue::Address(address) = record.value
             {
-                let address = canonicalize_ip(address);
+                let address = address.to_canonical();
                 if !answers.contains(&address) {
                     answers.push(address);
                 }

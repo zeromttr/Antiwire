@@ -5,7 +5,7 @@ pub enum FlowError {
     #[error("flow store error: {0}")]
     Store(#[from] antiwire_store::StoreError),
     #[error("netmetrics error: {0}")]
-    Metrics(#[from] netmetrics_core::MetricsError),
+    Metrics(#[from] netmetrics::MetricsError),
     #[error("flow collector is already running")]
     AlreadyRunning,
     #[error("invalid flow bridge configuration: {0}")]

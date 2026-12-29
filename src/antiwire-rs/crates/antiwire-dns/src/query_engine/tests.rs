@@ -865,7 +865,7 @@ mod ai_gate {
             _domain: &str,
             _ownership: netmetrics::Ownership,
             blocklist_names: &[String],
-            _blocked_at: netmetrics_core::Timestamp,
+            _blocked_at: netmetrics::Timestamp,
         ) {
             *self.names.lock().expect("names") = blocklist_names.to_vec();
         }
@@ -1385,7 +1385,7 @@ mod new_domain_gate {
             _domain: &str,
             _ownership: netmetrics::Ownership,
             blocklist_names: &[String],
-            _blocked_at: netmetrics_core::Timestamp,
+            _blocked_at: netmetrics::Timestamp,
         ) {
             *self.names.lock().expect("names") = blocklist_names.to_vec();
         }

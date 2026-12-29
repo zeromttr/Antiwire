@@ -4,7 +4,7 @@ use super::FlowTracker;
 use super::persistence::Leaves;
 use crate::history::FlowStore;
 use antiwire_tuning::UNOWNED_FLOW_WRITE_DELAY;
-use netmetrics_core::FlowKey;
+use netmetrics::FlowKey;
 use std::time::Duration;
 
 impl<S: FlowStore> FlowTracker<S> {

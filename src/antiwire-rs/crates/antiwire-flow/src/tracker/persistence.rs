@@ -5,7 +5,7 @@ use crate::history::{FlowStore, RowChange};
 use antiwire_events::TrafficEvent;
 use antiwire_store::NewConnectionLog;
 use antiwire_tuning::UNOWNED_FLOW_WRITE_DELAY;
-use netmetrics_core::FlowKey;
+use netmetrics::FlowKey;
 use std::sync::Arc;
 use std::time::Instant;
 

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use netmetrics::Collector;
-use netmetrics_core::FlowEvent;
+use netmetrics::{Collector, FlowEvent};
 use tokio::sync::mpsc;
 
 use crate::{FlowError, FlowProcessor, Result};
@@ -107,7 +106,7 @@ impl NetmetBridge {
         // tracker to make room for that would hold up the stop.
         drop(limit);
         match collector.stop() {
-            Ok(()) | Err(netmetrics_core::MetricsError::NotRunning) => Ok(()),
+            Ok(()) | Err(netmetrics::MetricsError::NotRunning) => Ok(()),
             Err(error) => Err(FlowError::Metrics(error)),
         }
     }

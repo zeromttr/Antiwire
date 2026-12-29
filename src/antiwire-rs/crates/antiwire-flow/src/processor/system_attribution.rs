@@ -5,9 +5,9 @@
 use antiwire_events::{Alert, AlertKind, Severity};
 use antiwire_policy::{AppIdentity, AppKind};
 use antiwire_tuning::SYSTEM_ATTRIBUTION_ENABLED;
-use netmetrics_core::{FlowKey, Owner};
+use netmetrics::{FlowKey, Owner};
 
-use super::{FlowProcessor, owner_pid};
+use super::FlowProcessor;
 use crate::app_resolver::ResolvedApplication;
 use crate::sanitize;
 use crate::system_services::{
@@ -61,40 +61,37 @@ impl FlowProcessor {
         key: &FlowKey,
         owner: &Owner,
     ) -> ResolvedApplication {
-        let pid = owner_pid(owner);
-        let unowned = (enabled && pid == 0)
-            .then(|| profile.unowned_protocol(key))
-            .flatten();
+        let identity = self.app_resolver.processes().identity_of(owner);
+        let unowned = identity.kind == AppKind::NoOwner;
         // What a flow that is not classified resolves to: the no-owner row of its
         // protocol when nothing names its owner, and its owner otherwise.
-        let unclassified = || {
-            unowned.map_or_else(
-                || self.resolve_app(owner),
-                |service| {
-                    self.app_resolver
-                        .application_for(AppIdentity::unowned_protocol(service.label()))
-                },
-            )
+        let unclassified = |identity| {
+            let protocol = (enabled && unowned)
+                .then(|| profile.unowned_protocol(key))
+                .flatten();
+            self.app_resolver
+                .application_for(protocol.map_or(identity, |service| {
+                    AppIdentity::unowned_protocol(service.label())
+                }))
         };
         let Some(signature) = profile.match_signature(key) else {
-            return unclassified();
+            return unclassified(identity);
         };
         let note = |outcome| self.system_attributor.note(outcome);
         note(AttributionOutcome::Matched);
         if !enabled {
             // Audit mode: count the match, change nothing.
             note(AttributionOutcome::NoRule);
-            return self.resolve_app(owner);
+            return unclassified(identity);
         }
-        if pid == 0 || pid == std::process::id() {
+        if unowned || owner.pid() == Some(std::process::id()) {
             // No owner, so nothing to verify; and the daemon's own sockets keep
             // daemon attribution, always.
             note(AttributionOutcome::NoRule);
-            return unclassified();
+            return unclassified(identity);
         }
         // Classify before the application row is made: a verified fold must not
         // mint the service's row (or its NEW_APP alert) on the way to `System`.
-        let identity = self.app_resolver.processes().identity_of(owner);
         let verdict = profile.verdict(signature, OwnerEvidence::from_identity(&identity));
         if matches!(verdict, system_services::SystemVerdict::FoldSystem { .. }) {
             note(AttributionOutcome::FoldedVerified);

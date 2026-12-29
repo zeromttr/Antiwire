@@ -8,10 +8,9 @@ use antiwire_store::RemoteName;
 use antiwire_tuning::FLOW_BYTE_SAVE_INTERVAL;
 #[cfg(test)]
 use antiwire_tuning::UNOWNED_FLOW_WRITE_DELAY;
-use netmetrics::Opener;
 #[cfg(test)]
-use netmetrics_core::{ByteDelta, DegradeReason, FlowEvent, FlowMeta, Protocol};
-use netmetrics_core::{FlowKey, Timestamp};
+use netmetrics::{ByteDelta, DegradeReason, FlowEvent, FlowMeta, Protocol};
+use netmetrics::{FlowKey, Opener, Timestamp};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

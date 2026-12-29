@@ -4,7 +4,7 @@ use super::FlowTracker;
 use crate::history::FlowStore;
 use antiwire_events::CollectorHealth;
 use antiwire_tuning::{FLOW_ATTRIBUTION_REPORT_INTERVAL, FLOW_EVENT_LAG_REPORT};
-use netmetrics_core::{AttributionStats, DegradeReason};
+use netmetrics::{AttributionStats, DegradeReason};
 use std::time::{Duration, Instant};
 
 /// When attribution was last reported at info level, and the counts it showed.
@@ -187,7 +187,7 @@ mod tests {
     use super::{AttributionReport, report_event_lag};
     use antiwire_events::CollectorHealth;
     use antiwire_tuning::FLOW_ATTRIBUTION_REPORT_INTERVAL;
-    use netmetrics_core::AttributionStats;
+    use netmetrics::AttributionStats;
     use std::time::{Duration, Instant};
 
     /// A source with no measurement (every host but Windows) reports nothing; one whose

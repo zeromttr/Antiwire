@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 use antiwire_events::TrafficEvent;
 use antiwire_policy::{AppIdentity, AppKind};
 use antiwire_store::{DomainEvidence, NewConnectionLog, RemoteName};
-use netmetrics_core::canonicalize_ip;
 
 use super::{FlowProcessor, Naming, NewlyNamed, Opening};
 
@@ -59,7 +58,7 @@ impl FlowProcessor {
             return;
         }
         closed.hold(
-            canonicalize_ip(remote),
+            remote.to_canonical(),
             ClosedName {
                 opening,
                 id: log.id,

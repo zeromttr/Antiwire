@@ -24,8 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use netmetrics::FlowConsumer;
-use netmetrics_core::{ByteDelta, FlowEvent, FlowKey};
+use netmetrics::{ByteDelta, FlowConsumer, FlowEvent, FlowKey};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use tokio::sync::mpsc;
 
@@ -274,7 +273,7 @@ impl<E> Drop for CollectorForwarder<E> {
 mod tests {
     use super::*;
     use crate::test_support::owner;
-    use netmetrics_core::{FlowMeta, Protocol, Timestamp};
+    use netmetrics::{FlowMeta, Protocol, Timestamp};
     use std::time::{Duration, Instant};
 
     fn key() -> FlowKey {

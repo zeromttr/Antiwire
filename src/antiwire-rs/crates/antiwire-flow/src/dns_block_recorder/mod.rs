@@ -22,9 +22,7 @@ use antiwire_events::AlertPublisher;
 use antiwire_platform::SiemExporter;
 use antiwire_store::{SettingsFeed, Store};
 use antiwire_tuning::{DNS_BLOCK_COLLAPSE_WINDOW, DNS_BLOCK_RECONCILIATION_DELAY};
-use netmetrics::Ownership;
-use netmetrics_core::Timestamp;
-use netmetrics_core::time_between;
+use netmetrics::{Owner, Ownership, Timestamp, time_between};
 use parking_lot::Mutex;
 use tracing::warn;
 
@@ -49,7 +47,7 @@ struct PendingBlock {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DnsBlockKey {
-    pid: u32,
+    asker: Owner,
     domain: String,
 }
 
@@ -308,7 +306,7 @@ impl RecentLru {
     /// A repeat does not move the remembered time, so an application that asks
     /// without pause still gets a row for every window.
     fn repeats_recorded(&mut self, key: &DnsBlockKey, at: Instant) -> bool {
-        if key.pid == 0 {
+        if matches!(key.asker, Owner::Unknown(_)) {
             return false;
         }
         let recent = self.map.peek(key).copied().unwrap_or_default();

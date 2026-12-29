@@ -54,7 +54,6 @@ pub use dns_divert::{
     linux_iptables_divert_remove_args, linux_iptables_divert_rules,
     linux_iptables_divert_save_args, linux_iptables_divert_script, macos_dns_divert_rules,
 };
-pub use dns_parse::canonicalize_ip;
 #[doc(hidden)]
 pub use dns_parse::parse_dns_result_addresses_with_ttl;
 #[doc(hidden)]

@@ -11,8 +11,8 @@ use antiwire_policy::{AppIdentity, RuleDirection, RuleSnapshot, TargetType, norm
 use antiwire_store::test_support::remote_name;
 use antiwire_store::{DnsCacheEntry, RemoteName, Store};
 use netmetrics::HintedName;
+use netmetrics::{Ownership, Protocol, Timestamp};
 use netmetrics_core::test_support::{at, moment};
-use netmetrics_core::{Ownership, Protocol, Timestamp};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
@@ -1226,8 +1226,9 @@ fn a_hint_is_shared_with_the_program_its_process_runs() {
     let (executable, name) = user_app();
     ran(&processor, pid, (executable, name), now_ms - 10_000, None);
 
-    let connection = processor.resolve_app(&program(pid, executable, name, now_ms - 10_000));
-    assert_eq!(connection.app.path, executable);
+    let processes = processor.app_resolver.processes();
+    let connection = processes.identity_of(&program(pid, executable, name, now_ms - 10_000));
+    assert_eq!(connection.path, executable);
     assert_eq!(
         hint_shared_with(&processor, u32::MAX - 7, instant_of(now_ms)),
         None,

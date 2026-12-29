@@ -46,7 +46,8 @@ pub use dns_hints::{DnsHints, HintedName, Opener};
 pub use netmetrics_core::endpoint_owner::TcpConnection;
 pub use netmetrics_core::{
     AttributionStats, ByteDelta, DegradeReason, DnsFlushStats, FlowEvent, FlowKey, FlowMeta,
-    MetricsError, Owner, Ownership, ProcessIdentity, ProcessInfo, Protocol, UnknownCause,
+    MetricsError, Owner, Ownership, ProcessIdentity, ProcessInfo, Protocol, Timestamp,
+    UnknownCause, time_between,
 };
 #[cfg(target_os = "linux")]
 pub use netmetrics_linux::process_executable;

@@ -49,7 +49,7 @@ impl DnsBlockSink for NoopSink {
         _: &str,
         _: netmetrics::Ownership,
         _: &[String],
-        _: netmetrics_core::Timestamp,
+        _: netmetrics::Timestamp,
     ) {
     }
 }

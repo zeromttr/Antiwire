@@ -8,8 +8,6 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Instant;
 
-use netmetrics_core::canonicalize_ip;
-
 use super::FlowProcessor;
 
 /// Addresses remembered between two of the tracker's flushes. Past this, every
@@ -42,7 +40,7 @@ impl NewlyNamed {
     /// none did.
     pub(crate) fn arrived_at(&self, address: IpAddr) -> Option<Instant> {
         self.overflowed_at
-            .or_else(|| self.addresses.get(&canonicalize_ip(address)).copied())
+            .or_else(|| self.addresses.get(&address.to_canonical()).copied())
     }
 
     /// Evidence for `address` arrived at `arrived`.
@@ -51,7 +49,7 @@ impl NewlyNamed {
             *first = (*first).min(arrived);
             return;
         }
-        let address = canonicalize_ip(address);
+        let address = address.to_canonical();
         if let Some(first) = self.addresses.get_mut(&address) {
             *first = (*first).min(arrived);
             return;

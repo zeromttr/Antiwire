@@ -1,4 +1,3 @@
-use crate::dns_parse::canonicalize_ip;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 use std::net::IpAddr;
@@ -127,7 +126,7 @@ impl<K: Copy + Eq + Hash + Ord> DnsHintMap<K> {
         }
         self.sweep(now);
         let expires_at = now + Duration::from_millis(ttl_ms);
-        for answer in answers.into_iter().map(canonicalize_ip) {
+        for answer in answers.into_iter().map(|address| address.to_canonical()) {
             let key = (holder, answer);
             if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
                 self.evict_one();
@@ -203,7 +202,7 @@ impl<K: Copy + Eq + Hash + Ord> DnsHintMap<K> {
         until: Instant,
         since: Option<Instant>,
     ) -> DnsHintAt<'_> {
-        let Some(candidates) = self.entries.get(&(holder, canonicalize_ip(remote))) else {
+        let Some(candidates) = self.entries.get(&(holder, remote.to_canonical())) else {
             return DnsHintAt::None;
         };
         let mut known = candidates.iter().filter(|entry| {
@@ -249,7 +248,7 @@ impl<K: Copy + Eq + Hash + Ord> DnsHintMap<K> {
         since: Option<Instant>,
         rule: NearestHint,
     ) -> Option<&str> {
-        let candidates = self.entries.get(&(holder, canonicalize_ip(remote)))?;
+        let candidates = self.entries.get(&(holder, remote.to_canonical()))?;
         let live = || {
             candidates
                 .iter()

@@ -10,8 +10,7 @@ use antiwire_dns::DnsBlockSink;
 use antiwire_events::TrafficStreamingHub;
 use antiwire_store::{ConnectionLogQuery, SettingsFeed};
 use antiwire_tuning::{DNS_BLOCK_RECONCILIATION_DELAY, FLOW_EVENT_QUEUE_CAPACITY};
-use netmetrics::Ownership;
-use netmetrics_core::Timestamp;
+use netmetrics::{Ownership, Timestamp};
 
 use super::DnsBlockRecorder;
 use crate::NetmetBridge;

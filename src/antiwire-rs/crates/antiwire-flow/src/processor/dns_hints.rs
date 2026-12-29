@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::time::Instant;
 
 use antiwire_policy::{AppIdentity, AppKind};
-use netmetrics_core::{Owner, Ownership};
+use netmetrics::{Owner, Ownership};
 
 use super::FlowProcessor;
 use crate::domain_stats::{HintOwner, HintSource};

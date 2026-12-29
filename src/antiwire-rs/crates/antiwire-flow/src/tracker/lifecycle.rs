@@ -15,7 +15,7 @@ use antiwire_tuning::{
     FLOW_BYTE_SAVE_INTERVAL, FLOW_FLUSH_INTERVAL, FLOW_OPEN_TIME_MAX_AGE, FLOW_TELEMETRY_INTERVAL,
 };
 use futures_util::FutureExt;
-use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, Timestamp};
+use netmetrics::{ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, Timestamp};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

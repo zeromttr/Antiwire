@@ -19,7 +19,6 @@ use super::{
     is_daemon_executable,
 };
 use crate::history::{FlowStore, RowChange};
-use crate::processor::owner_pid;
 use crate::system_services::{ResolverHost, is_dns_resolver};
 use crate::timestamps::{from_unix_ms, unix_secs};
 
@@ -158,7 +157,7 @@ impl DnsBlockWorker {
     /// lookup has one, and announces it.
     pub(super) fn record(&self, item: &PendingBlock, asker: &Asker, recent: &mut RecentLru) {
         let key = DnsBlockKey {
-            pid: owner_pid(&asker.owner),
+            asker: asker.owner.clone(),
             domain: item.domain.clone(),
         };
         // The other queries of a lookup that has its row add nothing to history,

@@ -1,7 +1,7 @@
 use crate::{EventSink, StopFlag};
 use netmetrics_core::{
     ByteDelta, ClosedUdpSocket, DegradeReason, DnsAnswer, DnsQueryObservation, FlowKey,
-    ProcessIdentity, ProcessInfo, Protocol, SocketCookie, Timestamp, UnknownCause, canonicalize_ip,
+    ProcessIdentity, ProcessInfo, Protocol, SocketCookie, Timestamp, UnknownCause,
 };
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -239,9 +239,9 @@ impl BackendEvent {
             | Self::Finishing { key }
             | Self::Bytes { key, .. } => *key = key.canonical(),
             Self::LocalEndpointClosed { local_addr, .. } | Self::UdpBound { local_addr, .. } => {
-                *local_addr = canonicalize_ip(*local_addr);
+                *local_addr = local_addr.to_canonical();
             }
-            Self::UdpClosed(socket) => socket.local_addr = canonicalize_ip(socket.local_addr),
+            Self::UdpClosed(socket) => socket.local_addr = socket.local_addr.to_canonical(),
             Self::ProcessStarted { .. }
             | Self::StartKeys { .. }
             | Self::ProcessStopped { .. }

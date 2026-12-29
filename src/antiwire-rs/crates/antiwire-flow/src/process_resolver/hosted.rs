@@ -17,7 +17,7 @@ use moka::sync::Cache;
 
 use super::path::{is_system_host_binary, path_ends_with_ignore_ascii_case};
 use antiwire_policy::AppIdentity;
-use netmetrics_core::Owner;
+use netmetrics::Owner;
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};

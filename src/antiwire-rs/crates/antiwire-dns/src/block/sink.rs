@@ -2,8 +2,7 @@
 
 use std::time::Instant;
 
-use netmetrics::Ownership;
-use netmetrics_core::Timestamp;
+use netmetrics::{Ownership, Timestamp};
 
 /// Receives blocked-query notifications after policy evaluation.
 pub trait DnsBlockSink: Send + Sync {

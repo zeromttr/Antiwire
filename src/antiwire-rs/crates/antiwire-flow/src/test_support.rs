@@ -10,8 +10,9 @@ mod fixtures;
 use antiwire_store::NewConnectionLog;
 use antiwire_store::Store;
 pub use fixtures::{build_processor, fixture, history_writer, open_store};
-use netmetrics_core::{FlowKey, FlowMeta, Protocol, Timestamp};
-use netmetrics_core::{Owner, Ownership, ProcessIdentity, ProcessInfo};
+use netmetrics::{
+    FlowKey, FlowMeta, Owner, Ownership, ProcessIdentity, ProcessInfo, Protocol, Timestamp,
+};
 use parking_lot::RwLock;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};

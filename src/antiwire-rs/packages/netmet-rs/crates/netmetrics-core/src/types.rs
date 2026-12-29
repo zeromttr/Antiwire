@@ -1,4 +1,4 @@
-use crate::{Timestamp, canonicalize_ip, unspecified_address, wildcards_covering};
+use crate::{Timestamp, unspecified_address, wildcards_covering};
 use std::net::IpAddr;
 use std::time::Instant;
 
@@ -101,8 +101,8 @@ impl FlowKey {
     #[doc(hidden)]
     #[must_use]
     pub fn canonical(self) -> Self {
-        let local_addr = canonicalize_ip(self.local_addr);
-        let remote_addr = canonicalize_ip(self.remote_addr);
+        let local_addr = self.local_addr.to_canonical();
+        let remote_addr = self.remote_addr.to_canonical();
         Self {
             local_addr: in_family_of(local_addr, remote_addr),
             remote_addr: in_family_of(remote_addr, local_addr),
@@ -226,7 +226,7 @@ impl SocketCookie {
 }
 
 /// Stable process identity across PID reuse.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ProcessIdentity {
     /// Best available executable path.
     pub executable: String,
@@ -268,7 +268,7 @@ impl ProcessIdentity {
 }
 
 /// Process identity together with its current PID.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ProcessInfo {
     /// Operating-system process identifier.
     pub pid: u32,
@@ -277,7 +277,7 @@ pub struct ProcessInfo {
 }
 
 /// Who owns a flow, as far as the sources tell.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum Owner {
     /// A process, named by the path of its program.
