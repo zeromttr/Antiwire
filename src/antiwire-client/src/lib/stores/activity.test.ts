@@ -79,6 +79,38 @@ test('only the week asked for last is shown', async () => {
   expect(store.week).toMatchObject({ offset: -2, buckets: [], loading: false });
 });
 
+test('deleted history is gone before the daemon answers again', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const [before, across, after] = [now - 7_200, now - 4_000, now - 1_800].map((start) =>
+    bucket(start),
+  );
+  recent = [before!, across!, after!];
+  await advance(ACTIVITY_REFRESH_MS);
+  expect(store.buckets).toEqual(recent);
+
+  stub('getActivityBuckets', deferred<Buckets>().call);
+  await daemon.history.delete({ all: false, since: now - 3_600 });
+  expect(store.buckets).toEqual([before!]);
+  await daemon.history.delete({ all: true });
+  expect(store.buckets).toEqual([]);
+  expect(store.bytesToday).toBe(0);
+  expect(store.week.buckets).toEqual([]);
+});
+
+test('a past week on screen drops what was deleted while it is read again', async () => {
+  const startSec = activityWeekStartSecForOffset(Date.now(), -1);
+  past.set(startSec, [bucket(startSec), bucket(startSec + 86_400)]);
+  await store.showWeek(-1);
+  stub('getActivityBuckets', deferred<Buckets>().call);
+  await daemon.history.delete({ all: false, since: startSec + 3_600 });
+  expect(store.week).toEqual({
+    offset: -1,
+    startSec,
+    buckets: [bucket(startSec)],
+    loading: true,
+  });
+});
+
 test('deleting history reads the buckets and the week on screen again', async () => {
   const startSec = activityWeekStartSecForOffset(Date.now(), -1);
   recent = [bucket(startSec)];

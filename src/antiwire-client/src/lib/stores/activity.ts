@@ -1,5 +1,6 @@
 import { api } from '#lib/api/daemon.ts';
 import {
+  ACTIVITY_BUCKET_SECONDS,
   MAX_ACTIVITY_HISTORY_WEEKS,
   activityWeekRangeSec,
   activityWeekStartSecForOffset,
@@ -66,10 +67,17 @@ export class ActivityStore extends Reactive {
       this.#pastWeeks.clear();
       void this.showWeek(0);
     });
-    history.onDeleted(() => {
+    history.onDeleted((range) => {
+      const kept = (buckets: ActivityBucket[]) =>
+        buckets.filter(
+          ({ bucketStart }) => !range.all && bucketStart + ACTIVITY_BUCKET_SECONDS <= range.since,
+        );
       this.#pastWeeks.clear();
+      this.#week = { ...this.#week, buckets: kept(this.#week.buckets) };
+      this.#apply(kept(this.#buckets));
       void poll.readNow();
-      void this.showWeek(this.#week.offset);
+      // The current week comes with the buckets.
+      if (this.#week.offset !== 0) void this.showWeek(this.#week.offset);
     });
     poll.start();
   }

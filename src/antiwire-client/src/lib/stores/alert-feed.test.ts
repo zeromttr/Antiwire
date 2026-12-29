@@ -61,6 +61,26 @@ test('an enforcement alert reads the state of the firewall again', async () => {
   expect(rules.enforcementWarning).toBe('');
 });
 
+test('a read under way does not bring a dismissed or cleared alert back', async () => {
+  const [a, b] = [alert('a', 1), alert('b', 2)];
+  const answers = deferred<NotificationEvent[]>();
+  stub('getAlerts', answers.call);
+  stub('dismissAlert', async () => true);
+  stub('clearAlerts', async () => true);
+  await daemon.connect();
+  feed.add([a, b]);
+
+  await feed.dismiss('a');
+  await answers.answer([b, a]);
+  expect(ids()).toEqual(['b']);
+
+  await feed.clear();
+  await answers.answer([b]);
+  expect(ids()).toEqual([]);
+  await answers.answer([]);
+  expect(ids()).toEqual([]);
+});
+
 test('deleted history takes its alerts along', async () => {
   feed.add([alert('a', 100), alert('b', 200)]);
   await daemon.history.delete({ all: false, since: 150 });

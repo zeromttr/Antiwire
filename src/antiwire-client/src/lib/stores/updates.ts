@@ -2,6 +2,7 @@ import type { UpdateNotice } from '#shared/ipc.ts';
 import { api, type UpdateActionResult } from '#lib/api/daemon.ts';
 import { m } from '#lib/i18n/messages.ts';
 import { updateFooterView } from '#lib/models/update-status.ts';
+import { Epoch } from '#lib/state/epoch.ts';
 import { Reactive } from '#lib/state/reactive.ts';
 import type { UpdateStatus } from '#lib/types/index.ts';
 import { daemonErrorMessage, debugError, formatErrorMessage } from '#lib/utils/index.ts';
@@ -47,10 +48,10 @@ export class UpdatesStore extends Reactive {
   #installing = false;
 
   /**
-   * Counts manual checks and installs, started and finished. A background refresh that
-   * began under another count read the status before one of them changed it.
+   * Ends whenever a manual check or an install starts or finishes. A background refresh
+   * that began before read the status before one of them changed it.
    */
-  #actions = 0;
+  readonly #refreshes = new Epoch();
 
   /** The release the system notification is about; empty when there is none. */
   #announced = '';
@@ -68,10 +69,10 @@ export class UpdatesStore extends Reactive {
    * is the newer one.
    */
   refresh = async (): Promise<void> => {
-    const actions = this.#actions;
+    const wanted = this.#refreshes.current();
     try {
       const status = await this.client.getUpdateStatus();
-      if (actions !== this.#actions) return;
+      if (!wanted()) return;
       this.#adopt(status);
       this.changed();
     } catch (error) {
@@ -89,7 +90,7 @@ export class UpdatesStore extends Reactive {
       return;
     }
     this.checking = true;
-    this.#actions += 1;
+    this.#refreshes.end();
     try {
       do {
         this.#recheck = false;
@@ -99,7 +100,7 @@ export class UpdatesStore extends Reactive {
       } while (this.#recheck);
     } finally {
       this.checking = false;
-      this.#actions += 1;
+      this.#refreshes.end();
       this.changed();
     }
   };
@@ -196,7 +197,7 @@ export class UpdatesStore extends Reactive {
     if (!version || this.installSubmitting) return;
     this.installSubmitting = true;
     this.installError = '';
-    this.#actions += 1;
+    this.#refreshes.end();
     this.changed();
     try {
       const result = await this.client.installUpdate(version);
@@ -211,7 +212,7 @@ export class UpdatesStore extends Reactive {
       this.installError = daemonErrorMessage(formatErrorMessage(error));
     } finally {
       this.installSubmitting = false;
-      this.#actions += 1;
+      this.#refreshes.end();
       this.changed();
     }
     await this.refresh();

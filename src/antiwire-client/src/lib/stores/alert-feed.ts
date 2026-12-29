@@ -19,12 +19,9 @@ export class AlertFeedStore extends Reactive {
     super();
     this.#rules = rules;
     link.onOpen(() => void this.#load());
-    history.onDeleted((range) => {
-      this.#set(
-        range.all ? [] : this.#alerts.filter((alert) => Number(alert.timestamp) < range.since),
-      );
-      void this.#load();
-    });
+    history.onDeleted((range) =>
+      this.#keep((alert) => !range.all && Number(alert.timestamp) < range.since),
+    );
   }
 
   get alerts(): NotificationEvent[] {
@@ -34,6 +31,15 @@ export class AlertFeedStore extends Reactive {
   #set(alerts: NotificationEvent[]) {
     this.#alerts = alerts.slice(0, MAX_ALERTS);
     this.changed();
+  }
+
+  /**
+   * Drops the alerts the daemon has deleted, all but those `kept` says stay. The saved ones
+   * are read again, in place of a read under way, whose answer may still hold a deleted one.
+   */
+  #keep(kept: (alert: NotificationEvent) => boolean) {
+    this.#set(this.#alerts.filter(kept));
+    void this.#load();
   }
 
   /** Merges the saved alerts in: the stream may have brought one after they were read. */
@@ -69,12 +75,12 @@ export class AlertFeedStore extends Reactive {
 
   readonly dismiss = async (id: string) => {
     if (!(await api.dismissAlert(id))) throw new Error('The alert could not be dismissed');
-    this.#set(this.#alerts.filter((alert) => alert.id !== id));
+    this.#keep((alert) => alert.id !== id);
   };
 
   readonly clear = async () => {
     if (!(await api.clearAlerts())) throw new Error('The alerts could not be cleared');
-    this.#set([]);
+    this.#keep(() => false);
   };
 }
 
