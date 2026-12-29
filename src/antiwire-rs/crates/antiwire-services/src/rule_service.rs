@@ -6,6 +6,7 @@ mod country;
 mod doh;
 mod error;
 mod load;
+mod program_block;
 mod request;
 mod retarget;
 mod rules;
@@ -16,6 +17,7 @@ mod tests;
 
 pub(crate) use doh::doh_block_wanted;
 pub use error::RuleServiceError;
+pub use program_block::ProgramBlockState;
 pub use request::{
     CountryRuleSummary, CountrySelector, NewCountryBlock, NewRule, RuleListing, RuleSelector,
 };

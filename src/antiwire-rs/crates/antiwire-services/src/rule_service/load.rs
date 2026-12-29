@@ -21,9 +21,17 @@ pub(super) struct Health {
     ipv4_only: bool,
     // Native checks cannot verify a failed database undo. Only a reload can.
     reload_required: bool,
+    // The last check could not tell whether the firewall has the rules.
+    unverified: bool,
 }
 
 impl Health {
+    /// Whether the firewall has the rules the policy engine holds, as far as the last check
+    /// could tell.
+    pub(super) fn is_verified(&self) -> bool {
+        !self.reload_required && !self.unverified
+    }
+
     pub(super) fn warning(&self) -> String {
         self.issue
             .as_deref()
@@ -176,6 +184,12 @@ impl RuleService {
         self.health.lock().pending.remove(&id);
     }
 
+    /// Notes that the saved rule `id` is not in effect. The periodic check tries it again.
+    pub(super) fn retry_later(&self, id: i32) {
+        self.health.lock().pending.insert(id);
+        self.report_health([]);
+    }
+
     pub(super) fn rebuild_engine_from_store(&self) -> Result<()> {
         let saved = self.saved_rules()?;
         let pending = self.health.lock().pending.clone();
@@ -239,6 +253,7 @@ impl RuleService {
     pub(crate) fn check_enforcement(&self) {
         let _guard = self.begin_change();
         let rules = self.repair().err();
+        self.health.lock().unverified = rules.is_some();
         let rules = rules.map(|e| format!("Could not verify firewall enforcement: {e}"));
         // After the repair, which counts and reports a block that was missing.
         let doh = self.restore_doh_block().as_ref().err().map(doh_problem);

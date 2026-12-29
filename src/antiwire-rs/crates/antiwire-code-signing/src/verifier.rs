@@ -16,6 +16,10 @@ pub trait SignatureVerifier: Send + Sync {
     /// Whether `path` still leads to the file `verification` is about, not written to since.
     /// `false` when that file was never identified.
     fn is_current(&self, path: &Path, verification: &Verification) -> bool;
+
+    /// SHA-256 of the file `verification` is about, in hexadecimal, while `path` still leads
+    /// to it as it was. Reads the whole file, whoever vouches for it.
+    fn sha256(&self, path: &Path, verification: &Verification) -> Option<String>;
 }
 
 /// Asks this computer's operating system.
@@ -66,6 +70,11 @@ impl SignatureVerifier for SystemVerifier {
                 .is_ok_and(|now| now == checked)
         })
     }
+
+    fn sha256(&self, path: &Path, verification: &Verification) -> Option<String> {
+        let sha256 = crate::local_file::LocalFile::open(path).ok()?.sha256()?;
+        self.is_current(path, verification).then_some(sha256)
+    }
 }
 
 /// Linux has no general signature on executables, so no file is even opened.
@@ -81,6 +90,10 @@ impl SignatureVerifier for SystemVerifier {
 
     fn is_current(&self, _path: &Path, _verification: &Verification) -> bool {
         false
+    }
+
+    fn sha256(&self, _path: &Path, _verification: &Verification) -> Option<String> {
+        None
     }
 }
 
@@ -120,9 +133,14 @@ mod tests {
             Some("1f339cd60f753834a1e4b316d2467f8a40053e8f344d8b54a660b58cbe1bcbf3")
         );
         assert!(SystemVerifier.is_current(&path, &verification));
+        assert_eq!(
+            SystemVerifier.sha256(&path, &verification),
+            verification.sha256
+        );
 
         std::fs::write(&path, b"MZ another one").expect("replace");
         assert!(!SystemVerifier.is_current(&path, &verification));
+        assert_eq!(SystemVerifier.sha256(&path, &verification), None);
     }
 
     /// `ls` is part of macOS and signed by Apple as such.

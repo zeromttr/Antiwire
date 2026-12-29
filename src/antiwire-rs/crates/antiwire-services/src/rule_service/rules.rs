@@ -75,16 +75,22 @@ impl RuleService {
     /// # Errors
     ///
     /// [`RuleServiceError::Invalid`](super::RuleServiceError::Invalid) for an
-    /// id naming a country block, or a target that does not normalize.
+    /// id naming a country block or the block of a changed program, or a target
+    /// that does not normalize.
     /// Otherwise a store or firewall failure; the change is then undone.
     pub fn remove_rule(&self, selector: &RuleSelector) -> Result<bool> {
         let guard = self.begin_change();
         let Some(stored) = self.find_rule(selector)? else {
             return Ok(false);
         };
-        if stored.target_type == RuleTargetKind::Country {
+        let other = match stored.target_type {
+            RuleTargetKind::Country => Some("a country block"),
+            RuleTargetKind::ProgramBlock => Some("the block of a program with another signer"),
+            RuleTargetKind::Application | RuleTargetKind::Dns | RuleTargetKind::Ip => None,
+        };
+        if let Some(other) = other {
             return Err(RuleServiceError::invalid(format!(
-                "rule {} is a country block",
+                "rule {} is {other}",
                 stored.id
             )));
         }
@@ -110,7 +116,7 @@ impl RuleService {
         }
     }
 
-    /// Every saved rule, read at one moment between changes.
+    /// Every saved rule of the user's, read at one moment between changes.
     ///
     /// # Errors
     ///
@@ -121,6 +127,7 @@ impl RuleService {
             .store
             .list_rules()?
             .into_iter()
+            .filter(|rule| rule.target_type != RuleTargetKind::ProgramBlock)
             .partition::<Vec<_>, _>(|rule| rule.target_type == RuleTargetKind::Country);
         Ok(RuleListing {
             enforcement_warning: self.health.lock().warning(),

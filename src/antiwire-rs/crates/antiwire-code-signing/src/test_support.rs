@@ -47,6 +47,8 @@ pub struct ScriptedSignatures {
 #[derive(Debug, Default)]
 struct Files {
     by_path: HashMap<PathBuf, Verification>,
+    /// The number of the file last put at each path, which its contents are known by.
+    contents: HashMap<PathBuf, u128>,
     /// Paths whose file is replaced as soon as it has been checked.
     replaced_after_check: HashMap<PathBuf, Finding>,
     checked: Vec<PathBuf>,
@@ -56,17 +58,23 @@ struct Files {
 impl Files {
     fn put(&mut self, path: &Path, finding: Finding) {
         self.versions += 1;
+        self.contents.insert(path.to_owned(), self.versions);
+        self.judge(path, finding);
+    }
+
+    /// Has the file that is at `path` found to be `finding`.
+    fn judge(&mut self, path: &Path, finding: Finding) {
+        let contents = self.contents[path];
         let stamp = FileStamp {
             volume: 0,
-            file: self.versions,
+            file: contents,
             size: 0,
             written: 0,
             changed: 0,
         };
-        // No two files here have the same contents.
         let sha256 = match finding {
             Finding::Verified(_) | Finding::Unknown(_) | Finding::Unsupported => None,
-            _ => Some(format!("{:064x}", self.versions)),
+            _ => Some(sha256(contents)),
         };
         self.by_path.insert(
             path.to_owned(),
@@ -79,6 +87,11 @@ impl Files {
     }
 }
 
+/// The hash of the file with that number. No two files here have the same contents.
+fn sha256(contents: u128) -> String {
+    format!("{contents:064x}")
+}
+
 impl ScriptedSignatures {
     /// Puts a new file at `path`, in place of any that was there.
     pub fn put(&self, path: impl AsRef<Path>, finding: Finding) {
@@ -88,6 +101,16 @@ impl ScriptedSignatures {
     /// Puts a file at `path` signed by the company of that name.
     pub fn put_signed(&self, path: impl AsRef<Path>, company: &str) {
         self.put(path, Finding::Verified(signer(company).into()));
+    }
+
+    /// Has the file that is at `path` found to be something else from now on, as when Windows
+    /// comes to know a root certificate.
+    ///
+    /// # Panics
+    ///
+    /// When no file was put there.
+    pub fn judge_anew(&self, path: impl AsRef<Path>, finding: Finding) {
+        self.files().judge(path.as_ref(), finding);
     }
 
     /// Removes the file at `path`.
@@ -135,5 +158,10 @@ impl SignatureVerifier for ScriptedSignatures {
                 .by_path
                 .get(path)
                 .is_some_and(|file| file.stamp == verification.stamp)
+    }
+
+    fn sha256(&self, path: &Path, verification: &Verification) -> Option<String> {
+        self.is_current(path, verification)
+            .then(|| sha256(self.files().contents[path]))
     }
 }

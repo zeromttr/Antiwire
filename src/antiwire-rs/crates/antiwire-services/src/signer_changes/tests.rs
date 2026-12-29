@@ -1,6 +1,9 @@
 //! What is told of programs signed by someone else, over scripted signatures.
 
+mod blocks;
+
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use antiwire_code_signing::SignatureVerifier;
 use antiwire_code_signing::test_support::{
@@ -11,7 +14,7 @@ use antiwire_enforce::test_support::FakeFirewall;
 use antiwire_events::NotificationHub;
 use antiwire_policy::{AppIdentity, RuleDirection, RuleEngine, TargetType, Verdict};
 use antiwire_store::{Alert, RuleSigner, SignerChangeState};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use time::Duration;
 use time::macros::datetime;
 
@@ -25,9 +28,28 @@ const V2: &str = r"c:\apps\app-2.0\app.exe";
 struct Harness {
     changes: SignerChangeService,
     signatures: Arc<ScriptedSignatures>,
+    firewall: FakeFirewall,
+    programs: Arc<ScriptedPrograms>,
     app_id: i32,
     // Last, so the store's files close before the directory is removed.
     _dir: tempfile::TempDir,
+}
+
+/// Programs that can be blocked, unless a test says otherwise.
+#[derive(Default)]
+struct ScriptedPrograms {
+    out_of_reach: AtomicBool,
+    spared: Mutex<Option<&'static str>>,
+}
+
+impl Programs for ScriptedPrograms {
+    fn can_block(&self, _path: &str) -> bool {
+        !self.out_of_reach.load(Ordering::Relaxed)
+    }
+
+    fn why_spared(&self, _path: &str) -> Option<&'static str> {
+        *self.spared.lock()
+    }
 }
 
 impl Harness {
@@ -39,8 +61,9 @@ impl Harness {
             .expect("application")
             .app_id;
         let signatures = Arc::new(ScriptedSignatures::default());
-        let enforce =
-            EnforcementClient::with_filter(FakeFirewall::default()).expect("enforcement worker");
+        let firewall = FakeFirewall::default();
+        let enforce = EnforcementClient::with_filter(firewall.clone()).expect("enforcement worker");
+        let programs = Arc::new(ScriptedPrograms::default());
         enforce.start().expect("start");
         let alerts = AlertPublisher::saved(NotificationHub::new(), Arc::clone(&store), None);
         let rules = RuleService::new(
@@ -51,13 +74,16 @@ impl Harness {
         )
         .with_signatures(Arc::clone(&signatures) as Arc<dyn SignatureVerifier>);
         Self {
-            changes: SignerChangeService::with_signatures(
+            changes: SignerChangeService::with_programs(
                 store,
                 Arc::new(rules),
                 alerts,
                 Arc::clone(&signatures) as Arc<dyn SignatureVerifier>,
+                Arc::clone(&programs) as Arc<dyn Programs>,
             ),
             signatures,
+            firewall,
+            programs,
             app_id,
             _dir: dir,
         }

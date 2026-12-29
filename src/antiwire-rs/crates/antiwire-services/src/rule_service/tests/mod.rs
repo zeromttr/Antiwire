@@ -6,6 +6,7 @@ mod doh;
 mod drift;
 mod load;
 mod private_relay;
+mod program_block;
 mod retarget;
 mod rules;
 mod signer;

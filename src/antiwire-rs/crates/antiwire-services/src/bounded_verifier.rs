@@ -95,6 +95,10 @@ impl SignatureVerifier for BoundedVerifier {
     fn is_current(&self, path: &Path, verification: &Verification) -> bool {
         self.verifier.is_current(path, verification)
     }
+
+    fn sha256(&self, path: &Path, verification: &Verification) -> Option<String> {
+        self.verifier.sha256(path, verification)
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +129,10 @@ mod tests {
 
         fn is_current(&self, _path: &Path, _verification: &Verification) -> bool {
             true
+        }
+
+        fn sha256(&self, _path: &Path, _verification: &Verification) -> Option<String> {
+            None
         }
     }
 
