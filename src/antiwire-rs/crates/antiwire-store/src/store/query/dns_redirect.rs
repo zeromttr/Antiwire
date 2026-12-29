@@ -9,6 +9,7 @@ use crate::models::format_timestamp;
 impl crate::store::Store {
     /// The snapshot that restores the redirect in place, or `None` when no
     /// redirect is recorded.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn get_dns_redirect(&self) -> Result<Option<String>> {
         Ok(self.dns_redirect_record()?.map(|(_, snapshot)| snapshot))
     }
@@ -31,6 +32,7 @@ impl crate::store::Store {
 
     /// Records a redirect in place that `snapshot` restores, replacing any
     /// earlier record.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_dns_redirect(&self, snapshot: &str) -> Result<()> {
         self.save_dns_redirect(snapshot, 0).map(|_| ())
     }

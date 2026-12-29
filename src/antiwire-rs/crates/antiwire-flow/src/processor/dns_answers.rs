@@ -1,290 +1,103 @@
-//! DNS answers waiting to be saved to the store's address cache.
-//!
-//! Answers are recorded on the DNS reply path, on the DNS attribution worker
-//! and on the flow tracker, and none of those may wait on a `SQLite`
-//! transaction. Recording therefore only buffers. One thread, started with
-//! the buffer, does every write: as soon as the buffer holds
-//! [`FLOW_DNS_ANSWER_WRITE_AT`] answers, and once an interval otherwise.
+//! The name each address was last an answer for, whoever asked.
 
-use std::collections::HashMap;
 use std::net::IpAddr;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::Duration;
 
-use antiwire_store::DnsCacheEntry;
-use antiwire_tuning::{FLOW_DNS_ANSWER_HARD_CAP, FLOW_DNS_ANSWER_WRITE_AT};
-use parking_lot::{Condvar, Mutex};
-use time::OffsetDateTime;
-use tracing::warn;
+use antiwire_tuning::{DNS_INFERENCE_CAP, DNS_INFERENCE_MAX_AGE};
+use moka::policy::EvictionPolicy;
+use moka::sync::Cache;
 
-use crate::domain_stats::DomainLookupStats;
-use crate::store::DomainStore;
-use crate::worker_join::join_stopped;
-
-type Answers = HashMap<IpAddr, DnsCacheEntry>;
-
-#[derive(Default)]
-struct State {
-    /// Answers recorded since the writer last took a batch, by canonical IP.
-    buffered: Answers,
-    /// The batch the writer has in hand. A lookup reads it after `buffered`,
-    /// whose answers are newer.
-    writing: Arc<Answers>,
-    /// The last write failed. A full buffer then waits for the interval
-    /// instead of asking for a write on every answer.
-    failing: bool,
-    /// A write has been asked for ahead of the interval.
-    due: bool,
-    /// The writer saves what is buffered and exits.
-    stop: bool,
+/// Names addresses for connections no hint names.
+///
+/// It is held in memory only, so it starts empty with the daemon. A name from
+/// it is a guess about history, never an input to resolving or enforcement.
+pub(super) struct DnsAnswers {
+    names: Cache<IpAddr, Arc<str>>,
 }
 
-struct Shared {
-    state: Mutex<State>,
-    /// Signalled when a write is due or the writer is to stop.
-    wake: Condvar,
-    store: Arc<dyn DomainStore>,
-    stats: Arc<DomainLookupStats>,
-    interval: Duration,
-}
+impl DnsAnswers {
+    pub(super) fn new() -> Self {
+        Self::with_limits(DNS_INFERENCE_CAP, DNS_INFERENCE_MAX_AGE)
+    }
 
-/// The answers not yet in the store, and the thread that saves them.
-pub(super) struct DnsAnswerBuffer {
-    shared: Arc<Shared>,
-    writer: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl DnsAnswerBuffer {
-    /// Starts the writer, which saves the buffer every `interval`.
-    ///
-    /// The thread exists from here on, so nothing that records an answer
-    /// ever has to start it or write in its place. Without it, which takes
-    /// the host refusing a thread, answers are kept up to the hard cap and
-    /// then dropped and counted.
-    pub(super) fn start(
-        store: Arc<dyn DomainStore>,
-        stats: Arc<DomainLookupStats>,
-        interval: Duration,
-    ) -> Self {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
-            wake: Condvar::new(),
-            store,
-            stats,
-            interval,
-        });
-        let writer_shared = Arc::clone(&shared);
-        let writer = std::thread::Builder::new()
-            .name("antiwire-dns-cache".to_owned())
-            .spawn(move || run(&writer_shared))
-            .map_err(|error| warn!(%error, "failed to start the dns cache writer"))
-            .ok();
+    fn with_limits(capacity: u64, max_age: Duration) -> Self {
         Self {
-            shared,
-            writer: Mutex::new(writer),
+            // The default policy can turn a new address away to keep a popular
+            // one, and the newest answers are the ones connections follow.
+            names: Cache::builder()
+                .max_capacity(capacity)
+                .eviction_policy(EvictionPolicy::lru())
+                .time_to_live(max_age)
+                .build(),
         }
     }
 
-    /// Buffers `addresses` as answers for `domain` seen at `seen`, and
-    /// returns the ones it kept. Never writes and never waits for a write.
-    ///
-    /// Past the hard cap, which counts the batch being written too, an
-    /// address not already buffered is dropped and counted: a connection to
-    /// it then has no address-only name to fall back on.
-    pub(super) fn record(
-        &self,
-        domain: &str,
-        addresses: impl IntoIterator<Item = IpAddr>,
-        seen: OffsetDateTime,
-    ) -> Vec<IpAddr> {
-        let mut shed = 0;
-        let mut kept = Vec::new();
-        let wake = {
-            let mut state = self.shared.state.lock();
-            for ip in addresses {
-                if state.buffered.len() + state.writing.len() >= FLOW_DNS_ANSWER_HARD_CAP
-                    && !state.buffered.contains_key(&ip)
-                {
-                    shed += 1;
-                    continue;
-                }
-                state.buffered.insert(
-                    ip,
-                    DnsCacheEntry {
-                        id: ip.to_string(),
-                        domain: domain.to_owned(),
-                        last_seen: seen,
-                    },
-                );
-                kept.push(ip);
-            }
-            // One wake per write, however many answers arrive meanwhile.
-            let wake =
-                !state.due && !state.failing && state.buffered.len() >= FLOW_DNS_ANSWER_WRITE_AT;
-            state.due |= wake;
-            wake
-        };
-        // Signalled with the lock released, so the writer does not wake into it.
-        if wake {
-            self.shared.wake.notify_one();
-        }
-        self.shared.note_shed(shed);
-        kept
-    }
-
-    /// The domain last answered with `ip`, if that answer is not in the
-    /// store yet or is being written to it now.
-    pub(super) fn domain_of(&self, ip: &IpAddr) -> Option<String> {
-        let state = self.shared.state.lock();
-        state
-            .buffered
-            .get(ip)
-            .or_else(|| state.writing.get(ip))
-            .map(|entry| entry.domain.clone())
-    }
-
-    /// Tells the writer to save what is buffered and exit. Never waits for it.
-    fn stop(&self) {
-        self.shared.state.lock().stop = true;
-        self.shared.wake.notify_one();
-    }
-
-    /// Stops the writer and waits a bounded time for its last write.
-    pub(super) async fn shutdown(&self) {
-        self.stop();
-        let Some(writer) = self.writer.lock().take() else {
+    /// Records `addresses` as answers for `query`, already sanitized, in place
+    /// of the names they had.
+    pub(super) fn record(&self, query: &str, addresses: &[IpAddr]) {
+        if query.is_empty() {
             return;
-        };
-        join_stopped(writer, "dns cache writer").await;
+        }
+        let name: Arc<str> = query.into();
+        for address in addresses {
+            self.names.insert(*address, Arc::clone(&name));
+        }
     }
-}
 
-/// Dropping the buffer stops its writer without waiting for it. The last
-/// reference can be released on an async runtime thread, which must not park
-/// behind a `SQLite` write. [`DnsAnswerBuffer::shutdown`] waits.
-impl Drop for DnsAnswerBuffer {
-    fn drop(&mut self) {
-        self.stop();
+    /// The name `address` was last an answer for.
+    pub(super) fn domain_of(&self, address: &IpAddr) -> Option<Arc<str>> {
+        self.names.get(address)
     }
 }
 
 #[cfg(test)]
-impl DnsAnswerBuffer {
-    /// Has the writer save what is buffered, failing store or not, and waits
-    /// for that write.
-    pub(super) fn flush(&self) {
-        self.shared.state.lock().due = true;
-        self.shared.wake.notify_one();
-        self.settle();
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn address(index: u32) -> IpAddr {
+        Ipv4Addr::from(0x0A00_0000 + index).into()
     }
 
-    /// Waits for the write that is due or under way, if there is one.
-    pub(super) fn settle(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            {
-                let state = self.shared.state.lock();
-                if !state.due && state.writing.is_empty() {
-                    return;
-                }
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the dns cache writer did not finish its write"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+    #[test]
+    fn the_newest_answer_names_an_address() {
+        let answers = DnsAnswers::new();
+        answers.record("first.example", &[address(1), address(2)]);
+        answers.record("second.example", &[address(1)]);
+        answers.record("", &[address(2)]);
+
+        assert_eq!(
+            answers.domain_of(&address(1)).as_deref(),
+            Some("second.example")
+        );
+        assert_eq!(
+            answers.domain_of(&address(2)).as_deref(),
+            Some("first.example"),
+            "an answer without a name replaces nothing"
+        );
+        assert_eq!(answers.domain_of(&address(3)), None);
     }
 
-    /// How many answers are buffered and not being written.
-    pub(super) fn buffered(&self) -> usize {
-        self.shared.state.lock().buffered.len()
-    }
-}
+    #[test]
+    fn a_full_table_keeps_the_newest_addresses() {
+        let answers = DnsAnswers::with_limits(8, DNS_INFERENCE_MAX_AGE);
+        for index in 0..100 {
+            answers.record("burst.example", &[address(index)]);
+            answers.names.run_pending_tasks();
+        }
 
-/// The writer thread: a write when one is asked for or the interval ends,
-/// and a last one when told to stop.
-fn run(shared: &Shared) {
-    loop {
-        let (batch, last) = {
-            let mut state = shared.state.lock();
-            if !state.due && !state.stop {
-                shared.wake.wait_for(&mut state, shared.interval);
-            }
-            state.due = false;
-            let batch = Arc::new(std::mem::take(&mut state.buffered));
-            state.writing = Arc::clone(&batch);
-            (batch, state.stop)
-        };
-        if !batch.is_empty() {
-            shared.write(&batch);
-        }
-        if last {
-            return;
-        }
-    }
-}
-
-impl Shared {
-    /// Saves `batch`, which lookups still read through [`State::writing`],
-    /// and puts it back in the buffer when the store did not take it.
-    fn write(&self, batch: &Answers) {
-        let entries: Vec<DnsCacheEntry> = batch.values().cloned().collect();
-        // A panic must not end the only writer. Whether its transaction
-        // committed is unknown, so the batch is offered again like one the
-        // store refused: saving the same answers twice changes nothing.
-        let saved = match catch_unwind(AssertUnwindSafe(|| {
-            self.store.upsert_dns_cache_batch(&entries)
-        })) {
-            Ok(Ok(())) => true,
-            Ok(Err(error)) => {
-                warn!(
-                    error = %error,
-                    entries = entries.len(),
-                    "dns cache batch upsert failed"
-                );
-                false
-            }
-            Err(_) => {
-                warn!(entries = entries.len(), "dns cache batch upsert panicked");
-                false
-            }
-        };
-        let mut shed = 0;
-        {
-            let mut state = self.state.lock();
-            state.writing = Arc::default();
-            state.failing = !saved;
-            if !saved {
-                for (ip, entry) in batch {
-                    // An address answered again since the batch was taken
-                    // keeps its newer answer.
-                    if state.buffered.contains_key(ip) {
-                        continue;
-                    }
-                    if state.buffered.len() >= FLOW_DNS_ANSWER_HARD_CAP {
-                        shed += 1;
-                        continue;
-                    }
-                    state.buffered.insert(*ip, entry.clone());
-                }
-            }
-        }
-        self.note_shed(shed);
+        assert_eq!(answers.names.entry_count(), 8);
+        assert!(answers.domain_of(&address(0)).is_none());
+        assert!(answers.domain_of(&address(99)).is_some());
     }
 
-    fn note_shed(&self, count: u64) {
-        if count == 0 {
-            return;
-        }
-        let total = self.stats.record_dns_answers_shed(count);
-        if (total - count).checked_ilog2() != total.checked_ilog2() {
-            warn!(
-                shed = total,
-                "dns answer buffer is full; dropping answers until the store takes writes"
-            );
-        }
+    #[test]
+    fn an_answer_past_its_age_names_nothing() {
+        let answers = DnsAnswers::with_limits(8, Duration::from_millis(20));
+        answers.record("old.example", &[address(1)]);
+        std::thread::sleep(Duration::from_millis(40));
+
+        assert_eq!(answers.domain_of(&address(1)), None);
     }
 }

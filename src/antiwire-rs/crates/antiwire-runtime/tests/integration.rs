@@ -2,8 +2,8 @@ use antiwire_enforce::{EnforceError, EnforcementClient, FirewallFilter};
 use antiwire_ipc::{GrpcServer, IpcEndpoint, IpcPaths};
 use antiwire_policy::EnforcementOp;
 use antiwire_runtime::AntiwireRuntime;
+use antiwire_store::test_support::tempdir;
 use std::time::Duration;
-use tempfile::tempdir;
 
 // Offline CI has neither PF root access nor Linux NET_ADMIN capability.
 #[derive(Default)]

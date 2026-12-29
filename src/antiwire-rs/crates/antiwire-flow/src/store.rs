@@ -1,6 +1,4 @@
-use antiwire_store::{
-    ConnectionDomainUpgrade, ConnectionLogAttribution, DnsCacheEntry, NewConnectionLog, Store,
-};
+use antiwire_store::{ConnectionDomainUpgrade, ConnectionLogAttribution, NewConnectionLog, Store};
 use time::OffsetDateTime;
 
 use crate::error::Result;
@@ -46,23 +44,9 @@ impl FlowStore for StoreFlowAdapter {
     }
 }
 
-/// What the flow processor reads and writes about domains: the DNS answer
-/// cache, domain sightings, and late domain upgrades of logged connections.
+/// What the flow processor reads and writes about domains: domain
+/// sightings, and late domain upgrades of logged connections.
 pub trait DomainStore: Send + Sync {
-    /// The cached DNS answer for an address.
-    ///
-    /// # Errors
-    ///
-    /// When the store cannot be read.
-    fn get_dns_cache(&self, id: &str) -> antiwire_store::Result<Option<DnsCacheEntry>>;
-
-    /// Saves DNS answers observed since the last flush.
-    ///
-    /// # Errors
-    ///
-    /// When the store rejects the write.
-    fn upsert_dns_cache_batch(&self, entries: &[DnsCacheEntry]) -> antiwire_store::Result<()>;
-
     /// Records that `domain` was seen, returning whether it was new.
     ///
     /// # Errors
@@ -87,14 +71,6 @@ pub trait DomainStore: Send + Sync {
 }
 
 impl DomainStore for Store {
-    fn get_dns_cache(&self, id: &str) -> antiwire_store::Result<Option<DnsCacheEntry>> {
-        Store::get_dns_cache(self, id)
-    }
-
-    fn upsert_dns_cache_batch(&self, entries: &[DnsCacheEntry]) -> antiwire_store::Result<()> {
-        Store::upsert_dns_cache_batch(self, entries)
-    }
-
     fn record_domain_sighting(
         &self,
         domain: &str,

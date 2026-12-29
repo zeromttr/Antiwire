@@ -2,12 +2,9 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(test)]
-use std::time::{Duration, Instant};
 
+use antiwire_tuning::STORE_RECLAIM_BATCH_PAGES;
 use parking_lot::{Mutex, MutexGuard};
-#[cfg(test)]
-use rusqlite::StatementStatus;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
 
 use crate::error::{Result, StoreError};
@@ -17,11 +14,14 @@ const READER_POOL_SIZE: usize = 4;
 
 /// Embedded `SQLite` database handle using the libSQL-compatible on-disk format.
 pub(crate) struct Db {
-    conn: Mutex<Connection>,
     // WAL readers see committed data without waiting for the writer's batch or
     // serializing short lookups behind a slow UI pagination query. Private
     // in-memory databases continue using their single connection.
     readers: Vec<Mutex<Connection>>,
+    // After the readers, so it closes last: SQLite checkpoints the WAL and
+    // removes the `-wal` and `-shm` files when the last connection closes, and
+    // a read-only one cannot.
+    conn: Mutex<Connection>,
     next_reader: AtomicUsize,
 }
 
@@ -102,17 +102,35 @@ impl Db {
         Ok(())
     }
 
-    /// Reclaims a bounded number of free pages without a full database VACUUM.
-    pub(crate) fn reclaim_pages(&self) -> Result<()> {
+    /// Returns one batch of free pages to the filesystem, and says whether more
+    /// are left. The connection is released in between, so that a caller with
+    /// many to free does not hold up the writers.
+    ///
+    /// Once none are left it empties the WAL file too. A database that was not
+    /// created with incremental auto-vacuum has nothing to return.
+    pub(crate) fn reclaim_pages(&self) -> Result<bool> {
         let conn = self.conn.lock();
-        conn.execute_batch("PRAGMA incremental_vacuum(128);")?;
+        let free_pages = || conn.query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0));
+        let before = free_pages()?;
+        if before > 0 {
+            // Each step frees one page, so the statement has to run to its end.
+            let mut vacuum = conn.prepare_cached(&format!(
+                "PRAGMA incremental_vacuum({STORE_RECLAIM_BATCH_PAGES})"
+            ))?;
+            let mut steps = vacuum.query([])?;
+            while steps.next()?.is_some() {}
+            let left = free_pages()?;
+            if left > 0 && left < before {
+                return Ok(true);
+            }
+        }
         // Never wait for readers when attempting to release the WAL file.
         let timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
         conn.execute_batch("PRAGMA busy_timeout = 0;")?;
         let checkpoint = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         conn.pragma_update(None, "busy_timeout", timeout)?;
         checkpoint?;
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn execute_durable(&self, sql: &str, params: impl rusqlite::Params) -> Result<()> {
@@ -139,28 +157,6 @@ impl Db {
         let mut statement = conn.prepare_cached(sql)?;
         let affected = statement.execute(params)?;
         Ok(affected as u64)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn execute_profiled<P: rusqlite::Params>(
-        &self,
-        sql: &str,
-        params: P,
-    ) -> Result<(u64, i32, i32, Duration)> {
-        let conn = self.conn.lock();
-        let started = Instant::now();
-        let mut statement = conn.prepare(sql)?;
-        let affected = statement.execute(params)? as u64;
-        let vm_steps = statement.get_status(StatementStatus::VmStep);
-        let fullscan_steps = statement.get_status(StatementStatus::FullscanStep);
-        Ok((affected, vm_steps, fullscan_steps, started.elapsed()))
-    }
-
-    /// Executes one insert and returns its row id while holding the connection lock.
-    pub(crate) fn execute_insert<P: rusqlite::Params>(&self, sql: &str, params: P) -> Result<i64> {
-        let conn = self.conn.lock();
-        conn.execute(sql, params)?;
-        Ok(conn.last_insert_rowid())
     }
 
     pub(crate) fn query_row<T, F, P>(&self, sql: &str, params: P, map: F) -> Result<T>
@@ -198,13 +194,6 @@ impl Db {
             .map_err(StoreError::from)
     }
 
-    pub(crate) fn transaction<F>(&self, f: F) -> Result<()>
-    where
-        F: FnOnce(&Transaction<'_>) -> Result<()>,
-    {
-        self.transaction_with(f)
-    }
-
     /// Reads multiple results from one committed WAL snapshot.
     pub(crate) fn read_snapshot<T, F>(&self, read: F) -> Result<T>
     where
@@ -217,17 +206,14 @@ impl Db {
         Ok(value)
     }
 
-    /// Runs `f` in a transaction and returns its value.
-    ///
-    /// Use when the work inside the transaction produces something the caller
-    /// needs — an inserted row id, say — which [`Self::transaction`] cannot
-    /// hand back.
+    /// Runs `f` in a transaction and returns its value. An error from `f`
+    /// undoes everything it wrote.
     ///
     /// The write lock is taken before `f` runs, waiting out another connection's
     /// write for as long as the busy timeout. Taken at the first write instead, it
     /// is refused without waiting when `f` has already read, since waiting could
     /// deadlock (<https://sqlite.org/c3ref/busy_handler.html>).
-    pub(crate) fn transaction_with<T, F>(&self, f: F) -> Result<T>
+    pub(crate) fn transaction<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&Transaction<'_>) -> Result<T>,
     {
@@ -243,6 +229,21 @@ impl Db {
 mod tests {
     use super::*;
     use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn closing_leaves_only_the_database_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_local(dir.path().join("store.db")).unwrap();
+        db.execute_batch("CREATE TABLE items (value INTEGER);")
+            .unwrap();
+        drop(db);
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["store.db"]);
+    }
 
     #[test]
     fn reader_sees_committed_data_without_waiting_for_writer() {
@@ -308,7 +309,7 @@ mod tests {
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        let seen = db.transaction_with(|tx| {
+        let seen = db.transaction(|tx| {
             let seen: i64 = tx.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))?;
             tx.execute("INSERT INTO items VALUES (2)", [])?;
             Ok(seen)
@@ -316,6 +317,57 @@ mod tests {
 
         writer.join().unwrap();
         assert_eq!(seen.unwrap(), 1, "it reads what the other connection wrote");
+    }
+
+    fn free_pages(db: &Db) -> i64 {
+        db.query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// Fills and empties a table, leaving `pages` or more pages free.
+    fn leave_free_pages(db: &Db, pages: u32) {
+        db.execute_batch(&format!(
+            "CREATE TABLE filler (value BLOB);
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < {pages})
+             INSERT INTO filler SELECT zeroblob(4096) FROM n;
+             DELETE FROM filler;"
+        ))
+        .unwrap();
+        assert!(free_pages(db) >= i64::from(pages));
+    }
+
+    #[test]
+    fn reclaiming_returns_every_free_page_in_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let db = Db::open_local(&path).unwrap();
+        leave_free_pages(&db, 2 * STORE_RECLAIM_BATCH_PAGES);
+        let before = free_pages(&db);
+
+        assert!(db.reclaim_pages().unwrap(), "more than one batch is free");
+        assert_eq!(
+            free_pages(&db),
+            before - i64::from(STORE_RECLAIM_BATCH_PAGES)
+        );
+
+        while db.reclaim_pages().unwrap() {}
+        assert_eq!(free_pages(&db), 0);
+        assert!(std::fs::metadata(&path).unwrap().len() < 64 * 1024);
+    }
+
+    #[test]
+    fn reclaiming_ends_when_the_database_cannot_return_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE created_without_auto_vacuum (value INTEGER);")
+            .unwrap();
+        let db = Db::open_local(&path).unwrap();
+        leave_free_pages(&db, STORE_RECLAIM_BATCH_PAGES);
+
+        assert!(!db.reclaim_pages().unwrap());
+        assert!(free_pages(&db) > 0);
     }
 
     #[test]

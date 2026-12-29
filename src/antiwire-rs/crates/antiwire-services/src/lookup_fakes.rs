@@ -63,15 +63,16 @@ fn assessment(domain: &str, advertising: f64) -> DomainAssessment {
 
 /// A context over a fresh store, and fake outside services.
 pub(crate) struct LookupHarness {
-    _dir: tempfile::TempDir,
     pub(crate) context: ServiceContext,
     pub(crate) registry: Arc<FakeRegistry>,
     pub(crate) clients: LookupClients,
+    // Last, so the store's files close before the directory is removed.
+    _dir: tempfile::TempDir,
 }
 
 impl LookupHarness {
     pub(crate) fn new(advertising: f64) -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = antiwire_store::test_support::tempdir().expect("temp dir");
         let context = crate::test_support::temp_context(dir.path(), 4);
         let registry = Arc::new(FakeRegistry {
             calls: AtomicUsize::new(0),

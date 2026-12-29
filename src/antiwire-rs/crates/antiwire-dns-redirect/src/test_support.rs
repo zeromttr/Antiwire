@@ -13,7 +13,7 @@ use crate::host::Host;
 /// A store in a fresh temporary directory, which is also its data directory.
 /// Keep the directory alive for as long as the store is used.
 pub(crate) fn temp_store() -> (TempDir, Arc<Store>) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = antiwire_store::test_support::tempdir().expect("tempdir");
     let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
     let store = Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("store");
     (dir, Arc::new(store))

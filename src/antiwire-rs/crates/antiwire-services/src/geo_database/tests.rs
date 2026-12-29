@@ -39,12 +39,13 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 }
 
 struct Harness {
-    _dir: tempfile::TempDir,
     feed: SettingsFeed,
     geo: Arc<ArcSwap<GeoIpLookup>>,
     source: Arc<FakeSource>,
     alerts: NotificationSubscription,
     service: GeoDatabaseService,
+    // Last, so the store's files close before the directory is removed.
+    _dir: tempfile::TempDir,
 }
 
 impl Harness {
@@ -61,7 +62,7 @@ impl Harness {
 }
 
 fn harness() -> Harness {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = antiwire_store::test_support::tempdir().expect("temp dir");
     let context = crate::test_support::temp_context(dir.path(), 8);
     let alerts = context.alerts.subscribe();
     let feed = context.settings.clone();
