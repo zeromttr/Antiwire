@@ -85,6 +85,18 @@ pub(crate) const APPLICATION_SIGNATURE_LIMIT: i64 = 50;
 /// How many other programs of one name are listed beside an application.
 pub(crate) const SAME_NAME_LIMIT: i64 = 50;
 
+/// The condition that a row's `app_path` is the path in `parameter`, such as `?1`.
+///
+/// Compares as [`antiwire_policy::same_app_path`] does: only on Windows are two spellings
+/// that differ in case one file.
+fn same_app_path(parameter: &str) -> String {
+    if cfg!(windows) {
+        format!("LOWER(app_path) = LOWER({parameter})")
+    } else {
+        format!("app_path = {parameter}")
+    }
+}
+
 /// Embedded `SQLite` persistence layer for the Antiwire daemon.
 pub struct Store {
     path: PathBuf,

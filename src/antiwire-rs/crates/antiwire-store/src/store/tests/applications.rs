@@ -189,15 +189,31 @@ fn re_running_from_a_known_path_is_not_reported_as_a_move() {
     assert_eq!(again.app_id, first.app_id);
     assert!(!again.is_new_application);
     assert_eq!(again.previous_path, None);
+}
 
-    // Windows filenames are case-insensitive: a differently-cased spelling
-    // is the same file, and must not read as a relocation.
-    let recased = store
-        .record_application_sighting(&AppIdentity::program(r"C:\Apps\App.exe", "APP.EXE"), base)
-        .expect("recased path");
-    assert_eq!(recased.app_id, first.app_id);
-    assert!(!recased.is_new_application);
-    assert_eq!(recased.previous_path, None);
+/// Windows filenames are case-insensitive: a differently-cased spelling is the same file, and
+/// must not read as a relocation. Elsewhere it is another file, which must not take over the
+/// record of the first.
+#[test]
+fn a_recased_path_is_the_same_program_only_on_windows() {
+    let (_file, store) = temp_store();
+    let see = |path: &str| {
+        store
+            .record_application_sighting(
+                &AppIdentity::program(path, "app"),
+                datetime!(2026-01-01 00:00:00 UTC),
+            )
+            .expect("sighting")
+    };
+    let first = see("/apps/tool/app");
+    let recased = see("/apps/Tool/app");
+    if cfg!(windows) {
+        assert_eq!(recased.app_id, first.app_id);
+        assert_eq!(recased.previous_path, None);
+    } else {
+        assert_ne!(recased.app_id, first.app_id);
+        assert_eq!(recased.previous_path.as_deref(), Some("/apps/tool/app"));
+    }
 }
 
 #[test]
