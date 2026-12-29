@@ -108,6 +108,9 @@ pub const LOG_RETENTION_PURGE_INTERVAL: Duration = Duration::from_secs(2 * 3600)
 /// removes fewer is the last one; the scheduler yields between passes so
 /// a large backlog never holds up shutdown.
 pub const LOG_RETENTION_PURGE_BATCH_SIZE: u32 = 1_000;
+/// Free database pages returned to the filesystem per hold of the write
+/// connection, which takes about 5 ms.
+pub const STORE_RECLAIM_BATCH_PAGES: u32 = 128;
 
 // ---- Updates ----
 /// Hours between update checks the user can choose from.
