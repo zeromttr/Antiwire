@@ -3,7 +3,7 @@ import { m } from '#lib/i18n/messages.ts';
 import { tryMessage } from '#lib/utils/error.ts';
 import { ErrorFallback, type ErrorFallbackVariant } from './ErrorFallback.tsx';
 
-export type ErrorBoundaryKind = 'page' | 'inspector' | 'chart' | 'list';
+export type ErrorBoundaryKind = 'page' | 'inspector' | 'history' | 'chart' | 'list';
 
 interface Props {
   children?: ReactNode;

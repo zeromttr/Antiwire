@@ -32,7 +32,7 @@ bun run dev
 
 | Path | Role |
 |------|------|
-| `electron/main` | Main process: gRPC client to `antiwire-daemon` (`@grpc/grpc-js`, loading `antiwire-proto/proto/antiwire.proto` at runtime), IPC router, native dialogs, tray, notifications, packet inspector window |
+| `electron/main` | Main process: gRPC client to `antiwire-daemon` (`@grpc/grpc-js`, loading `antiwire-proto/proto/antiwire.proto` at runtime), IPC router, native dialogs, tray, notifications, packet inspector and app history windows |
 | `electron/preload` | Exposes only `window.antiwire.invoke` / `on` to the renderer |
 | `shared/ipc.ts` | The single list of commands and events, shared by both sides |
 | `src` | React renderer: routes, stores (`src/lib/stores`), components, design tokens (`src/app.css`) |
@@ -44,13 +44,16 @@ bun run dev
 - Navigation, new windows, webviews, downloads and permission prompts are refused; every
   network request that is not an app resource is cancelled. The renderer talks to the daemon
   only through the main process. The one permission a page gets is writing to the clipboard,
-  and only in the main window.
+  and the packet inspector does not get it.
 - A link opens in the system browser or mail program only from the main window, and only as
   an `https:` or `mailto:` URL without credentials in it.
 - Each IPC call is checked for its sender (top frame of an app window), the window's role
-  (the packet inspector gets a smaller command set), and arguments (strict zod schemas).
+  (the packet inspector and the app history each get a short list of commands), and
+  arguments (strict zod schemas).
 - The packet inspector, which draws bytes captured off the network, runs in a session of its
   own: it shares no storage with the main window, has no permissions and opens no links.
+- The app history window can read the history of one application and nothing else from the
+  daemon. It shows what the main window may show, so it shares the main window's session.
 - The IPC token never leaves the main process.
 - File writes accept only a path the native save dialog just returned, once.
 - Packaged builds flip Electron fuses (`scripts/after-pack.mjs`): no `ELECTRON_RUN_AS_NODE`,
@@ -68,9 +71,10 @@ bun run dev
 
 ## Window appearance
 
-The main window and packet inspector use transparent, frameless windows. The shared document
-clips both the shell and body-portaled overlays to `--window-radius` (8px) in `src/app.css`,
-including when resized. Linux requires a compositor that supports transparent windows.
+The main window, packet inspector and app history use transparent, frameless windows. The
+shared document clips both the shell and body-portaled overlays to `--window-radius` (8px) in
+`src/app.css`, including when resized. Linux requires a compositor that supports transparent
+windows.
 
 ## IPC
 
@@ -111,9 +115,11 @@ still persist normally.
 
 On Capture, press **Start capture** to generate synthetic packets, then click a
 packet to open the browser inspector. `/inspector` also works directly with a
-sample packet. Native exports, file dialogs, and window management remain desktop
-features; unsupported sample commands report an explicit preview error. Fixtures
-exercise GUI behavior only and never prove native enforcement or live accounting.
+sample packet. On Records, select a connection and press **History** for the application's
+history; `/application-history?app=1` opens it directly. Native exports, file dialogs, and
+window management remain desktop features; unsupported sample commands report an explicit
+preview error. Fixtures exercise GUI behavior only and never prove native enforcement or live
+accounting.
 
 Preview mode is gated by Vite's development flag and the absence of the Electron bridge.
 Production builds and the desktop app always use the real API. Fixture data uses example

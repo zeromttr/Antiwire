@@ -8,9 +8,10 @@ use super::timestamps::{time_window_from_proto, unix_secs_to_datetime};
 use std::collections::HashMap;
 
 use antiwire_capture::{CaptureFrame, CaptureSnapshot, CaptureStatus as SessionCaptureStatus};
+use antiwire_policy::AppKind;
 use antiwire_proto::{LogRequest, SettingsRequest};
 use antiwire_store::{
-    AiAction, AiCategory, AiConfidence, ConnectionLog, DaemonSetting, SecretBytes,
+    AiAction, AiCategory, AiConfidence, Application, ConnectionLog, DaemonSetting, SecretBytes,
 };
 use time::OffsetDateTime;
 
@@ -95,13 +96,27 @@ fn a_records_own_path_wins_over_the_applications_current_path() {
         closed_at: None,
         is_active: false,
     };
-    let apps = HashMap::from([(
-        7,
-        ("App.exe".to_owned(), r"C:\Apps\App-2.0\App.exe".to_owned()),
-    )]);
+    let app = Application {
+        id: 7,
+        kind: AppKind::Program,
+        app_path: r"C:\Apps\App-2.0\App.exe".to_owned(),
+        app_name: "App.exe".to_owned(),
+        signature_fingerprint: String::new(),
+        first_seen: OffsetDateTime::UNIX_EPOCH,
+    };
+    let apps = HashMap::from([(7, app.clone())]);
 
     let event = connection_log_to_traffic_event(log.clone(), &apps);
     assert_eq!(event.app_path, r"C:\Apps\App-1.0\App.exe");
+    assert_eq!(event.app_id, 7);
+
+    // What is no program has no history to ask for.
+    let system = Application {
+        kind: AppKind::System,
+        ..app
+    };
+    let event = connection_log_to_traffic_event(log.clone(), &HashMap::from([(7, system)]));
+    assert_eq!(event.app_id, 0);
 
     // A row the migration could not place falls back to the current path.
     let unplaced = ConnectionLog {

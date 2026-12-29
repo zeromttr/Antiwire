@@ -9,12 +9,14 @@ use antiwire_enforce::EnforcementClient;
 use antiwire_events::{AlertPublisher, CollectorHealth, NotificationHub, TrafficStreamingHub};
 use antiwire_flow::{
     AppIdResolver, AppRuleRetargeter, DnsBlockRecorder, FlowProcessor, FlowTracker, HistoryWriter,
+    ProgramObserver,
 };
 use antiwire_geo::{GeoIpLookup, OuiResolver};
 use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_services::{
-    DomainServices, DomainServicesParts, LookupClients, RuleService, ServiceContext,
+    ApplicationHistoryService, DomainServices, DomainServicesParts, LookupClients, RuleService,
+    ServiceContext,
 };
 use antiwire_store::{DaemonSetting, SettingsFeed, Store};
 use antiwire_tuning::{DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, UPDATE_CHECK_INTERVAL_HOURS};
@@ -26,6 +28,7 @@ use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use crate::application_recorder::ApplicationRecorder;
 use crate::rule_retarget::RuleRetargeter;
 
 /// Live handles shared between gRPC, collectors, and schedulers.
@@ -52,6 +55,8 @@ pub(crate) struct DaemonContext {
     pub(crate) shutdown: CancellationToken,
     /// Joined at shutdown.
     pub(crate) rule_retargeter: Arc<RuleRetargeter>,
+    /// Joined at shutdown.
+    pub(crate) application_recorder: Arc<ApplicationRecorder>,
 }
 
 impl DaemonContext {
@@ -105,9 +110,15 @@ pub(crate) fn assemble_daemon_context(
         alerts.clone(),
         shutdown.clone(),
     ));
+    let application_history = Arc::new(ApplicationHistoryService::new(Arc::clone(&store)));
+    let application_recorder = Arc::new(ApplicationRecorder::spawn(
+        Arc::clone(&application_history),
+        shutdown.clone(),
+    ));
     let app_resolver = Arc::new(
         AppIdResolver::new(Arc::clone(&store), alerts.clone(), siem.clone())
-            .with_rule_retargeter(Arc::clone(&rule_retargeter) as Arc<dyn AppRuleRetargeter>),
+            .with_rule_retargeter(Arc::clone(&rule_retargeter) as Arc<dyn AppRuleRetargeter>)
+            .with_program_observer(Arc::clone(&application_recorder) as Arc<dyn ProgramObserver>),
     );
     let collector_health = Arc::new(CollectorHealth::default());
     let history = HistoryWriter::start(
@@ -147,6 +158,7 @@ pub(crate) fn assemble_daemon_context(
             shutdown: shutdown.clone(),
         },
         rules: rule_service,
+        application_history,
         engine: rule_engine,
         geo,
         dns_interceptor: Arc::clone(&dns_interceptor),
@@ -175,6 +187,7 @@ pub(crate) fn assemble_daemon_context(
         settings: settings_feed,
         shutdown,
         rule_retargeter,
+        application_recorder,
     }))
 }
 

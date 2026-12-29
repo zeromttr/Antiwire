@@ -89,6 +89,7 @@ export function normalizeConnectionLog(
     isActive: (d.isActive ?? d.is_active ?? false) === true,
     applicationName: String(d.applicationName ?? d.application_name ?? ''),
     applicationPath: String(d.applicationPath ?? d.application_path ?? ''),
+    applicationId: Number(d.applicationId ?? d.application_id ?? 0),
     domain: String(d.domain ?? ''),
     domainInferred: (d.domainInferred ?? d.domain_inferred ?? false) === true,
     sourceIp: String(d.sourceIp ?? d.source_ip ?? ''),

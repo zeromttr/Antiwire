@@ -13,10 +13,6 @@ import { displayText } from '#lib/utils/index.ts';
 import { browserPreviewMode } from '#lib/preview/runtime.ts';
 import styles from './InspectorPage.module.css';
 
-function closeInspector() {
-  void api.closeWindow();
-}
-
 /**
  * The packet inspector window. Packet bytes are untrusted, so every value is
  * rendered as text (React escapes it); nothing is ever parsed as HTML.
@@ -47,14 +43,6 @@ export default function InspectorPage() {
       pushed = true;
       applyPacket(value);
     });
-  }, []);
-
-  useEffect(() => {
-    const onKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') closeInspector();
-    };
-    window.addEventListener('keydown', onKeydown);
-    return () => window.removeEventListener('keydown', onKeydown);
   }, []);
 
   // A full-size packet is a 64 KiB hex dump; format it once per packet.

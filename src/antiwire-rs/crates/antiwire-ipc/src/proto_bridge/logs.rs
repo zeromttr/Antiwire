@@ -5,13 +5,13 @@ use super::timestamps::{datetime_to_unix_secs, time_window_from_proto};
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
-use antiwire_policy::UNKNOWN_APP_NAME;
+use antiwire_policy::{AppKind, UNKNOWN_APP_NAME};
 use antiwire_proto::{
     ApplicationLogSummary as ProtoAppSummary, LogRequest, LogResponse, TrafficEvent,
 };
 use antiwire_store::{
-    ApplicationLogSummary, ApplicationLogSummaryQuery, ConnectionLog, ConnectionLogPage,
-    ConnectionLogQuery,
+    Application, ApplicationLogSummary, ApplicationLogSummaryQuery, ConnectionLog,
+    ConnectionLogPage, ConnectionLogQuery,
 };
 
 pub(crate) fn log_request_to_query(request: LogRequest) -> ConnectionLogQuery {
@@ -81,7 +81,7 @@ pub(crate) fn app_summary_request_to_query(
 
 pub(crate) fn log_page_to_response<S: BuildHasher>(
     page: ConnectionLogPage,
-    apps: &HashMap<i32, (String, String), S>,
+    apps: &HashMap<i32, Application, S>,
 ) -> LogResponse {
     let logs: Vec<TrafficEvent> = page
         .logs
@@ -98,16 +98,14 @@ pub(crate) fn log_page_to_response<S: BuildHasher>(
 
 pub(super) fn connection_log_to_traffic_event<S: BuildHasher>(
     log: ConnectionLog,
-    apps: &HashMap<i32, (String, String), S>,
+    apps: &HashMap<i32, Application, S>,
 ) -> TrafficEvent {
-    let (app_name, current_path) = apps
-        .get(&log.app_id)
-        .cloned()
-        .unwrap_or_else(|| (UNKNOWN_APP_NAME.to_owned(), String::new()));
+    let app = apps.get(&log.app_id);
+    let app_name = app.map_or(UNKNOWN_APP_NAME, |app| &app.app_name).to_owned();
     // The record's own path is the version it actually ran from; the joined
     // application path is only a fallback for legacy or unplaced rows.
     let app_path = if log.app_path.is_empty() {
-        current_path
+        app.map(|app| app.app_path.clone()).unwrap_or_default()
     } else {
         log.app_path
     };
@@ -135,6 +133,9 @@ pub(super) fn connection_log_to_traffic_event<S: BuildHasher>(
         closed_at: log.closed_at.map_or(0, datetime_to_unix_secs),
         // A closed row is never active, whatever its flag still says.
         is_active: log.is_active && log.closed_at.is_none(),
+        app_id: app
+            .filter(|app| app.kind == AppKind::Program)
+            .map_or(0, |app| app.id),
     }
 }
 

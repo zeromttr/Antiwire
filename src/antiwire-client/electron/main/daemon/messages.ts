@@ -67,6 +67,7 @@ export interface TrafficEvent {
   id: number;
   closedAt: number;
   isActive: boolean;
+  appId: number;
 }
 
 export interface CountryStatisticsResponse {
@@ -215,6 +216,39 @@ export interface AiDecisionsResponse {
 
 export interface DomainRequest {
   domain: string;
+}
+
+export interface ApplicationLocation {
+  appPath: string;
+  firstSeen: number;
+  lastSeen: number;
+}
+
+/** `SignatureStatus` by name; a number when the daemon sends a value this proto does not know. */
+export type SignatureStatus = string | number;
+
+export interface ApplicationSignature {
+  appPath: string;
+  status: SignatureStatus;
+  signer: string;
+  firstSeen: number;
+  lastSeen: number;
+}
+
+export interface SameNamedApplication {
+  appId: number;
+  appPath: string;
+  firstSeen: number;
+}
+
+export interface ApplicationHistoryResponse {
+  appName: string;
+  appPath: string;
+  firstSeen: number;
+  locations: ApplicationLocation[];
+  signatures: ApplicationSignature[];
+  signaturesSupported: boolean;
+  sameName: SameNamedApplication[];
 }
 
 /** `LookupOutcome` by name; a number when the daemon sends a value this proto does not know. */
@@ -495,6 +529,7 @@ export interface UnaryRpcs {
   GetConnectionLogs: [LogRequest, LogResponse];
   GetCountryStatistics: [Empty, CountryStatisticsResponse];
   GetApplicationLogSummaries: [ApplicationLogSummaryRequest, ApplicationLogSummaryResponse];
+  GetApplicationHistory: [{ appId: number }, ApplicationHistoryResponse];
   GetActivityBuckets: [ActivityBucketsRequest, { buckets: ActivityBucket[] }];
   DeleteHistory: [
     DeleteHistoryRequest,

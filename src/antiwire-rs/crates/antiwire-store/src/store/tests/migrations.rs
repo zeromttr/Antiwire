@@ -420,3 +420,37 @@ fn rules_from_before_signers_were_recorded_have_none_yet() {
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].signer, RuleSigner::Unchecked);
 }
+
+/// It was said of programs that Windows signs in a catalog too, which can be read now.
+#[test]
+fn a_program_once_found_to_have_no_signer_is_looked_at_again() {
+    let (_file, store) = store_at_schema(14);
+    for (program, signer) in [("nobody.exe", ""), ("known.exe", "someone")] {
+        store
+            .db
+            .execute(
+                "INSERT INTO firewall_rules
+                     (target_type, target_value, action, direction, created_at, signer_key)
+                 VALUES ('APPLICATION', ?1, 'ALLOW', 'BOTH', ?2, ?3)",
+                [
+                    program,
+                    &format_timestamp(OffsetDateTime::UNIX_EPOCH),
+                    signer,
+                ],
+            )
+            .expect("older rule");
+    }
+
+    store.migrate().expect("migrate");
+
+    let mut rules = store.list_rules().expect("rules");
+    rules.sort_by_key(|rule| rule.id);
+    let signers: Vec<_> = rules.into_iter().map(|rule| rule.signer).collect();
+    assert_eq!(
+        signers,
+        [
+            RuleSigner::Unchecked,
+            RuleSigner::Known("someone".to_owned())
+        ]
+    );
+}

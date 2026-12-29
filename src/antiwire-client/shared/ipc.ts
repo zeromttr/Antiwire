@@ -14,7 +14,7 @@ export const INVOKE_CHANNEL = 'antiwire:invoke';
 export const EVENT_CHANNEL = 'antiwire:event';
 
 /** Which kind of window a webContents is. Decides the commands it may call. */
-export type WindowRole = 'main' | 'inspector';
+export type WindowRole = 'main' | 'inspector' | 'history';
 
 /**
  * Commands only the packet inspector needs. The inspector renders untrusted
@@ -23,6 +23,16 @@ export type WindowRole = 'main' | 'inspector';
 const INSPECTOR_COMMANDS = [
   'get_packet_inspector_packet',
   'get_packet_inspector_theme',
+  'close_window',
+  'minimize_window',
+] as const;
+
+/** Commands the application history window needs: it only reads, and one application at a time. */
+const HISTORY_COMMANDS = [
+  'get_application_history',
+  'get_app_icon',
+  // The theme, fonts and language the main window has.
+  'get_client_settings',
   'close_window',
   'minimize_window',
 ] as const;
@@ -78,6 +88,9 @@ export const COMMANDS = [
   'open_domain_reputation',
   // Application icons
   'get_app_icon',
+  // Application history window
+  'open_application_history',
+  'get_application_history',
   // Capture
   'list_capture_devices',
   'start_capture',
@@ -119,7 +132,10 @@ export const COMMANDS = [
 export type CommandName = (typeof COMMANDS)[number];
 
 const COMMAND_SET: ReadonlySet<string> = new Set(COMMANDS);
-const INSPECTOR_SET: ReadonlySet<string> = new Set(INSPECTOR_COMMANDS);
+const ROLE_COMMANDS: Record<Exclude<WindowRole, 'main'>, ReadonlySet<string>> = {
+  inspector: new Set(INSPECTOR_COMMANDS),
+  history: new Set(HISTORY_COMMANDS),
+};
 
 export function isCommandName(value: unknown): value is CommandName {
   return typeof value === 'string' && COMMAND_SET.has(value);
@@ -127,7 +143,7 @@ export function isCommandName(value: unknown): value is CommandName {
 
 /** Whether a window of `role` may invoke `command`. The main window may call everything. */
 export function roleMayInvoke(role: WindowRole, command: CommandName): boolean {
-  return role === 'main' || INSPECTOR_SET.has(command);
+  return role === 'main' || ROLE_COMMANDS[role].has(command);
 }
 
 /** What `show_update_notification` announces, in the user's language. */

@@ -18,9 +18,20 @@ mod verifier;
 
 #[cfg(windows)]
 mod authenticode;
+#[cfg(windows)]
+mod catalog;
 #[cfg(target_os = "macos")]
 mod codesign;
 
 pub use finding::{Finding, UnknownReason, Verification};
 pub use signer::{Comparison, Signer};
 pub use verifier::{SignatureVerifier, SystemVerifier};
+
+/// Whether this operating system has signatures on executables to check.
+pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
+
+/// The size of a structure Windows is told the size of.
+#[cfg(windows)]
+fn struct_size<T>() -> u32 {
+    u32::try_from(size_of::<T>()).expect("a Windows structure is small")
+}

@@ -12,10 +12,9 @@ mod timestamps;
 
 pub use activity::{ACTIVITY_BUCKET_SECONDS, ActivityBucket, activity_bucket_start};
 pub use alerts::{Alert, NewAlert};
-#[cfg(test)]
-pub(crate) use applications::ApplicationPathHistoryEntry;
 pub use applications::{
-    Application, ApplicationLogSummary, ApplicationLogSummaryQuery, ApplicationSighting,
+    Application, ApplicationLogSummary, ApplicationLogSummaryQuery, ApplicationPathHistoryEntry,
+    ApplicationSighting, ApplicationSignature, RecordedSignature, SignatureStatus,
 };
 pub use connection_logs::{
     ConnectionLog, ConnectionLogPage, ConnectionLogQuery, CountryStatistics, NewConnectionLog,

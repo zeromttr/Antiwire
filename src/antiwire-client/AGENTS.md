@@ -60,7 +60,7 @@ bun run package:dir  # unpacked app in dist/, which the installers package
 | `electron/main/reputation.ts`, `icons/` | Third-party reputation links from a fixed list, and application icons. |
 | `electron/preload` | Exposes only `window.antiwire.invoke` and `on`. |
 | `shared/` | Code both processes import: `ipc.ts` (commands and events), `project.ts` (repository URL), `window-frame.ts`. |
-| `src/routes/` | One page per top-level tab: Dashboard, Records, Firewall, Analytics, Alerts, AI, Capture, Network, Settings, plus the packet Inspector window. |
+| `src/routes/` | One page per top-level tab: Dashboard, Records, Firewall, Analytics, Alerts, AI, Capture, Network, Settings, plus the packet Inspector and application history windows. |
 | `src/shell/` | The app frame around the pages, and the pages it keeps mounted (`kept-pages.ts`). |
 | `src/lib/bridge.ts` | The renderer's only path to the main process. |
 | `src/lib/api/` | Typed wrappers over the bridge: `daemon.ts` (every daemon command), `normalize.ts`, `client-settings.ts`. |
@@ -79,9 +79,10 @@ bun run package:dir  # unpacked app in dist/, which the installers package
 
 - **`shared/ipc.ts` is the only list of commands and events.** Adding a command takes two edits,
   and the compiler rejects a missing one: add the name to `COMMANDS` (and to
-  `INSPECTOR_COMMANDS` only if the packet inspector window needs it), then add its handler to
-  `commandTable` in `electron/main/commands/index.ts`. Add a mock for it in `src/lib/preview/`
-  so the browser preview keeps working; unimplemented commands fail there on purpose.
+  `INSPECTOR_COMMANDS` or `HISTORY_COMMANDS` only if the packet inspector or the application
+  history window needs it), then add its handler to `commandTable` in
+  `electron/main/commands/index.ts`. Add a mock for it in `src/lib/preview/` so the browser
+  preview keeps working; unimplemented commands fail there on purpose.
 - **The renderer reaches the main process only through `src/lib/bridge.ts`.** `bun lint` forbids
   `electron` and `node:*` imports in `src/`.
 - **File writes need a path from `pick_save_path`.** Commands that write a user-chosen file

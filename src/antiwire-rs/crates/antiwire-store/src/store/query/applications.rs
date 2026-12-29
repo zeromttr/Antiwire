@@ -5,12 +5,10 @@ use rusqlite::OptionalExtension;
 use time::OffsetDateTime;
 
 use crate::error::{Result, StoreError};
-use crate::models::{Application, ApplicationSighting, format_timestamp};
-
-#[cfg(test)]
-use crate::models::ApplicationPathHistoryEntry;
-
-use crate::store::{APPLICATION_PATH_HISTORY_LIMIT, get_timestamp, row_id_to_i32};
+use crate::models::{
+    Application, ApplicationPathHistoryEntry, ApplicationSighting, format_timestamp,
+};
+use crate::store::{APPLICATION_PATH_HISTORY_LIMIT, SAME_NAME_LIMIT, get_timestamp, row_id_to_i32};
 
 impl crate::store::Store {
     /// Records that `app` was seen, and returns the row it is filed under.
@@ -137,8 +135,7 @@ impl crate::store::Store {
     }
 
     /// Returns the recent distinct locations `app_id` has run from, newest first.
-    #[cfg(test)]
-    pub(crate) fn list_application_path_history(
+    pub fn list_application_path_history(
         &self,
         app_id: i32,
     ) -> Result<Vec<ApplicationPathHistoryEntry>> {
@@ -152,12 +149,11 @@ impl crate::store::Store {
         )
     }
 
-    /// Test-only seam for exercising the path-history bound directly.
+    /// Records that `app_id`, a row that exists, ran from `app_path` at `seen_at`.
     ///
-    /// Path-keyed identity means the live path only ever appends one location
-    /// per application, so the cap can only be reached by the retention test.
-    #[cfg(test)]
-    pub(crate) fn record_path_history_for_test(
+    /// Unlike [`Self::record_application_sighting`] it leaves the row as it is, so a known
+    /// location can be refreshed without a say in which one is current.
+    pub fn record_application_location(
         &self,
         app_id: i32,
         app_path: &str,
@@ -234,6 +230,23 @@ impl crate::store::Store {
              WHERE LOWER(app_name) = LOWER(?1)
              ORDER BY id ASC LIMIT 1",
             rusqlite::params![app_name],
+            map_application,
+        )
+    }
+
+    /// Returns the programs that share `app`'s name and are not it, newest first.
+    pub fn list_same_named_programs(&self, app: &Application) -> Result<Vec<Application>> {
+        self.db.query_map(
+            "SELECT id, app_path, app_name, signature_fingerprint, first_seen, kind
+             FROM applications
+             WHERE LOWER(app_name) = LOWER(?1) AND id != ?2 AND kind = ?3
+             ORDER BY id DESC LIMIT ?4",
+            rusqlite::params![
+                app.app_name,
+                app.id,
+                AppKind::Program.as_str(),
+                SAME_NAME_LIMIT
+            ],
             map_application,
         )
     }
@@ -384,7 +397,6 @@ fn get_kind(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<AppKind> 
     })
 }
 
-#[cfg(test)]
 row_mapper!(map_application_path_history(row) -> ApplicationPathHistoryEntry {
     app_path: 0,
     first_seen: (get_timestamp(row, 1)?),

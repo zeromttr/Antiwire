@@ -54,6 +54,7 @@ function log(overrides: Partial<ConnectionLog> = {}): ConnectionLog {
     domainInferred: false,
     sourceIp: '192.168.1.10',
     sourcePort: 0,
+    applicationId: 0,
     destinationIp: '1.1.1.1',
     port: 443,
     protocol: 'TCP',

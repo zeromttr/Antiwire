@@ -213,7 +213,7 @@ fn path_history_keeps_the_ten_most_recent_distinct_paths() {
         .app_id;
     for index in 1..15 {
         store
-            .record_path_history_for_test(
+            .record_application_location(
                 app_id,
                 &format!(r"C:\dir{index}\rover.exe"),
                 base + time::Duration::hours(index),
@@ -245,7 +245,7 @@ fn revisiting_a_path_refreshes_it_instead_of_consuming_a_second_slot() {
     for index in 1..=7 {
         let path = if index % 2 == 0 { other } else { stable };
         store
-            .record_path_history_for_test(app_id, path, base + time::Duration::hours(index))
+            .record_application_location(app_id, path, base + time::Duration::hours(index))
             .expect("history append");
     }
 
@@ -397,4 +397,62 @@ fn nameless_applications_do_not_collapse_onto_each_other() {
         store.get_application(first.app_id).expect("first").app_name,
         "alpha.exe"
     );
+}
+
+#[test]
+fn a_refreshed_location_does_not_become_the_current_one() {
+    let (_file, store) = temp_store();
+    let base = datetime!(2026-01-01 00:00:00 UTC);
+    let [older, newer] = ["1.0", "1.1"].map(|version| format!(r"C:\apps\app-{version}\app.exe"));
+    let sighting = |path: &str| {
+        store
+            .record_application_sighting(&AppIdentity::program(path, "app.exe"), base)
+            .expect("sighting")
+            .app_id
+    };
+    let app_id = sighting(&older);
+    assert_eq!(sighting(&newer), app_id);
+
+    let later = base + time::Duration::hours(1);
+    store
+        .record_application_location(app_id, &older, later)
+        .expect("refresh");
+
+    assert_eq!(store.get_application(app_id).expect("app").app_path, newer);
+    let history = store
+        .list_application_path_history(app_id)
+        .expect("history");
+    let locations: Vec<_> = history
+        .iter()
+        .map(|entry| (entry.app_path.as_str(), entry.first_seen, entry.last_seen))
+        .collect();
+    assert_eq!(
+        locations,
+        [(older.as_str(), base, later), (newer.as_str(), base, base)]
+    );
+}
+
+#[test]
+fn programs_of_one_name_know_of_each_other_and_of_nothing_else() {
+    let (_file, store) = temp_store();
+    let sighting = |app: AppIdentity| {
+        store
+            .record_application_sighting(&app, OffsetDateTime::UNIX_EPOCH)
+            .expect("sighting")
+            .app_id
+    };
+    let tool = sighting(AppIdentity::program(r"C:\one\tool.exe", "tool.exe"));
+    let second = sighting(AppIdentity::program(r"C:\two\tool.exe", "Tool.exe"));
+    let third = sighting(AppIdentity::program(r"C:\three\tool.exe", "tool.exe"));
+    sighting(AppIdentity::program(r"C:\one\other.exe", "other.exe"));
+    sighting(AppIdentity::name_only("tool.exe"));
+
+    let tool = store.get_application(tool).expect("tool");
+    let same: Vec<_> = store
+        .list_same_named_programs(&tool)
+        .expect("programs")
+        .into_iter()
+        .map(|app| app.id)
+        .collect();
+    assert_eq!(same, [third, second]);
 }

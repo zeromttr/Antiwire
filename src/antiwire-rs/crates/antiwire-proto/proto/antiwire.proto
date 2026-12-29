@@ -25,6 +25,9 @@ service AntiwireService {
   // Query per-application connection history summaries
   rpc GetApplicationLogSummaries (ApplicationLogSummaryRequest) returns (ApplicationLogSummaryResponse);
 
+  // Where one application has run from, and what signatures its programs carried
+  rpc GetApplicationHistory (ApplicationHistoryRequest) returns (ApplicationHistoryResponse);
+
   // Query 30-minute activity buckets for the dashboard heatmap
   rpc GetActivityBuckets (ActivityBucketsRequest) returns (ActivityBucketsResponse);
 
@@ -445,6 +448,9 @@ message TrafficEvent {
   // `dst_domain` comes from DNS answers that do not say which process asked, so the
   // connection may have gone to a different site.
   bool dst_domain_inferred = 21;
+  // Database row id of the application, for persisted connection logs of a program. 0 for
+  // realtime events, and when the owner is not a program or not known.
+  int32 app_id = 22;
 }
 
 message ExplainDomainBlockRequest {
@@ -518,6 +524,64 @@ message ApplicationLogSummaryResponse {
   repeated ApplicationLogSummary applications = 1;
   uint32 total_count = 2;
   uint32 blocked_count = 3;
+}
+
+message ApplicationHistoryRequest {
+  int32 app_id = 1;
+}
+
+// Times are unix seconds. Every list has the latest first.
+message ApplicationHistoryResponse {
+  string app_name = 1;
+  // Where it was last seen to start running from.
+  string app_path = 2;
+  uint64 first_seen = 3;
+  repeated ApplicationLocation locations = 4;
+  // Empty when no signature could be checked yet, which does not mean that there is none.
+  repeated ApplicationSignature signatures = 5;
+  // Whether this operating system has signatures on executables to check.
+  bool signatures_supported = 6;
+  // Programs with the same name in unrelated folders, each an application of its own.
+  repeated SameNamedApplication same_name = 7;
+}
+
+message ApplicationLocation {
+  string app_path = 1;
+  uint64 first_seen = 2;
+  uint64 last_seen = 3;
+}
+
+enum SignatureStatus {
+  SIGNATURE_STATUS_UNSPECIFIED = 0;
+  SIGNATURE_STATUS_VERIFIED = 1;
+  // Valid but for a certificate that is out of date.
+  SIGNATURE_STATUS_EXPIRED = 2;
+  SIGNATURE_STATUS_UNSIGNED = 3;
+  // Signed without naming anyone, as macOS allows.
+  SIGNATURE_STATUS_AD_HOC = 4;
+  // Damaged, or not of this file.
+  SIGNATURE_STATUS_INVALID = 5;
+  // By a certificate that leads to no authority this computer trusts.
+  SIGNATURE_STATUS_UNTRUSTED = 6;
+  // By a certificate the operating system or its administrator refuses.
+  SIGNATURE_STATUS_DISTRUSTED = 7;
+}
+
+// A time during which the programs of an application carried one signature.
+message ApplicationSignature {
+  // The program it was first seen on.
+  string app_path = 1;
+  SignatureStatus status = 2;
+  // The signer's name. Empty when the signature names nobody.
+  string signer = 3;
+  uint64 first_seen = 4;
+  uint64 last_seen = 5;
+}
+
+message SameNamedApplication {
+  int32 app_id = 1;
+  string app_path = 2;
+  uint64 first_seen = 3;
 }
 
 message ActivityBucketsRequest {

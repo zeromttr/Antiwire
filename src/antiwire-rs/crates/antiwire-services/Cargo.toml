@@ -32,6 +32,7 @@ antiwire-tuning = { workspace = true }
 arc-swap = { workspace = true }
 data-encoding = { workspace = true }
 ipnet = { workspace = true }
+moka = { workspace = true, features = ["sync"] }
 parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

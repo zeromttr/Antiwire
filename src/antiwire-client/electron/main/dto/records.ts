@@ -18,6 +18,8 @@ export interface ConnectionLogDto {
   isActive: boolean;
   applicationName: string;
   applicationPath: string;
+  /** The application's row id. 0 when the owner is no program, or not known. */
+  applicationId: number;
   domain: string;
   domainInferred: boolean;
   sourceIp: string;
@@ -44,6 +46,7 @@ export function logToDto(l: TrafficEvent): ConnectionLogDto {
     isActive: l.isActive && l.closedAt === 0,
     applicationName: l.appName,
     applicationPath: l.appPath,
+    applicationId: l.appId,
     domain: l.dstDomain,
     domainInferred: l.dstDomainInferred,
     sourceIp: l.srcIp,
@@ -181,8 +184,10 @@ export function logsToCsv(logs: readonly ConnectionLogDto[]): string {
 
 /** `serde_json::to_vec_pretty`: two-space indentation. */
 export function logsToJson(logs: readonly ConnectionLogDto[]): string {
-  // The export keeps the fields it has always had; `sourcePort` is for the details panel.
-  const rows = logs.map(({ sourcePort: _sourcePort, ...exported }) => exported);
+  // The export keeps the fields it has always had; the other two are for the details panel.
+  const rows = logs.map(
+    ({ sourcePort: _sourcePort, applicationId: _applicationId, ...exported }) => exported,
+  );
   return JSON.stringify(rows, null, 2);
 }
 

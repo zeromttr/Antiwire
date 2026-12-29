@@ -4,7 +4,7 @@ use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_platform::SiemExporter;
 use antiwire_policy::{AppIdentity, AppKind};
 use antiwire_store::{ApplicationSighting, Store};
-use antiwire_tuning::KNOWN_APP_IDS_CACHE_CAP;
+use antiwire_tuning::{KNOWN_APP_IDS_CACHE_CAP, PROGRAM_REPORT_INTERVAL};
 use moka::sync::Cache;
 use time::OffsetDateTime;
 use tracing::warn;
@@ -22,6 +22,15 @@ pub trait AppRuleRetargeter: Send + Sync {
     fn retarget_app_rules(&self, previous_path: &str, new_path: &str);
 }
 
+/// Is told which programs use the network, to keep a history of them.
+pub trait ProgramObserver: Send + Sync {
+    /// The application `app_id` is running the program at `path`. Returns whether that was
+    /// taken in; when it was not, the program is reported again at its next connection.
+    ///
+    /// Called where traffic is processed, so it must not wait for anything.
+    fn program_seen(&self, app_id: i32, path: &str) -> bool;
+}
+
 /// Resolves executable paths to persisted application ids, creating rows on first sight.
 ///
 /// Applications are identified by executable path. A binary that adopts another
@@ -35,6 +44,9 @@ pub struct AppIdResolver {
     siem: SiemExporter,
     known: Cache<ApplicationKey, i32>,
     rule_retargeter: Option<Arc<dyn AppRuleRetargeter>>,
+    observer: Option<Arc<dyn ProgramObserver>>,
+    /// The programs reported to `observer` of late, by path.
+    reported: Cache<String, ()>,
     /// The process evidence every resolution through this resolver draws on.
     processes: ProcessIdentities,
 }
@@ -71,6 +83,11 @@ impl AppIdResolver {
             siem,
             known: build_known_app_cache(KNOWN_APP_IDS_CACHE_CAP),
             rule_retargeter: None,
+            observer: None,
+            reported: Cache::builder()
+                .max_capacity(KNOWN_APP_IDS_CACHE_CAP)
+                .time_to_live(PROGRAM_REPORT_INTERVAL)
+                .build(),
             processes: ProcessIdentities::new(),
         };
         resolver.warm_cache();
@@ -84,6 +101,14 @@ impl AppIdResolver {
     #[must_use]
     pub fn with_rule_retargeter(mut self, retargeter: Arc<dyn AppRuleRetargeter>) -> Self {
         self.rule_retargeter = Some(retargeter);
+        self
+    }
+
+    /// Has `observer` told of each program that uses the network. Optional like
+    /// [`Self::with_rule_retargeter`].
+    #[must_use]
+    pub fn with_program_observer(mut self, observer: Arc<dyn ProgramObserver>) -> Self {
+        self.observer = Some(observer);
         self
     }
 
@@ -117,6 +142,25 @@ impl AppIdResolver {
             path: sanitize::trimmed(&app.path, sanitize::MAX_PATH_CHARS),
             name: sanitize::trimmed(&app.name, sanitize::MAX_NAME_CHARS),
         };
+        let app_id = self.recorded_app_id(&app);
+        if app_id > 0 && app.kind == AppKind::Program {
+            self.report_program(app_id, &app.path);
+        }
+        app_id
+    }
+
+    /// Tells the observer of a program it has not heard of for a while.
+    fn report_program(&self, app_id: i32, path: &str) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        if !self.reported.contains_key(path) && observer.program_seen(app_id, path) {
+            self.reported.insert(path.to_owned(), ());
+        }
+    }
+
+    /// The row of `app`, whose strings are sanitized, or zero.
+    fn recorded_app_id(&self, app: &AppIdentity) -> i32 {
         let cache_key = application_key(app.kind, &app.path, &app.name);
         if let Some(app_id) = self.known.get(&cache_key) {
             return app_id;
@@ -124,7 +168,7 @@ impl AppIdResolver {
 
         let sighting = match self
             .store
-            .record_application_sighting(&app, OffsetDateTime::now_utc())
+            .record_application_sighting(app, OffsetDateTime::now_utc())
         {
             Ok(sighting) => sighting,
             Err(error) => {
@@ -138,7 +182,7 @@ impl AppIdResolver {
         };
         // Any other kind of owner is no program, so it can be neither new nor moved.
         if app.kind == AppKind::Program {
-            self.notify_sighting(&app, &sighting);
+            self.notify_sighting(app, &sighting);
         }
         self.known.insert(cache_key, sighting.app_id);
         sighting.app_id
@@ -247,6 +291,61 @@ mod tests {
                 .expect("calls")
                 .push((previous_path.to_owned(), new_path.to_owned()));
         }
+    }
+
+    /// Notes what it is told, and refuses it for as long as `refusing`.
+    #[derive(Default)]
+    struct RecordingObserver {
+        told: std::sync::Mutex<Vec<(i32, String)>>,
+        refusing: std::sync::atomic::AtomicBool,
+    }
+
+    impl ProgramObserver for RecordingObserver {
+        fn program_seen(&self, app_id: i32, path: &str) -> bool {
+            self.told
+                .lock()
+                .expect("told")
+                .push((app_id, path.to_owned()));
+            !self.refusing.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn each_program_is_reported_once_in_a_while_and_again_when_refused() {
+        let dir = tempdir().expect("tempdir");
+        let (_, _, resolver) = fixture(dir.path());
+        let observer = Arc::new(RecordingObserver::default());
+        let resolver =
+            resolver.with_program_observer(Arc::clone(&observer) as Arc<dyn ProgramObserver>);
+        let told = || std::mem::take(&mut *observer.told.lock().expect("told"));
+        let refuse = |refusing| {
+            observer
+                .refusing
+                .store(refusing, std::sync::atomic::Ordering::Relaxed);
+        };
+        let run = |app: &AppIdentity| resolver.get_or_create_app_id(app);
+        let app = AppIdentity::program(r"C:\apps\app.exe", "app.exe");
+
+        refuse(true);
+        let app_id = run(&app);
+        run(&app);
+        let report = (app_id, app.path.clone());
+        assert_eq!(told(), [report.clone(), report.clone()]);
+
+        refuse(false);
+        run(&app);
+        run(&app);
+        assert_eq!(told(), [report]);
+
+        for other in [
+            AppIdentity::system(),
+            AppIdentity::no_owner(),
+            AppIdentity::unidentified(),
+            AppIdentity::name_only("app.exe"),
+        ] {
+            run(&other);
+        }
+        assert_eq!(told(), [], "none of these is a program");
     }
 
     #[test]

@@ -22,6 +22,7 @@ function row(overrides: Partial<ConnectionLog>): ConnectionLog {
     domainInferred: false,
     sourceIp: '10.0.0.2',
     sourcePort: 0,
+    applicationId: 0,
     destinationIp: '203.0.113.1',
     port: 443,
     protocol: 'TCP',

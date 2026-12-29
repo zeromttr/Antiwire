@@ -3,6 +3,8 @@
  * domain's registry (RDAP, or WHOIS where the registry has no RDAP).
  */
 
+import { count, list, oneOf, record, text } from '#lib/utils/untyped.ts';
+
 export type DomainLookupOutcome =
   | 'found'
   | 'not_found'
@@ -85,30 +87,9 @@ const OUTCOMES: readonly DomainLookupOutcome[] = [
   'invalid_domain',
 ];
 
-function text(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
-
-function seconds(value: unknown): number {
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-}
-
 function strings(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.map(text).filter(Boolean);
-}
-
-function objects(value: unknown): Record<string, unknown>[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter(
-    (item): item is Record<string, unknown> => !!item && typeof item === 'object',
-  );
-}
-
-function count(value: unknown): number {
-  const n = Number(value);
-  return Number.isInteger(n) && n >= 0 ? n : 0;
 }
 
 function normalizeRegistration(raw: unknown): DomainRegistration | null {
@@ -124,15 +105,15 @@ function normalizeRegistration(raw: unknown): DomainRegistration | null {
     registrarId: text(d.registrarId),
     statuses: strings(d.statuses),
     nameservers: strings(d.nameservers),
-    registeredAt: seconds(d.registeredAt),
-    expiresAt: seconds(d.expiresAt),
-    updatedAt: seconds(d.updatedAt),
+    registeredAt: count(d.registeredAt),
+    expiresAt: count(d.expiresAt),
+    updatedAt: count(d.updatedAt),
     registrantName: text(d.registrantName),
     registrantOrganization: text(d.registrantOrganization),
     redacted: d.redacted === true,
     dnssec: dnssec === 'signed' ? true : dnssec === 'unsigned' ? false : null,
-    fetchedAt: seconds(d.fetchedAt),
-    dsRecords: objects(d.dsRecords)
+    fetchedAt: count(d.fetchedAt),
+    dsRecords: list(d.dsRecords)
       .map((ds) => ({
         keyTag: count(ds.keyTag),
         algorithm: count(ds.algorithm),
@@ -140,7 +121,7 @@ function normalizeRegistration(raw: unknown): DomainRegistration | null {
         digest: text(ds.digest).toUpperCase(),
       }))
       .filter((ds) => ds.digest),
-    nameserverAddresses: objects(d.nameserverAddresses)
+    nameserverAddresses: list(d.nameserverAddresses)
       .map((glue) => ({ name: text(glue.name), addresses: strings(glue.addresses) }))
       .filter((glue) => glue.name && glue.addresses.length),
     handle: text(d.handle),
@@ -154,9 +135,9 @@ function normalizeRegistration(raw: unknown): DomainRegistration | null {
     registrantCountry: text(d.registrantCountry),
     registrantRegion: text(d.registrantRegion),
     registrantContactUrl: text(d.registrantContactUrl),
-    registrarExpiresAt: seconds(d.registrarExpiresAt),
-    transferredAt: seconds(d.transferredAt),
-    databaseUpdatedAt: seconds(d.databaseUpdatedAt),
+    registrarExpiresAt: count(d.registrarExpiresAt),
+    transferredAt: count(d.transferredAt),
+    databaseUpdatedAt: count(d.databaseUpdatedAt),
     registrySource: text(d.registrySource),
     registrarSource: text(d.registrarSource),
   };
@@ -164,8 +145,8 @@ function normalizeRegistration(raw: unknown): DomainRegistration | null {
 
 /** Reads the `lookup_domain` response; anything unreadable counts as unavailable. */
 export function normalizeDomainLookup(raw: unknown): DomainLookupResult {
-  const d = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  const outcome = OUTCOMES.find((value) => value === d.outcome) ?? 'unavailable';
+  const d = record(raw);
+  const outcome = oneOf(d.outcome, OUTCOMES, 'unavailable');
   const registration = normalizeRegistration(d.registration);
   if (outcome === 'found' && !registration) {
     return { outcome: 'unavailable', registration: null, detail: text(d.detail) };

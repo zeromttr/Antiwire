@@ -1,6 +1,6 @@
 import { lazy, Suspense, type ComponentType } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router';
-import { AppShell, InspectorShell } from './shell/AppShell.tsx';
+import { AppShell, HistoryShell, InspectorShell } from './shell/AppShell.tsx';
 
 /**
  * Routes. Every page is its own chunk: the dashboard is the default route, so
@@ -21,6 +21,9 @@ export function App() {
       <Routes>
         <Route path="/inspector" element={<InspectorShell />}>
           <Route index element={page(() => import('./routes/InspectorPage.tsx'))} />
+        </Route>
+        <Route path="/application-history" element={<HistoryShell />}>
+          <Route index element={page(() => import('./routes/ApplicationHistoryPage.tsx'))} />
         </Route>
         <Route element={<AppShell />}>
           <Route index element={page(() => import('./routes/DashboardPage.tsx'))} />

@@ -10,6 +10,7 @@ use arc_swap::ArcSwap;
 use parking_lot::RwLock;
 
 use crate::ai_decisions::AiDecisionService;
+use crate::application_history::ApplicationHistoryService;
 use crate::context::ServiceContext;
 use crate::domain_lookup::DomainLookupService;
 use crate::geo_database::GeoDatabaseService;
@@ -25,6 +26,8 @@ pub struct DomainServicesParts {
     /// Built first, because the flow layer that reports application moves
     /// to it is built before the rest.
     pub rules: Arc<RuleService>,
+    /// Built first for the same reason: the flow layer reports programs to it.
+    pub application_history: Arc<ApplicationHistoryService>,
     /// Evaluates rules, blocklists, and AI decisions; DNS answers from it.
     pub engine: Arc<RwLock<RuleEngine>>,
     /// The lookup flows are enriched from; the `GeoIP` service fills it.
@@ -44,6 +47,7 @@ pub struct DomainServicesParts {
 pub struct DomainServices {
     firewall_checks: crate::background::BackgroundTasks,
     pub rules: Arc<RuleService>,
+    pub application_history: Arc<ApplicationHistoryService>,
     pub hosts_blocklist: Arc<HostsBlocklistService>,
     pub geo_database: Arc<GeoDatabaseService>,
     pub network_mapping: Arc<NetworkMappingWorker>,
@@ -81,6 +85,7 @@ impl DomainServices {
         let DomainServicesParts {
             context,
             rules,
+            application_history,
             engine,
             geo,
             dns_interceptor,
@@ -122,6 +127,7 @@ impl DomainServices {
         Self {
             firewall_checks: crate::background::BackgroundTasks::new(context.shutdown.clone()),
             rules,
+            application_history,
             hosts_blocklist,
             geo_database,
             network_mapping,

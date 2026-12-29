@@ -4,11 +4,16 @@ import { EVENT_CHANNEL, type EventName, type EventPayloads, type WindowRole } fr
 import { TRAFFIC_LIGHT_POSITION, hidesToTray } from '#shared/window-frame';
 import { APP_ORIGIN, DEV_SERVER_URL, INSPECTOR_PARTITION } from './security';
 
+type SideWindowRole = Exclude<WindowRole, 'main'>;
+
 const roles = new Map<number, WindowRole>();
 /** Settings > General > Text size, as a zoom factor every app window shares. */
 let zoomFactor = 1;
 let mainWindow: BrowserWindow | null = null;
-let inspectorWindow: BrowserWindow | null = null;
+/** The windows beside the main one, at most one of each kind. */
+const sideWindows = new Map<SideWindowRole, BrowserWindow>();
+/** What each window shows, which a recovery loads again. */
+const windowUrls = new WeakMap<BrowserWindow, string>();
 /** Set while quitting so close-to-tray does not swallow the real close. */
 let quitting = false;
 
@@ -24,8 +29,13 @@ export function getMainWindow(): BrowserWindow | null {
   return mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
 }
 
+function getSideWindow(role: SideWindowRole): BrowserWindow | null {
+  const window = sideWindows.get(role);
+  return window && !window.isDestroyed() ? window : null;
+}
+
 export function getInspectorWindow(): BrowserWindow | null {
-  return inspectorWindow && !inspectorWindow.isDestroyed() ? inspectorWindow : null;
+  return getSideWindow('inspector');
 }
 
 /** Sends `event` to one window. False when it has no page to receive it. */
@@ -83,6 +93,12 @@ const ERR_ABORTED = -3;
 /** Windows whose page stopped answering; closing one destroys it instead of hiding it. */
 const hungWindows = new WeakSet<BrowserWindow>();
 
+/** Shows `url` in `window`. A failed load is reported through `did-fail-load`. */
+function showUrl(window: BrowserWindow, url: string): void {
+  windowUrls.set(window, url);
+  void window.loadURL(url).catch(() => {});
+}
+
 /**
  * Loads `url`, and loads it again when the page's process dies or the load fails. The
  * windows have no frame of their own, so a dead page would otherwise leave a blank
@@ -91,8 +107,6 @@ const hungWindows = new WeakSet<BrowserWindow>();
  */
 function loadWithRecovery(window: BrowserWindow, url: string): void {
   const recoveries: number[] = [];
-  // A failed load is reported through `did-fail-load`, which retries it.
-  const load = () => void window.loadURL(url).catch(() => {});
   const recover = () => {
     if (window.isDestroyed()) return;
     const now = Date.now();
@@ -105,7 +119,7 @@ function loadWithRecovery(window: BrowserWindow, url: string): void {
     }
     recoveries.push(now);
     hungWindows.delete(window);
-    load();
+    showUrl(window, windowUrls.get(window) ?? url);
   };
   window.webContents.on('render-process-gone', (_event, details) => {
     if (details.reason !== 'clean-exit') recover();
@@ -116,7 +130,7 @@ function loadWithRecovery(window: BrowserWindow, url: string): void {
   });
   window.on('unresponsive', () => hungWindows.add(window));
   window.on('responsive', () => hungWindows.delete(window));
-  load();
+  showUrl(window, url);
 }
 
 function createWindow(role: WindowRole, options: Electron.BrowserWindowConstructorOptions) {
@@ -208,32 +222,50 @@ export function hideMainWindow(): void {
   else window.minimize();
 }
 
-/** Opens the packet inspector, or focuses it if already open. */
-export function openInspectorWindow(): BrowserWindow {
-  const existing = getInspectorWindow();
+/** Opens the window of kind `role` on `url`, or focuses it, as it is, if already open. */
+function openSideWindow(
+  role: SideWindowRole,
+  url: string,
+  options: Electron.BrowserWindowConstructorOptions,
+): BrowserWindow {
+  const existing = getSideWindow(role);
   if (existing) {
     if (existing.isMinimized()) existing.restore();
     existing.focus();
     return existing;
   }
-  const parent = getMainWindow() ?? undefined;
-  const window = createWindow('inspector', {
-    title: 'Packet Inspector',
-    width: 900,
-    height: 640,
+  const window = createWindow(role, {
+    ...options,
     minWidth: 520,
     minHeight: 360,
     maximizable: false,
     // Otherwise macOS's green button would still offer full screen.
     fullscreenable: false,
-    parent,
+    parent: getMainWindow() ?? undefined,
   });
-  inspectorWindow = window;
+  sideWindows.set(role, window);
   window.on('closed', () => {
-    if (inspectorWindow === window) inspectorWindow = null;
+    if (sideWindows.get(role) === window) sideWindows.delete(role);
   });
-  loadWithRecovery(window, appUrl('/inspector'));
+  loadWithRecovery(window, url);
   return window;
+}
+
+/** Opens the packet inspector, or focuses it if already open. */
+export function openInspectorWindow(): BrowserWindow {
+  return openSideWindow('inspector', appUrl('/inspector'), {
+    title: 'Packet Inspector',
+    width: 900,
+    height: 640,
+  });
+}
+
+/** Opens the history of one application. An open history window turns to that application. */
+export function openHistoryWindow(applicationId: number): void {
+  const url = appUrl(`/application-history?app=${applicationId}`);
+  const existing = getSideWindow('history');
+  openSideWindow('history', url, { title: 'App History', width: 760, height: 640 });
+  if (existing) showUrl(existing, url);
 }
 
 /**

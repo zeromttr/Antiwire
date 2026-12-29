@@ -59,7 +59,7 @@ const OnboardingModal = lazy(
     }>,
 );
 
-/** Theme boot shared by both windows; must not block the shell. */
+/** Theme boot shared by every window; must not block the shell. */
 function bootTheme() {
   try {
     applyThemeSnapshot(
@@ -112,8 +112,8 @@ class FatalBoundary extends ErrorBoundary {
           variant="fatal"
           error={this.state.error}
           reset={this.reset}
-          // The inspector window has no dashboard: its role lets it run no daemon command.
-          showHome={this.props.kind !== 'inspector'}
+          // A side window has no dashboard: its role lets it run almost no daemon command.
+          showHome={this.props.kind === undefined}
           showReload
         />
       </div>
@@ -269,11 +269,39 @@ class OnboardingErrorGuard extends Component<
   }
 }
 
-/** The packet inspector window: its own title bar, no tabs, status bar or daemon connection. */
-export function InspectorShell() {
+/** A window for one page: its own title bar, no tabs, status bar or daemon connection. */
+function SideWindow({ kind, label }: { kind: 'inspector' | 'history'; label: string }) {
   useInstalledNavigator(false);
   useChromeGuards(true);
 
+  // Background mode applies to these windows too.
+  useEffect(() => windowActivity.start(), []);
+
+  useEffect(() => {
+    const onKeydown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') void api.closeWindow();
+    };
+    window.addEventListener('keydown', onKeydown);
+    return () => window.removeEventListener('keydown', onKeydown);
+  }, []);
+
+  return (
+    <FatalBoundary kind={kind}>
+      <div className={styles.appShell}>
+        <TitleBar label={label} maximizable={false} />
+        <PreviewNotice />
+        <main className={styles.main}>
+          <ErrorBoundary kind={kind}>
+            <Outlet />
+          </ErrorBoundary>
+        </main>
+      </div>
+    </FatalBoundary>
+  );
+}
+
+/** The packet inspector window. It has a session of its own, so its theme is handed to it. */
+export function InspectorShell() {
   useEffect(() => {
     bootTheme();
     if (!isNative()) return;
@@ -287,20 +315,17 @@ export function InspectorShell() {
     return listen('packet-inspector://theme', applyInspectedTheme);
   }, []);
 
-  // Background mode applies to the inspector too.
-  useEffect(() => windowActivity.start(), []);
+  return <SideWindow kind="inspector" label={m.inspector_header()} />;
+}
 
-  return (
-    <FatalBoundary kind="inspector">
-      <div className={styles.appShell}>
-        <TitleBar label={m.inspector_header()} maximizable={false} />
-        <PreviewNotice />
-        <main className={styles.main}>
-          <ErrorBoundary kind="inspector">
-            <Outlet />
-          </ErrorBoundary>
-        </main>
-      </div>
-    </FatalBoundary>
-  );
+/** The application history window, in the theme, fonts and language of the main window. */
+export function HistoryShell() {
+  useEffect(() => {
+    bootTheme();
+    void client.init().catch((error: unknown) => {
+      console.error('[antiwire] client settings failed to load', error);
+    });
+  }, []);
+
+  return <SideWindow kind="history" label={m.app_history_header()} />;
 }

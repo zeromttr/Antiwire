@@ -45,10 +45,10 @@ export function openExternalSafely(url: string): void {
 }
 
 /**
- * Locks a webContents to the app: no navigation away, no new windows (the main
- * window's links go to the system browser), no webviews, no permission prompts.
+ * Locks a webContents to the app: no navigation away, no new windows (links go to the
+ * system browser where `mayOpenLinks` allows it), no webviews, no permission prompts.
  */
-export function hardenWebContents(contents: WebContents): void {
+function hardenWebContents(contents: WebContents, mayOpenLinks: () => boolean): void {
   contents.on('will-navigate', (event, url) => {
     if (!isAppUrl(url)) event.preventDefault();
   });
@@ -57,17 +57,16 @@ export function hardenWebContents(contents: WebContents): void {
   });
   contents.on('will-attach-webview', (event) => event.preventDefault());
   contents.setWindowOpenHandler(({ url }) => {
-    // Only the main window has links to follow. The inspector has none, so whatever
-    // asks to open one from there is not the app.
-    if (contents.session === session.defaultSession) openExternalSafely(url);
+    if (mayOpenLinks()) openExternalSafely(url);
     return { action: 'deny' };
   });
 }
 
 /**
- * The one permission the main window uses: copying text. Everything else (camera,
- * geolocation, web notifications, …) is refused; desktop notifications are raised by
- * the main process, not by a page.
+ * The one permission the main window uses, and the application history with it, since the
+ * two share a session: copying text. Everything else (camera, geolocation, web
+ * notifications, …) is refused; desktop notifications are raised by the main process, not
+ * by a page.
  */
 const MAIN_PERMISSIONS: ReadonlySet<string> = new Set(['clipboard-sanitized-write']);
 /** The inspector copies nothing and asks for nothing. */
@@ -113,8 +112,13 @@ function hardenOneSession(ses: Session, permissions: ReadonlySet<string>): void 
   }
 }
 
-/** Hardening that must happen before `app` is ready. */
-export function hardenApp(): void {
+/**
+ * Hardening that must happen before `app` is ready. `hasLinks` says whether a page has
+ * links to follow: whatever asks to open one from any other page is not the app.
+ */
+export function hardenApp(hasLinks: (contents: WebContents) => boolean): void {
   app.enableSandbox();
-  app.on('web-contents-created', (_event, contents) => hardenWebContents(contents));
+  app.on('web-contents-created', (_event, contents) =>
+    hardenWebContents(contents, () => hasLinks(contents)),
+  );
 }

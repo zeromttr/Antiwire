@@ -2,13 +2,15 @@
 //! sees it move to a new version.
 
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_flow::AppRuleRetargeter;
 use antiwire_services::RuleService;
-use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+
+use crate::worker::Worker;
 
 /// Version moves waiting for the retarget worker. A move that does not fit is
 /// dropped with a warning; the next move of the same application catches its
@@ -27,9 +29,7 @@ const RETARGET_QUEUE_CAPACITY: usize = 256;
 /// the firewall is being reverted, and the next move of the same application
 /// catches its rules again.
 pub(crate) struct RuleRetargeter {
-    /// `None` once [`Self::shutdown`] has run.
-    moves: Mutex<Option<std::sync::mpsc::SyncSender<(String, String)>>>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker: Worker<(String, String)>,
 }
 
 impl RuleRetargeter {
@@ -38,59 +38,36 @@ impl RuleRetargeter {
         alerts: AlertPublisher,
         shutdown: CancellationToken,
     ) -> Self {
-        let (moves, pending) =
-            std::sync::mpsc::sync_channel::<(String, String)>(RETARGET_QUEUE_CAPACITY);
-        let spawned = std::thread::Builder::new()
-            .name("antiwire-retarget".to_owned())
-            .spawn(move || {
+        let worker = Worker::spawn(
+            "antiwire-retarget",
+            RETARGET_QUEUE_CAPACITY,
+            move |moves: Receiver<(String, String)>| {
                 if let Err(error) = service.record_missing_signers(|| shutdown.is_cancelled()) {
                     warn!(%error, "could not record who signed the programs of the allow rules");
                 }
-                for (previous_path, new_path) in pending {
+                for (previous_path, new_path) in moves {
                     if shutdown.is_cancelled() {
                         break;
                     }
                     retarget_after_move(&service, &alerts, &previous_path, &new_path);
                 }
-            });
-        let worker = match spawned {
-            Ok(worker) => Some(worker),
-            Err(error) => {
-                warn!(%error, "could not start the rule retarget worker; rules will not follow version moves");
-                None
-            }
-        };
-        Self {
-            moves: Mutex::new(Some(moves)),
-            worker: Mutex::new(worker),
-        }
+            },
+        );
+        Self { worker }
     }
 
     /// Takes no more moves, and waits for the worker to finish the one it is
     /// applying. Call after cancelling the token given to [`Self::spawn`].
     pub(crate) async fn shutdown(&self) {
-        // Ends the worker's loop once it has seen every move already sent.
-        self.moves.lock().take();
-        let Some(worker) = self.worker.lock().take() else {
-            return;
-        };
-        match tokio::task::spawn_blocking(move || worker.join()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => warn!("the rule retarget worker panicked"),
-            Err(error) => warn!(%error, "could not wait for the rule retarget worker"),
-        }
+        self.worker.shutdown().await;
     }
 }
 
 impl AppRuleRetargeter for RuleRetargeter {
     fn retarget_app_rules(&self, previous_path: &str, new_path: &str) {
-        let moves = self.moves.lock();
-        let Some(moves) = moves.as_ref() else {
-            return;
-        };
-        if moves
-            .try_send((previous_path.to_owned(), new_path.to_owned()))
-            .is_err()
+        if !self
+            .worker
+            .submit((previous_path.to_owned(), new_path.to_owned()))
         {
             warn!(
                 previous_path,
