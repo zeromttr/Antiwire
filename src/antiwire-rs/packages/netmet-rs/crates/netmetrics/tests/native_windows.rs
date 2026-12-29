@@ -3,7 +3,10 @@
 
 //! Elevated Windows ETW integration coverage.
 
-use netmetrics::{Collector, DegradeReason, FlowEvent, FlowKey, Protocol};
+use netmetrics::{
+    Collector, DegradeReason, FlowEvent, FlowKey, Owner, Owners, Ownership, Protocol,
+};
+use netmetrics_core::test_support::names_owner;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
@@ -18,8 +21,17 @@ use common::wait_until;
 const PAYLOAD_LEN: usize = 64 * 1024;
 
 fn start_collector(dns_hints: bool) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
+    start_recording_into(&Owners::new(), dns_hints)
+}
+
+/// [`start_collector`], which records the processes it hears of in `owners`.
+fn start_recording_into(
+    owners: &Owners,
+    dns_hints: bool,
+) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
     let (collector, events) = common::start(
         Collector::builder()
+            .owners(owners)
             .ignore_loopback(false)
             .dns_hints(dns_hints),
     );
@@ -140,36 +152,34 @@ fn wait_for_payload(events: &Mutex<Vec<FlowEvent>>, flow: &FlowKey) -> u64 {
 #[test]
 #[ignore = "requires Windows sudo or another elevated Windows runner"]
 fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
-    let (mut collector, events) = start_collector(false);
+    let owners = Owners::new();
+    let (mut collector, events) = start_recording_into(&owners, false);
 
     let mut child = Command::new("cmd.exe")
         .args(["/D", "/C", "ping -n 2 127.0.0.1 >NUL"])
         .spawn()
         .expect("spawn child process");
     let child_pid = child.id();
+    let while_it_ran = Instant::now();
 
     let expected = send_loopback_payload();
     assert!(child.wait().expect("wait for child").success());
 
+    // A process whose stop was not reported goes on having its PID.
+    let child = Ownership::Resolved(child_pid);
+    let started = || owners.at(child, while_it_ran);
+    let stopped = || owners.at(child, Instant::now()) != started();
     wait_until(Duration::from_secs(8), || {
-        let events = events.lock().expect("events");
-        let sent = sent_bytes(&events, &expected);
-        let process_started = events
-            .iter()
-            .any(|event| matches!(event, FlowEvent::ProcessStarted { process, .. } if process.pid == child_pid));
-        let process_stopped = events.iter().any(
-            |event| matches!(event, FlowEvent::ProcessStopped { pid, .. } if *pid == child_pid),
-        );
-        sent >= PAYLOAD_LEN as u64 && process_started && process_stopped
+        let sent = sent_bytes(&events.lock().expect("events"), &expected);
+        sent >= PAYLOAD_LEN as u64 && matches!(started(), Owner::Process(_)) && stopped()
     });
+    assert!(stopped(), "missing the stop of child PID {child_pid}");
 
     collector.stop().expect("stop");
     let events = events.lock().expect("events");
     assert_native_etw(&events);
     assert!(
-        events.iter().any(
-            |event| matches!(event, FlowEvent::Opened(key, meta) if *key == expected && meta.owner.pid() == Some(std::process::id()))
-        ),
+        names_owner(&events, expected, std::process::id()),
         "missing attributed TCP open for {expected:?}: {events:#?}"
     );
     let sent = sent_bytes(&events, &expected);
@@ -177,33 +187,11 @@ fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
         sent >= PAYLOAD_LEN as u64,
         "expected at least {PAYLOAD_LEN} sent bytes for {expected:?}, observed {sent}"
     );
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, FlowEvent::ProcessStarted { process, .. } if process.pid == child_pid)),
-        "missing ProcessStarted for child PID {child_pid}"
-    );
-    // The start identity remains usable after the child has exited.
-    let identity = events
-        .iter()
-        .find_map(|event| match event {
-            FlowEvent::ProcessStarted { process, .. } if process.pid == child_pid => {
-                Some(&process.identity)
-            }
-            _ => None,
-        })
-        .expect("child start identity");
-    assert!(
-        identity.has_path(),
-        "expected full image path: {identity:?}"
-    );
-    assert!(std::path::Path::new(&identity.executable).exists());
-    assert!(
-        events.iter().any(
-            |event| matches!(event, FlowEvent::ProcessStopped { pid, .. } if *pid == child_pid)
-        ),
-        "missing ProcessStopped for child PID {child_pid}"
-    );
+    // The child is still known by its full path after it, and the collector, have stopped.
+    let Owner::Process(child) = started() else {
+        panic!("child PID {child_pid} is known as {:?}", started());
+    };
+    assert!(std::path::Path::new(&child.identity.executable).exists());
 }
 
 /// A connection is reported once it is established. One refused at every try is never
@@ -262,8 +250,9 @@ fn elevated_a_connection_is_a_flow_only_once_it_connects() {
 #[test]
 #[ignore = "requires Windows sudo, DNS access, and an elevated Windows runner"]
 fn elevated_dns_etw_emits_resolved_answers() {
-    let (mut collector, events) = start_collector(true);
-    let caller_pid = std::process::id();
+    let owners = Owners::new();
+    let (mut collector, events) = start_recording_into(&owners, true);
+    let asked_at = Instant::now();
     let queries = ["example.com", "iana.org", "one.one.one.one"];
     let mut resolved = false;
     for query in queries {
@@ -297,18 +286,11 @@ fn elevated_dns_etw_emits_resolved_answers() {
         }),
         "DNS-Client ETW did not publish an address-bearing result: {events:#?}"
     );
+    let asked = owners.asker(queries[0], Ownership::NotFound, asked_at);
     assert!(
-        events.iter().any(|event| {
-            matches!(
-                event,
-                FlowEvent::DnsQuery(query)
-                    if query.name == queries[0]
-                        && query.caller.logging_pid == Some(caller_pid)
-                        && query.caller.requesting_pid == Some(caller_pid)
-                        && query.caller.resolver_pid.is_none()
-            )
-        }),
-        "no DNS query event kept this process as both its logging and requesting process: {events:#?}"
+        asked.owner.pid() == Some(std::process::id()) && asked.via.is_none(),
+        "the question for {} is not this process's own: {asked:?}",
+        queries[0]
     );
 }
 
@@ -421,62 +403,4 @@ fn elevated_two_processes_both_count_bytes() {
         first_after >= PAYLOAD_LEN as u64,
         "the first process counted {first_after} bytes after the second stopped"
     );
-}
-
-/// The collector already read the owner-module tables. Point-in-time
-/// lookups for sockets opened before that poll should need no new scans.
-#[test]
-#[ignore = "requires Administrator and kernel ETW"]
-fn elevated_collector_shares_live_tcp_and_udp_owners() {
-    use netmetrics::{LocalEndpoint, Ownership, SocketOwnerCache, owner_cache::Wait};
-    let (mut collector, events) = start_collector(false);
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (server, _) = listener.accept().unwrap();
-    let udp = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-    let since = std::time::Instant::now();
-    let before = netmetrics::attribution_stats();
-    // A poll that was already running at bind time may miss the new sockets.
-    wait_until(Duration::from_secs(12), || {
-        let stats = netmetrics::attribution_stats();
-        stats.tcp_owner_polls >= before.tcp_owner_polls + 2
-            && stats.udp_owner_polls >= before.udp_owner_polls + 2
-    });
-    let cache = SocketOwnerCache::shared();
-    let scans = cache.scans();
-    let tcp = cache
-        .snapshot_since(Protocol::Tcp, since, Wait::Never)
-        .unwrap();
-    let from = client.local_addr().unwrap();
-    let to = server.local_addr().unwrap();
-    let key = FlowKey {
-        protocol: Protocol::Tcp,
-        local_addr: from.ip(),
-        local_port: from.port(),
-        remote_addr: to.ip(),
-        remote_port: to.port(),
-        sharer: 0,
-    };
-    assert!(tcp.owners().contains_established_tcp(&key));
-    let addr = udp.local_addr().unwrap();
-    let endpoint = LocalEndpoint {
-        address: addr.ip(),
-        port: addr.port(),
-    };
-    assert_eq!(
-        cache.owner(Protocol::Udp, endpoint, since, Wait::Never),
-        Ok(Ownership::Resolved(std::process::id()))
-    );
-    assert_eq!(cache.scans(), scans);
-    let after = netmetrics::attribution_stats();
-    assert!(after.owner_snapshot_reuses >= before.owner_snapshot_reuses + 2);
-    println!(
-        "tcp_polls={} udp_polls={} reuses={} new_scans={}",
-        after.tcp_owner_polls - before.tcp_owner_polls,
-        after.udp_owner_polls - before.udp_owner_polls,
-        after.owner_snapshot_reuses - before.owner_snapshot_reuses,
-        cache.scans() - scans
-    );
-    collector.stop().expect("stop");
-    assert_every_session_ran(&events.lock().expect("events"));
 }

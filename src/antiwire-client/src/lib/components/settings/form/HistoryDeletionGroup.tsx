@@ -7,7 +7,8 @@ import { Dropdown } from '#lib/components/ui/Dropdown.tsx';
 import { SettingsInput } from '#lib/components/ui/SettingsInput.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import { getLocale } from '#lib/paraglide/runtime.js';
-import { daemon } from '#lib/stores/daemon.ts';
+import { savedHistory } from '#lib/stores/saved-history.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import {
   HISTORY_DELETION_UNITS,
   historyDeletionStart,
@@ -43,15 +44,15 @@ export function HistoryDeletionGroup() {
     if (deleting) return;
     setDeleting(true);
     try {
-      const deleted = await daemon.deleteHistory(range);
+      const deleted = await savedHistory.delete(range);
       setDialogOpen(false);
-      daemon.addToast(
+      toasts.add(
         m.settings_delete_history_done_title(),
         m.settings_delete_history_done_body({ count: deleted }),
         'var(--ok)',
       );
     } catch (error) {
-      daemon.addToast(
+      toasts.add(
         m.settings_delete_history_failed_title(),
         error instanceof Error ? error.message : String(error),
         'var(--bad)',

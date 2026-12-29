@@ -68,7 +68,7 @@ fn ruleengine_trait_surface_matches_the_inherent_single_pass() {
         RuleDirection::Outbound,
     )
     .expect("dns rule");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 1, ..block });
+    engine.upsert_rule(RuleSnapshot { id: 1, ..block });
 
     // Fully-qualified calls exercise the trait surface; inherent methods
     // would otherwise shadow them on the concrete type.

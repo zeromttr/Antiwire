@@ -6,12 +6,11 @@ use antiwire_downloader::{DownloadError, HostsDownloadItem, HostsDownloadOutcome
 use antiwire_events::{AlertKind, NotificationSubscription};
 use antiwire_platform::DataPaths;
 use antiwire_policy::{RuleEngine, Verdict};
-use antiwire_store::{DaemonSetting, Store};
+use antiwire_store::{DaemonSetting, SettingsFeed, Store};
 use parking_lot::{Mutex, RwLock};
 
 use super::{HostsBlocklistService, HostsFetcher};
 
-use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::Trigger;
 
 /// Writes `blocked-<name>.test` into each requested cache, or fails the
@@ -45,7 +44,6 @@ impl FakeFetcher {
 }
 
 struct Harness {
-    store: Arc<Store>,
     feed: SettingsFeed,
     engine: Arc<RwLock<RuleEngine>>,
     fetcher: Arc<FakeFetcher>,
@@ -112,7 +110,7 @@ fn harness(lists: &str) -> Harness {
     let data_paths = DataPaths::new(dir.path());
     data_paths.ensure_blocklists_dir().expect("blocklists dir");
     let store = Arc::new(open_store(&data_paths));
-    let context = crate::test_support::context(data_paths, store.clone(), 16);
+    let context = crate::test_support::context(data_paths, store, 16);
     let alerts = context.alerts.subscribe();
     let feed = context.settings.clone();
     let engine = Arc::new(RwLock::new(RuleEngine::new()));
@@ -123,7 +121,6 @@ fn harness(lists: &str) -> Harness {
         HostsFetcher::Fake(Arc::clone(&fetcher)),
     );
     let harness = Harness {
-        store,
         feed,
         engine,
         fetcher,
@@ -211,12 +208,7 @@ async fn a_sync_downloads_publishes_records_and_lifts_the_gate() {
 
     assert!(h.blocks("blocked-hagezi_light.test"));
     assert!(!h.gate_armed());
-    let saved = h.store.get_settings().expect("settings");
-    assert_eq!(
-        saved.hosts_blocklist_last_updated,
-        h.feed.current().hosts_blocklist_last_updated,
-        "the sync time is saved and published together"
-    );
+    assert!(h.service.last_synced().expect("read").is_some());
     assert_eq!(
         h.alerts.recv().await.expect("alert").kind,
         AlertKind::HostsSync
@@ -307,11 +299,10 @@ async fn settings_changes_arm_and_lift_the_gate() {
 #[tokio::test]
 async fn a_sync_with_no_lists_does_not_record_a_sync() {
     let h = harness("");
-    let before = h.feed.current().hosts_blocklist_last_updated;
 
     h.service.sync_now().await.expect("sync with no lists");
 
-    assert_eq!(h.feed.current().hosts_blocklist_last_updated, before);
+    assert_eq!(h.service.last_synced().expect("read"), None);
     assert!(h.fetcher.requested.lock().is_empty());
 }
 

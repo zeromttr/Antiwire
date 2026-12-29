@@ -28,11 +28,10 @@ const PREVIEW_LOOKUP_DELAY_MS: Record<string, number> = {
   search_certificates: 1600,
 };
 
-/** A record's domain as the daemon reads it: lowercase, no inferred marker. */
+/** A record's domain as the daemon reads it: lowercase, no trailing dot. */
 function previewHost(value: unknown): string {
   return String(value ?? '')
     .trim()
-    .replace(/ \(inferred\)$/, '')
     .replace(/\.$/, '')
     .toLowerCase();
 }
@@ -523,11 +522,7 @@ export function createPreviewBackend(clock = Date.now) {
       case 'lookup_domain': {
         // Synthetic registry answers: the telemetry host is a fresh, redacted
         // registration, the weather host has none, everything else is old and signed.
-        const host = String(args.domain ?? '')
-          .trim()
-          .replace(/ \(inferred\)$/, '')
-          .replace(/\.$/, '')
-          .toLowerCase();
+        const host = previewHost(args.domain);
         const registered = host.split('.').slice(-2).join('.');
         const now = Math.floor(clock() / 1000);
         const day = 86_400;

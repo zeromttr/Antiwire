@@ -4,16 +4,15 @@ use std::sync::Arc;
 
 use antiwire_dns::{DnsDependencies, DnsInterceptorSlot, apply_dns_settings_change};
 use antiwire_platform::{SiemConfig, SiemExporter};
-use antiwire_store::{DaemonSetting, StoreError};
+use antiwire_store::{DaemonSetting, SettingsFeed, StoreError};
 use antiwire_tuning::UPDATE_CHECK_INTERVAL_HOURS;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
-use crate::doh::{DohBlocker, doh_block_wanted};
 use crate::geo_database::GeoDatabaseService;
 use crate::hosts_blocklist::HostsBlocklistService;
-use crate::settings_feed::SettingsFeed;
+use crate::rule_service::{RuleService, RuleServiceError, doh_block_wanted};
 
 /// Why a settings update was refused or failed. Nothing was saved.
 #[derive(Debug, thiserror::Error)]
@@ -42,8 +41,7 @@ pub struct SettingsUpdate {
 /// What the settings service applies changes to.
 pub struct SettingsServiceParts {
     pub settings: SettingsFeed,
-    pub rules: Arc<crate::RuleService>,
-    pub doh: Arc<DohBlocker>,
+    pub rules: Arc<RuleService>,
     pub dns: DnsDependencies,
     pub dns_interceptor: Arc<DnsInterceptorSlot>,
     pub hosts_blocklist: Arc<HostsBlocklistService>,
@@ -182,17 +180,10 @@ async fn apply(
     gate: OwnedMutexGuard<()>,
 ) -> Vec<String> {
     let mut not_applied = Vec::new();
-    if let Some(sink) = &parts.dns.block_sink {
-        sink.update_runtime_settings(
-            updated.log_daemon_connections,
-            updated.notify_threat_detected,
-        );
-    }
 
-    // First: this starts or stops the firewall, which the `DoH` block below is installed in,
-    // and starting it clears every rule Antiwire manages.
+    // First: this starts or stops the firewall, which the `DoH` block below is installed in.
     if previous.uses_packet_rules() != updated.uses_packet_rules()
-        && let Err(error) = reinstall_rules(&parts.rules).await
+        && let Err(error) = on_rules(&parts.rules, RuleService::install_saved_rules).await
     {
         tracing::warn!(%error, "firewall rules were not brought in line with the settings");
         not_applied.push(format!("Firewall rules: {error}"));
@@ -202,14 +193,12 @@ async fn apply(
         && updated.persist_rules_offline
         && updated.uses_packet_rules()
     {
-        let rules = Arc::clone(&parts.rules);
-        match tokio::task::spawn_blocking(move || rules.persistence_requires_restart()).await {
-            Ok(Ok(false)) => {}
-            Ok(Ok(true)) => not_applied.push(
+        match on_rules(&parts.rules, RuleService::persistence_requires_restart).await {
+            Ok(false) => {}
+            Ok(true) => not_applied.push(
                 "Restart the daemon to keep WFP firewall rules active while Antiwire is offline."
                     .into(),
             ),
-            Ok(Err(error)) => not_applied.push(format!("Firewall persistence: {error}")),
             Err(error) => not_applied.push(format!("Firewall persistence: {error}")),
         }
     }
@@ -229,8 +218,9 @@ async fn apply(
         not_applied.push(format!("DNS: {error}"));
     }
     if doh_block_wanted(&previous) != doh_block_wanted(&updated)
-        && let Err(error) = reconcile_doh(&parts.doh).await
+        && let Err(error) = on_rules(&parts.rules, RuleService::apply_doh_setting).await
     {
+        tracing::warn!(%error, "DoH blocking apply failed");
         not_applied.push(format!("DNS-over-HTTPS blocking: {error}"));
     }
     if let Err(error) = parts
@@ -265,25 +255,16 @@ fn windivert_not_applied(
     Some(format!("WinDivert: {error}"))
 }
 
-/// Installs the saved rules again, or takes them all out, as the saved settings now say.
-async fn reinstall_rules(rules: &Arc<crate::RuleService>) -> Result<(), String> {
+/// Runs `work`, which waits for the firewall, off the async runtime.
+async fn on_rules<T: Send + 'static>(
+    rules: &Arc<RuleService>,
+    work: impl FnOnce(&RuleService) -> Result<T, RuleServiceError> + Send + 'static,
+) -> Result<T, String> {
     let rules = Arc::clone(rules);
-    tokio::task::spawn_blocking(move || rules.install_saved_rules())
+    tokio::task::spawn_blocking(move || work(&rules))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())
-}
-
-/// Brings the `DoH` block in line with the saved settings.
-async fn reconcile_doh(doh: &Arc<DohBlocker>) -> Result<(), String> {
-    let doh = Arc::clone(doh);
-    tokio::task::spawn_blocking(move || doh.reconcile())
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| {
-            tracing::warn!(%error, "DoH blocking apply failed");
-            error.to_string()
-        })
 }
 
 /// Hands `settings` to the SIEM exporter. The update waits for the worker to

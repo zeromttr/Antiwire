@@ -10,6 +10,7 @@ mod dns;
 mod dns_caller;
 mod dns_divert;
 mod dns_parse;
+mod dns_queries;
 mod dns_stream;
 mod dns_transaction;
 /// Native endpoint ownership history shared by all backends.
@@ -41,7 +42,7 @@ pub use coalescer::IngressCoalescer;
 pub use dns::normalize_dns_name;
 pub use dns::{DnsHintAt, DnsHintMap, NearestHint};
 #[doc(hidden)]
-pub use dns_caller::{DnsCallerObservation, DnsCallerRecovery, DnsCallerResolution, DnsEventKind};
+pub use dns_caller::{DnsAnswer, DnsCallerObservation, DnsCallerRecovery, DnsEventKind};
 pub use dns_divert::DivertEvent;
 #[doc(hidden)]
 pub use dns_divert::{
@@ -53,15 +54,14 @@ pub use dns_divert::{
     linux_iptables_divert_remove_args, linux_iptables_divert_rules,
     linux_iptables_divert_save_args, linux_iptables_divert_script, macos_dns_divert_rules,
 };
-pub use dns_parse::canonicalize_ip;
 #[doc(hidden)]
 pub use dns_parse::parse_dns_result_addresses_with_ttl;
 #[doc(hidden)]
+pub use dns_queries::{AskerPids, DnsQueries};
+#[doc(hidden)]
 pub use dns_stream::DnsStreamReassembler;
 #[doc(hidden)]
-pub use dns_transaction::{
-    CorrelatedDnsResponse, DNS_PORT, DnsMessageObservation, DnsPacket, DnsTransactionTracker,
-};
+pub use dns_transaction::{DNS_PORT, DnsMessageObservation, DnsPacket, DnsTransactionTracker};
 pub use error::MetricsError;
 #[doc(hidden)]
 pub use flow::{ClosedUdpSocket, FlowTable, UpsertOutcome};
@@ -69,8 +69,7 @@ pub use flow::{ClosedUdpSocket, FlowTable, UpsertOutcome};
 pub use ip_packet::{IpTransport, locate_transport};
 #[doc(hidden)]
 pub use process::{
-    PROCESS_CLOCK_SKEW, ProcessTable, StartKeyMatch, StopOutcome, WINDOWS_SYSTEM_PID,
-    start_keys_agree,
+    PROCESS_CLOCK_SKEW, ProcessTable, StartKeyMatch, WINDOWS_SYSTEM_PID, start_keys_agree,
 };
 pub use socket::{EndpointOwner, LocalEndpoint, Ownership, SocketCount, SocketOwnerSnapshot};
 #[doc(hidden)]
@@ -82,8 +81,8 @@ pub use time::time_between;
 pub use time::{Timestamp, unix_now_ms};
 pub use types::{
     ByteDelta, CookieSource, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsFlushStats,
-    DnsQueryEvent, FlowEvent, FlowKey, FlowMeta, Owner, ProcessIdentity, ProcessInfo, Protocol,
-    SocketCookie, UnknownCause,
+    FlowEvent, FlowKey, FlowMeta, Owner, ProcessIdentity, ProcessInfo, Protocol, SocketCookie,
+    UnknownCause,
 };
 #[doc(hidden)]
 pub use types::{DnsQueryObservation, FlowRecord};

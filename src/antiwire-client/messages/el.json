@@ -794,6 +794,7 @@
   "records_lookup_failed": "Η αναζήτηση δεν ολοκληρώθηκε: {message}",
   "records_lookup_invalid_domain": "Αυτή η εγγραφή δεν περιέχει τομέα που μπορεί να αναζητηθεί.",
   "records_lookup_not_public": "Το {domain} δεν είναι δημόσιο όνομα τομέα, οπότε δεν το διατηρεί κανένα μητρώο.",
+  "records_domain_inferred": "{domain} (συναγόμενο)",
   "records_lookup_inferred": "Αυτό το όνομα συνάχθηκε από την κίνηση DNS και δεν εμφανίστηκε σε αίτημα, οπότε η σύνδεση μπορεί να έγινε σε άλλον ιστότοπο.",
   "records_lookup_group_domain": "Τομέας",
   "records_lookup_group_dns": "DNS",

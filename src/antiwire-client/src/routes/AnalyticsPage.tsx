@@ -9,7 +9,8 @@ import { Tooltip } from '#lib/components/ui/Tooltip.tsx';
 import { VirtualScrollList } from '#lib/components/ui/VirtualScrollList.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import { useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { analytics } from '#lib/stores/analytics.ts';
+import { connection } from '#lib/stores/connection.ts';
 import {
   aggregateAnalyticsLogs,
   topCountries,
@@ -57,9 +58,9 @@ const HostRow = memo(function HostRow({ host: h }: { host: AnalyticsHostRow }) {
 const renderHostRow = ({ item }: { item: AnalyticsHostRow }) => <HostRow host={item} />;
 
 export default function AnalyticsPage() {
-  const connected = useSelector(daemon, (d) => d.state.connected);
-  const logs = useSelector(daemon, (d) => d.state.analyticsLogs);
-  const regionStats = useSelector(daemon, (d) => d.state.analyticsCountryStatistics);
+  const connected = useSelector(connection, (c) => c.connected);
+  const logs = useSelector(analytics, (a) => a.logs);
+  const regionStats = useSelector(analytics, (a) => a.regionStats);
   const aggregates = useMemo(() => aggregateAnalyticsLogs(logs), [logs]);
   const { hosts, ports, dnsEntries, dnsSummary } = aggregates;
   const countries = useMemo(() => topCountries(regionStats), [regionStats]);
@@ -72,8 +73,7 @@ export default function AnalyticsPage() {
   // Loads on each connection and each time the tab is shown again: the page has no
   // refresh of its own, and its sample goes stale, or is deleted, while it is hidden.
   useEffect(() => {
-    if (!connected) return;
-    void daemon.loadConnectionLogs({ limit: 300 }).catch(() => {});
+    if (connected) void analytics.load();
   }, [connected]);
 
   return (

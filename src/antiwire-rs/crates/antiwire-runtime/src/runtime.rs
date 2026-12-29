@@ -8,8 +8,8 @@ use antiwire_events::ActiveConnectionCounter;
 use antiwire_flow::{NetmetBridge, TrackerActiveConnectionCounter};
 use antiwire_ipc::ServiceParts;
 use antiwire_platform::{DataPaths, RetentionPolicy, RetentionScheduler, SiemConfig};
-use antiwire_services::{LookupClients, SettingsFeed};
-use antiwire_store::Store;
+use antiwire_services::LookupClients;
+use antiwire_store::{SettingsFeed, Store};
 use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, SHUTDOWN_DRAIN_TIMEOUT, SHUTDOWN_REVERT_TIMEOUT};
 use antiwire_update::service::HelperLock;
 use anyhow::{Context, Result, bail};
@@ -134,7 +134,7 @@ impl AntiwireRuntime {
         let updates = build_update_service(&data_paths.root, helper_lock, settings.clone());
         let lookups = LookupClients::online().context("lookup clients")?;
         let context =
-            assemble_daemon_context(data_paths, store, settings, enforce, updates, lookups);
+            assemble_daemon_context(data_paths, store, settings, enforce, updates, lookups)?;
         let bridge = NetmetBridge::new();
 
         Ok(Self {
@@ -252,25 +252,12 @@ impl AntiwireRuntime {
         .await
         .context("bootstrap dns interceptor")?;
 
-        antiwire_dns::attach_dns_hint_sink(
-            &self.context.dns_interceptor,
-            Arc::clone(&self.context.flow_tracker) as Arc<dyn antiwire_dns::DnsHintSink>,
-        )
-        .await;
-
         let rule_service = Arc::clone(&self.context.services.rules);
         run_blocking("install saved firewall rules", move || {
             rule_service.install_saved_rules()
         })
         .await?
         .context("install saved firewall rules")?;
-        // After the rules: installing them clears every managed rule, this
-        // block included. A failure leaves the saved rules enforced.
-        let doh = Arc::clone(&self.context.services.doh);
-        match run_blocking("apply DoH blocking", move || doh.reconcile()).await? {
-            Ok(()) => {}
-            Err(error) => warn!(%error, "could not apply DoH blocking"),
-        }
 
         self.context.services.start_firewall_checks();
         if let Err(error) = self.context.services.network_mapping.start().await {
@@ -369,7 +356,7 @@ impl AntiwireRuntime {
         }
     }
 
-    /// Saves the blocked queries and alerts still queued, by `deadline`.
+    /// Saves the network history and alerts still queued, by `deadline`.
     ///
     /// After the revert and the drain, because both feed these: the resolver
     /// records blocked queries until it stops, and the revert and the final
@@ -378,6 +365,7 @@ impl AntiwireRuntime {
     async fn save_final_records(&self, deadline: tokio::time::Instant) {
         let saved = tokio::time::timeout_at(deadline, async {
             self.context.dns_block_recorder.shutdown().await;
+            self.context.history.shutdown().await;
             let alerts = self.context.alerts.clone();
             if let Err(error) = run_blocking("flush alerts", move || alerts.flush()).await {
                 warn!(error = %error, "alert flush task failed");
@@ -387,7 +375,7 @@ impl AntiwireRuntime {
         if saved.is_err() {
             warn!(
                 timeout = ?SHUTDOWN_DRAIN_TIMEOUT,
-                "blocked queries or alerts were still being saved at the shutdown deadline"
+                "network history or alerts were still being saved at the shutdown deadline"
             );
         }
     }
@@ -598,73 +586,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use antiwire_enforce::{EnforceError, FirewallFilter};
-    use antiwire_policy::EnforcementOp;
+    use antiwire_enforce::EnforceError;
+    use antiwire_enforce::test_support::FakeFirewall;
     use antiwire_store::test_support::tempdir;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct FailingStartFirewall {
-        starts: Arc<AtomicUsize>,
-        stops: Arc<AtomicUsize>,
-        /// When set, the start waits until the test drops its sender.
-        gate: Option<std::sync::mpsc::Receiver<()>>,
-    }
-
-    impl FirewallFilter for FailingStartFirewall {
-        fn start(&mut self) -> antiwire_enforce::Result<()> {
-            self.starts.fetch_add(1, Ordering::SeqCst);
-            if let Some(gate) = &self.gate {
-                let _ = gate.recv();
-            }
-            Err(EnforceError::InvalidOp(
-                "injected firewall start failure".into(),
-            ))
-        }
-
-        fn stop(&mut self) -> antiwire_enforce::Result<()> {
-            self.stops.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        fn is_enforcing(&self) -> bool {
-            false
-        }
-
-        fn apply(&mut self, _op: &EnforcementOp) -> antiwire_enforce::Result<()> {
-            Err(EnforceError::NotStarted)
-        }
-    }
-
-    /// Starts at once; stops only once the test drops `gate`'s sender, as
-    /// a backend removing many rules would take its time.
-    struct GatedStopFirewall {
-        started: bool,
-        gate: std::sync::mpsc::Receiver<()>,
-    }
-
-    impl FirewallFilter for GatedStopFirewall {
-        fn start(&mut self) -> antiwire_enforce::Result<()> {
-            self.started = true;
-            Ok(())
-        }
-
-        fn stop(&mut self) -> antiwire_enforce::Result<()> {
-            let _ = self.gate.recv();
-            self.started = false;
-            Ok(())
-        }
-
-        fn is_enforcing(&self) -> bool {
-            self.started
-        }
-
-        fn apply(&mut self, _op: &EnforcementOp) -> antiwire_enforce::Result<()> {
-            if self.started {
-                Ok(())
-            } else {
-                Err(EnforceError::NotStarted)
-            }
-        }
+    fn start_failure() -> EnforceError {
+        EnforceError::InvalidOp("injected firewall start failure".into())
     }
 
     /// A runtime whose firewall is started and holds its stop until the
@@ -673,11 +600,12 @@ mod tests {
         dir: &std::path::Path,
     ) -> (AntiwireRuntime, std::sync::mpsc::Sender<()>) {
         let (release, gate) = std::sync::mpsc::channel();
-        let enforce = EnforcementClient::with_filter(GatedStopFirewall {
-            started: false,
-            gate,
-        })
-        .expect("firewall worker");
+        // A backend removing many rules takes its time.
+        let firewall = FakeFirewall::on_stop(move || {
+            let _ = gate.recv();
+            Ok(())
+        });
+        let enforce = EnforcementClient::with_filter(firewall).expect("firewall worker");
         let runtime = AntiwireRuntime::bootstrap_with_enforcement(dir, enforce).expect("bootstrap");
         runtime.context.enforce.start().expect("firewall start");
         (runtime, release)
@@ -686,6 +614,7 @@ mod tests {
     fn expired_connection_log() -> antiwire_store::NewConnectionLog {
         let long_ago = time::OffsetDateTime::UNIX_EPOCH;
         antiwire_store::NewConnectionLog {
+            id: 1,
             timestamp: long_ago,
             app_id: 1,
             app_path: String::new(),
@@ -694,7 +623,7 @@ mod tests {
             src_port: 50000,
             dst_ip: "192.0.2.2".to_owned(),
             dst_port: 443,
-            dst_domain: "expired.example.com".to_owned(),
+            dst_domain: antiwire_store::RemoteName::confirmed("expired.example.com"),
             bytes_sent: 0,
             bytes_received: 0,
             action_taken: "ALLOWED".to_owned(),
@@ -702,10 +631,7 @@ mod tests {
             country_code: String::new(),
             isp: String::new(),
             blocklist_names: String::new(),
-            conn_id: 0,
-            conn_pid: 0,
             is_close: false,
-            replace_domain: false,
             updates: 1,
         }
     }
@@ -796,10 +722,7 @@ mod tests {
             Err(EnforceError::Closed)
         ));
         assert!(matches!(
-            runtime
-                .context
-                .enforce
-                .apply(EnforcementOp::RemoveDohBlocks),
+            runtime.context.enforce.set_doh_block(None),
             Err(EnforceError::Closed)
         ));
     }
@@ -807,14 +730,8 @@ mod tests {
     #[tokio::test]
     async fn failed_start_rolls_back_dns_and_firewall() {
         let dir = tempdir().expect("tempdir");
-        let starts = Arc::new(AtomicUsize::new(0));
-        let stops = Arc::new(AtomicUsize::new(0));
-        let enforce = EnforcementClient::with_filter(FailingStartFirewall {
-            starts: Arc::clone(&starts),
-            stops: Arc::clone(&stops),
-            gate: None,
-        })
-        .expect("firewall worker");
+        let firewall = FakeFirewall::on_start(|| Err(start_failure()));
+        let enforce = EnforcementClient::with_filter(firewall.clone()).expect("firewall worker");
         let runtime =
             AntiwireRuntime::bootstrap_with_enforcement(dir.path(), enforce).expect("bootstrap");
 
@@ -824,12 +741,9 @@ mod tests {
             message.contains("injected firewall start failure"),
             "unexpected start error: {message}"
         );
-        assert!(
-            starts.load(Ordering::SeqCst) >= 1,
-            "firewall start should have been attempted"
-        );
-        assert!(
-            stops.load(Ordering::SeqCst) >= 1,
+        assert_eq!(
+            firewall.events(),
+            ["start", "stop"],
             "failed start must stop the firewall worker during rollback"
         );
         assert!(
@@ -851,15 +765,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stop_during_the_start_waits_for_its_rollback() {
         let dir = tempdir().expect("tempdir");
-        let starts = Arc::new(AtomicUsize::new(0));
-        let stops = Arc::new(AtomicUsize::new(0));
-        let (release, gate) = std::sync::mpsc::channel();
-        let enforce = EnforcementClient::with_filter(FailingStartFirewall {
-            starts: Arc::clone(&starts),
-            stops: Arc::clone(&stops),
-            gate: Some(gate),
-        })
-        .expect("firewall worker");
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let firewall = FakeFirewall::on_start(move || {
+            let _ = gate.recv();
+            Err(start_failure())
+        });
+        let enforce = EnforcementClient::with_filter(firewall.clone()).expect("firewall worker");
         let runtime = Arc::new(
             AntiwireRuntime::bootstrap_with_enforcement(dir.path(), enforce).expect("bootstrap"),
         );
@@ -869,7 +780,7 @@ mod tests {
             async move { runtime.start().await }
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while starts.load(Ordering::SeqCst) == 0 {
+        while firewall.events().is_empty() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the start never reached the firewall"
@@ -889,8 +800,9 @@ mod tests {
             .expect("start task")
             .expect_err("start should fail");
         stopping.await.expect("stop task").expect("stop");
-        assert!(
-            stops.load(Ordering::SeqCst) >= 1,
+        assert_eq!(
+            firewall.events(),
+            ["start", "stop"],
             "the rollback ran before the stop returned"
         );
     }

@@ -47,7 +47,7 @@ fn golden_app_rule_blocks_matching_executable() {
         Verdict::Block,
         RuleDirection::Outbound,
     );
-    let _ = engine.upsert_rule(rule);
+    engine.upsert_rule(rule);
 
     assert_eq!(
         engine.evaluate(r"C:\Path\To\BlockMe.exe", "8.8.8.8", "dns.google"),
@@ -62,7 +62,7 @@ fn golden_app_rule_blocks_matching_executable() {
 #[test]
 fn golden_ip_rule_blocks_destination() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_rule(snapshot(
+    engine.upsert_rule(snapshot(
         2,
         TargetType::Ip,
         "1.2.3.4",
@@ -80,7 +80,7 @@ fn golden_ip_rule_blocks_destination() {
 #[test]
 fn golden_dns_rule_blocks_domain_case_insensitively() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_rule(snapshot(
+    engine.upsert_rule(snapshot(
         3,
         TargetType::Dns,
         "badsite.com",
@@ -112,7 +112,7 @@ fn golden_dns_allow_overrides_blocklist() {
         Some(Verdict::Block)
     );
 
-    let _ = engine.upsert_rule(snapshot(
+    engine.upsert_rule(snapshot(
         4,
         TargetType::Dns,
         "tracker.example",
@@ -135,14 +135,14 @@ fn golden_dns_allow_overrides_blocklist() {
 #[test]
 fn golden_ip_block_takes_precedence_over_app_allow() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_rule(snapshot(
+    engine.upsert_rule(snapshot(
         5,
         TargetType::Ip,
         "2.2.2.2",
         Verdict::Block,
         RuleDirection::Outbound,
     ));
-    let _ = engine.upsert_rule(snapshot(
+    engine.upsert_rule(snapshot(
         6,
         TargetType::App,
         r"C:\trusted.exe",
@@ -197,7 +197,7 @@ fn golden_evaluate_domain_matches_dns_then_blocklist() {
         Some(Verdict::Block)
     );
 
-    let _ = engine.upsert_rule(snapshot(
+    engine.upsert_rule(snapshot(
         7,
         TargetType::Dns,
         "blocked.example",
@@ -221,7 +221,7 @@ fn golden_domain_block_source_prefers_dns_rule() {
         Some(DomainBlockSource::Blocklist)
     );
 
-    let _ = engine.upsert_rule(snapshot(
+    engine.upsert_rule(snapshot(
         8,
         TargetType::Dns,
         "blocked.example",
@@ -268,7 +268,7 @@ fn golden_bare_domain_covers_host_and_subdomains() {
         RuleDirection::Outbound,
     )
     .expect("bare allow");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 1, ..allow });
+    engine.upsert_rule(RuleSnapshot { id: 1, ..allow });
     load_blocklist(&mut engine, &["ads.example.com", "a.b.example.com"]);
 
     assert_eq!(engine.evaluate_domain("example.com"), Some(Verdict::Allow));
@@ -292,7 +292,7 @@ fn golden_wildcard_allow_covers_nested_subdomains_not_apex() {
         RuleDirection::Outbound,
     )
     .expect("wildcard allow");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 1, ..allow });
+    engine.upsert_rule(RuleSnapshot { id: 1, ..allow });
     load_blocklist(
         &mut engine,
         &["example.com", "ads.example.com", "a.b.example.com"],
@@ -333,15 +333,15 @@ fn golden_more_specific_user_dns_rule_wins() {
         RuleDirection::Outbound,
     )
     .expect("nested wildcard allow");
-    let _ = engine.upsert_rule(RuleSnapshot {
+    engine.upsert_rule(RuleSnapshot {
         id: 1,
         ..wildcard_allow
     });
-    let _ = engine.upsert_rule(RuleSnapshot {
+    engine.upsert_rule(RuleSnapshot {
         id: 2,
         ..exact_block
     });
-    let _ = engine.upsert_rule(RuleSnapshot {
+    engine.upsert_rule(RuleSnapshot {
         id: 3,
         ..nested_allow
     });
@@ -378,8 +378,8 @@ fn golden_tld_wildcard_allow_loses_to_exact_block() {
         RuleDirection::Outbound,
     )
     .expect("exact block");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 1, ..tld_allow });
-    let _ = engine.upsert_rule(RuleSnapshot {
+    engine.upsert_rule(RuleSnapshot { id: 1, ..tld_allow });
+    engine.upsert_rule(RuleSnapshot {
         id: 2,
         ..exact_block
     });
@@ -406,7 +406,7 @@ fn golden_bare_tld_covers_deep_names() {
         RuleDirection::Outbound,
     )
     .expect("leading-dot TLD");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 1, ..tld_block });
+    engine.upsert_rule(RuleSnapshot { id: 1, ..tld_block });
 
     assert_eq!(engine.evaluate_domain("com"), Some(Verdict::Block));
     assert_eq!(engine.evaluate_domain("evil.com"), Some(Verdict::Block));
@@ -424,7 +424,7 @@ fn golden_tld_wildcard_skips_apex_and_covers_deep_names() {
         RuleDirection::Outbound,
     )
     .expect("tld wildcard");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 1, ..tld_block });
+    engine.upsert_rule(RuleSnapshot { id: 1, ..tld_block });
 
     assert_eq!(engine.evaluate_domain("com"), None);
     assert_eq!(engine.evaluate_domain("evil.com"), Some(Verdict::Block));
@@ -441,7 +441,7 @@ fn golden_idn_tld_wildcard_matches_punycode_and_unicode_queries() {
         RuleDirection::Outbound,
     )
     .expect("idn wildcard");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 1, ..tld_block });
+    engine.upsert_rule(RuleSnapshot { id: 1, ..tld_block });
 
     assert_eq!(engine.evaluate_domain("xn--p1ai"), None);
     assert_eq!(
@@ -468,11 +468,11 @@ fn golden_children_wildcard_overrides_bare_parent_for_subdomains() {
         RuleDirection::Outbound,
     )
     .expect("children allow");
-    let _ = engine.upsert_rule(RuleSnapshot {
+    engine.upsert_rule(RuleSnapshot {
         id: 1,
         ..parent_block
     });
-    let _ = engine.upsert_rule(RuleSnapshot {
+    engine.upsert_rule(RuleSnapshot {
         id: 2,
         ..children_allow
     });
@@ -487,14 +487,14 @@ fn golden_children_wildcard_overrides_bare_parent_for_subdomains() {
 #[test]
 fn golden_precedence_matrix() {
     let mut engine = RuleEngine::new();
-    let _ = engine.upsert_rule(snapshot(
+    engine.upsert_rule(snapshot(
         10,
         TargetType::Ip,
         "5.5.5.5",
         Verdict::Block,
         RuleDirection::Outbound,
     ));
-    let _ = engine.upsert_rule(snapshot(
+    engine.upsert_rule(snapshot(
         11,
         TargetType::App,
         r"C:\app\ok.exe",
@@ -502,7 +502,7 @@ fn golden_precedence_matrix() {
         RuleDirection::Outbound,
     ));
     load_blocklist(&mut engine, &["listed.example", "other-listed.example"]);
-    let _ = engine.upsert_rule(snapshot(
+    engine.upsert_rule(snapshot(
         12,
         TargetType::Dns,
         "listed.example",

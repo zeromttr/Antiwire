@@ -96,7 +96,6 @@ export function normalizeSettings(data: SettingsDto & Record<string, unknown>): 
     dohCustomUrl: str(data, 'dohCustomUrl', 'doh_custom_url'),
     dnsResolverEnabled: bool(data, 'dnsResolverEnabled', 'dns_resolver_enabled'),
     dnsProtocol: str(data, 'dnsProtocol', 'dns_protocol') || 'doh',
-    wazuhTransport: str(data, 'wazuhTransport', 'wazuh_transport'),
     wazuhFilePath: str(data, 'wazuhFilePath', 'wazuh_file_path'),
     wazuhManagerHost: str(data, 'wazuhManagerHost', 'wazuh_manager_host'),
     wazuhManagerPort: num(data, 'wazuhManagerPort', 'wazuh_manager_port'),

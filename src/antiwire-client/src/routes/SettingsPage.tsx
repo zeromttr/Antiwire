@@ -26,7 +26,8 @@ import { EmptyState } from '#lib/components/ui/EmptyState.tsx';
 import DaemonOffline from '#lib/components/shell/DaemonOffline.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import { useReactive, useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import { updates } from '#lib/stores/updates.ts';
 import styles from './SettingsPage.module.css';
 
@@ -55,9 +56,9 @@ const SECTIONS: Record<SettingsSection, { title: () => string; description: () =
 // workspace never sees a stale connection state.
 const HOST: SettingsHost = {
   get connected() {
-    return daemon.state.connected;
+    return connection.connected;
   },
-  toast: (title, body, color) => daemon.addToast(title, body, color),
+  toast: toasts.add,
   // A new channel has its own releases, so check it at once rather than at the next timer.
   saved: (before, after) => {
     if (before?.updateChannel !== after.updateChannel) void updates.check();
@@ -65,7 +66,7 @@ const HOST: SettingsHost = {
 };
 
 export default function SettingsPage() {
-  const connected = useSelector(daemon, (d) => d.state.connected);
+  const connected = useSelector(connection, (c) => c.connected);
   const [set] = useState(() => new SettingsWorkspace(api, HOST));
   useReactive(set);
 

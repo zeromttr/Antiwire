@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use netmetrics::Collector;
-use netmetrics_core::FlowEvent;
+use netmetrics::{Collector, FlowEvent};
 use tokio::sync::mpsc;
 
 use crate::{FlowError, FlowProcessor, Result};
@@ -37,9 +36,10 @@ impl NetmetBridge {
 
     /// Starts collection and returns the Tokio receiver side of the bridge.
     ///
-    /// `processor` is told of process starts, DNS queries and DNS answers on the
-    /// collector's thread, ahead of the events still queued for the receiver,
-    /// which gets only the few of them it leaves.
+    /// The collector records who had each PID where `processor` asks for it.
+    /// `processor` is told of DNS queries and DNS answers on the collector's thread,
+    /// ahead of the events still queued for the receiver, which gets only the few of
+    /// them it leaves.
     ///
     /// # Errors
     ///
@@ -70,7 +70,10 @@ impl NetmetBridge {
         self.running = None;
 
         let (tx, rx) = mpsc::channel(capacity);
-        let mut collector = Collector::builder().build().map_err(FlowError::Metrics)?;
+        let mut collector = Collector::builder()
+            .owners(processor.owners())
+            .build()
+            .map_err(FlowError::Metrics)?;
         let (forwarder, limit) =
             CollectorForwarder::new(tx, move |event| processor.take_evidence(event))
                 .map_err(FlowError::WorkerSpawn)?;
@@ -103,7 +106,7 @@ impl NetmetBridge {
         // tracker to make room for that would hold up the stop.
         drop(limit);
         match collector.stop() {
-            Ok(()) | Err(netmetrics_core::MetricsError::NotRunning) => Ok(()),
+            Ok(()) | Err(netmetrics::MetricsError::NotRunning) => Ok(()),
             Err(error) => Err(FlowError::Metrics(error)),
         }
     }
@@ -120,7 +123,7 @@ mod tests {
     fn start_with_zero_capacity_is_rejected() {
         let (_dir, store) = fixture();
         let hub = TrafficStreamingHub::with_capacity(4);
-        let (processor, _alerts) = build_processor(store, hub, RuleEngine::new(), 4);
+        let (processor, ..) = build_processor(store, hub, RuleEngine::new(), 4);
         let mut bridge = NetmetBridge::new();
         assert!(matches!(
             bridge.start(0, Arc::new(processor)),

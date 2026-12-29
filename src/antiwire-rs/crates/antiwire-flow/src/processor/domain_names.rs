@@ -1,18 +1,13 @@
-//! Naming a connection's remote address, recording new domains, and
-//! recording DNS answers.
+//! Naming a connection's remote address, and recording DNS answers.
 
 use std::net::IpAddr;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use antiwire_store::{DomainEvidence, INFERRED_SUFFIX, NewConnectionLog};
-use netmetrics_core::FlowKey;
-use tracing::warn;
+use antiwire_store::{DomainEvidence, NewConnectionLog, RemoteName};
+use netmetrics::{FlowKey, HintedName};
 
 use super::FlowProcessor;
-use super::Naming;
-use super::hint_scopes::executable_key;
-use super::hint_scopes::{HintedName, Opening};
+use super::{Naming, Opening};
 use crate::domain_stats::LookupOutcome;
 use crate::sanitize;
 
@@ -31,9 +26,8 @@ pub(super) const HINTS_ARRIVE_WITHIN: Duration = Duration::from_millis(3_500);
 /// A connection's name as one lookup judged it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Judged {
-    /// The name: with [`INFERRED_SUFFIX`] when inferred, empty when nothing
-    /// names the address.
-    pub(super) domain: String,
+    /// The name, empty when nothing names the address.
+    pub(super) domain: RemoteName,
     /// The hints decided, by a name or by names that competed. Otherwise the
     /// answer is whatever the address was last an answer for.
     from_hints: bool,
@@ -52,75 +46,49 @@ impl Judged {
     /// withdrawn. In every other case the stronger name is kept, so that a
     /// blank name turns inferred once per connection and only confirmation
     /// replaces it.
-    pub(super) fn over(&self, written: &str, replaces: bool) -> String {
-        let hint_withdrawn = antiwire_store::domain_evidence(written) == DomainEvidence::Confirmed;
+    pub(super) fn over(&self, written: &RemoteName, replaces: bool) -> RemoteName {
+        let hint_withdrawn = written.evidence() == DomainEvidence::Confirmed;
         if replaces && (self.from_hints || hint_withdrawn) {
             self.domain.clone()
         } else {
-            antiwire_store::prefer_dst_domain(written, &self.domain)
+            written.or_stronger(&self.domain).clone()
         }
     }
 }
 
 impl FlowProcessor {
-    /// [`Self::name_connection`] for a connection that opens now, by a
-    /// process whose executable and start time are unknown.
-    #[cfg(test)]
-    pub(super) fn lookup_domain(&self, flow_pid: u32, ip: &IpAddr) -> String {
-        self.name_connection(flow_pid, 0, ip, Opening::at(Instant::now()))
-            .domain
-    }
-
     /// Gives `log` the name a lookup as of `opening` leaves it with, and
     /// returns what the lookup said of its answer. See
     /// [`FlowProcessor::enrich_connection_log`].
     pub(super) fn name_log(
         &self,
         key: &FlowKey,
-        flow_pid: u32,
-        app_path: &str,
         opening: Opening,
         replaces: bool,
         log: &mut NewConnectionLog,
     ) -> Naming {
-        let prior = antiwire_store::domain_evidence(&log.dst_domain);
-        if !replaces && prior == DomainEvidence::Confirmed {
+        if !replaces && log.dst_domain.evidence() == DomainEvidence::Confirmed {
             // Nothing is stronger than the name the row has.
             return Naming {
                 complete_at: complete_at(opening),
                 lasting: true,
             };
         }
-        let executable = executable_key(app_path);
-        let judged = self.name_connection(flow_pid, executable, &key.remote_addr, opening);
-        let chosen = judged.over(&log.dst_domain, replaces);
-        log.replace_domain = chosen != antiwire_store::prefer_dst_domain(&log.dst_domain, &chosen);
-        log.dst_domain = chosen;
-        let now = antiwire_store::domain_evidence(&log.dst_domain);
-        if prior == DomainEvidence::Inferred && now == DomainEvidence::Confirmed {
-            self.domain_upgrades.fetch_add(1, Ordering::Relaxed);
-        }
+        let judged = self.name_connection(&key.remote_addr, opening);
+        log.dst_domain = judged.over(&log.dst_domain, replaces);
         judged.naming
     }
 
-    /// The name of `ip` for a connection of `flow_pid`, which runs the
-    /// executable with key `executable` and opened at `opening`, and how far
+    /// The name of `ip` for the connection opened at `opening`, and how far
     /// that answer can be relied on.
-    pub(super) fn name_connection(
-        &self,
-        flow_pid: u32,
-        executable: u64,
-        ip: &IpAddr,
-        opening: Opening,
-    ) -> Judged {
-        let (domain, outcome, competing) =
-            self.name_connection_at(flow_pid, executable, ip, opening);
+    pub(super) fn name_connection(&self, ip: &IpAddr, opening: Opening) -> Judged {
+        let (domain, outcome, competing) = self.name_connection_at(ip, opening);
         self.domain_stats.record_lookup(outcome);
         // A confirmed name is final once every hint from the opening is in.
         // So are the names that competed then: they are a fact about the
         // past, later evidence cannot add to them, and a hint dropped from
         // memory must not leave one looking like the only name there was.
-        let confirmed = antiwire_store::domain_evidence(&domain) == DomainEvidence::Confirmed;
+        let confirmed = domain.evidence() == DomainEvidence::Confirmed;
         Judged {
             domain,
             from_hints: outcome.decided_by_hints(),
@@ -133,12 +101,10 @@ impl FlowProcessor {
 
     fn name_connection_at(
         &self,
-        flow_pid: u32,
-        executable: u64,
         ip: &IpAddr,
         opening: Opening,
-    ) -> (String, LookupOutcome, bool) {
-        if let Some(named) = self.hinted_name(flow_pid, executable, ip, opening) {
+    ) -> (RemoteName, LookupOutcome, bool) {
+        if let Some(named) = self.hinted_name(ip, opening) {
             return named;
         }
         let (domain, outcome) = self.address_name(ip);
@@ -151,80 +117,48 @@ impl FlowProcessor {
     /// names competing. `None` when no hint names the address.
     fn hinted_name(
         &self,
-        flow_pid: u32,
-        executable: u64,
         ip: &IpAddr,
         opening: Opening,
-    ) -> Option<(String, LookupOutcome, bool)> {
+    ) -> Option<(RemoteName, LookupOutcome, bool)> {
         let hints = self.dns_hints.read();
         let clean = |domain: &str| sanitize::text(domain, sanitize::MAX_DOMAIN_CHARS);
-        let inferred = |domain: &str| format!("{}{INFERRED_SUFFIX}", clean(domain));
-        Some(match hints.name(flow_pid, executable, *ip, opening) {
-            HintedName::Process(domain) => (clean(domain), LookupOutcome::ProcessHint, false),
-            HintedName::Application(domain) => {
-                (clean(domain), LookupOutcome::ApplicationHint, false)
+        let confirmed = |domain: &str| RemoteName::confirmed(clean(domain));
+        let inferred = |domain: &str| RemoteName::inferred(clean(domain));
+        Some(match hints.name(&opening.opener, *ip) {
+            HintedName::Process(domain) => (confirmed(domain), LookupOutcome::ProcessHint, false),
+            HintedName::Program(domain) => {
+                (confirmed(domain), LookupOutcome::ApplicationHint, false)
             }
             HintedName::RetainedProcess(domain) => {
-                (clean(domain), LookupOutcome::RetainedProcessHint, false)
+                (confirmed(domain), LookupOutcome::RetainedProcessHint, false)
             }
-            HintedName::RetainedApplication(domain) => {
-                (clean(domain), LookupOutcome::RetainedApplicationHint, false)
-            }
+            HintedName::RetainedProgram(domain) => (
+                confirmed(domain),
+                LookupOutcome::RetainedApplicationHint,
+                false,
+            ),
             HintedName::Likeliest(domain) => (inferred(domain), LookupOutcome::NearestHint, true),
             HintedName::Shared(domain) => (inferred(domain), LookupOutcome::SharedHint, false),
             // Names that competed when the connection opened make a single
             // global fallback misleading.
-            HintedName::Ambiguous => (String::new(), LookupOutcome::Ambiguous, true),
-            HintedName::SharedAmbiguous => (String::new(), LookupOutcome::Ambiguous, false),
+            HintedName::Ambiguous => (RemoteName::default(), LookupOutcome::Ambiguous, true),
+            HintedName::SharedAmbiguous => (RemoteName::default(), LookupOutcome::Ambiguous, false),
             HintedName::Unknown => return None,
         })
     }
 
     /// The name `ip` was last an answer for, which is always an inference: it
     /// does not say who asked.
-    fn address_name(&self, ip: &IpAddr) -> (String, LookupOutcome) {
+    fn address_name(&self, ip: &IpAddr) -> (RemoteName, LookupOutcome) {
         match self.dns_answers.domain_of(ip) {
-            Some(domain) => (
-                format!("{domain}{INFERRED_SUFFIX}"),
-                LookupOutcome::AddressAnswer,
-            ),
-            None => (String::new(), LookupOutcome::Unresolved),
+            Some(domain) => (RemoteName::inferred(&*domain), LookupOutcome::AddressAnswer),
+            None => (RemoteName::default(), LookupOutcome::Unresolved),
         }
     }
 
-    pub(super) fn maybe_queue_new_domain(
-        &self,
-        log: &NewConnectionLog,
-        app_name: &str,
-        app_path: &str,
-    ) {
-        let domain = sanitize::trimmed(
-            strip_inferred_suffix(&log.dst_domain),
-            sanitize::MAX_DOMAIN_CHARS,
-        );
-        if domain.is_empty() {
-            return;
-        }
-        // Deduplicate in memory first. A domain sighting used to compile and run
-        // an `INSERT OR IGNORE` for every closed flow, even for a name seen
-        // hundreds of times; the seen-set makes that a one-time cost per domain.
-        if self.seen_domains.lock().put(domain.clone(), ()).is_some() {
-            return;
-        }
-        match self.store.record_domain_sighting(&domain, log.last_seen) {
-            Ok(true) => self
-                .siem
-                .queue_new_domain_event(&domain, app_name, app_path),
-            Ok(false) => {}
-            Err(error) => {
-                // Let a later sighting retry after a transient failure.
-                self.seen_domains.lock().pop(&domain);
-                warn!(error = %error, domain = %domain, "domain sighting failed");
-            }
-        }
-    }
-
-    pub(super) fn record_dns_resolution(&self, query: &str, addresses: &[IpAddr]) {
+    /// Records `addresses` as those of `query` for naming connections, without
+    /// attributing them to any process.
+    pub(crate) fn record_dns_resolution(&self, query: &str, addresses: &[IpAddr]) {
         // DNS names are attacker-influenced: a crafted name must not be able to
         // inject log lines or bloat the row it ends up in.
         let query = sanitize::trimmed(query, sanitize::MAX_DOMAIN_CHARS);
@@ -237,17 +171,4 @@ impl FlowProcessor {
 /// When every hint recorded before `opening` will have arrived.
 pub(super) fn complete_at(opening: Opening) -> Instant {
     opening.heard_at + HINTS_ARRIVE_WITHIN
-}
-
-pub(super) fn strip_inferred_suffix(domain: &str) -> &str {
-    domain.trim_end_matches(INFERRED_SUFFIX)
-}
-
-/// Returns true when `name` needs sanitation before it is stored or correlated.
-///
-/// DNS names are not supposed to contain control characters or exceed the wire
-/// limit, but the name reaches this crate from parsed packets and kernel events,
-/// so both conditions are re-checked here.
-pub(super) fn needs_dns_sanitization(name: &str) -> bool {
-    name.chars().count() > sanitize::MAX_DOMAIN_CHARS || sanitize::has_control_chars(name)
 }

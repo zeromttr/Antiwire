@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use antiwire_dns::{DnsBlockSink, DnsDependencies, DnsInterceptorSlot};
-use antiwire_enforce::EnforcementClient;
+use antiwire_dns::{DnsBlockSink, DnsDependencies, DnsHintSink, DnsInterceptorSlot};
 use antiwire_geo::{GeoIpLookup, OuiResolver};
 use antiwire_platform::SiemExporter;
 use antiwire_policy::RuleEngine;
@@ -12,7 +11,6 @@ use parking_lot::RwLock;
 
 use crate::ai_decisions::AiDecisionService;
 use crate::context::ServiceContext;
-use crate::doh::DohBlocker;
 use crate::domain_lookup::DomainLookupService;
 use crate::geo_database::GeoDatabaseService;
 use crate::hosts_blocklist::HostsBlocklistService;
@@ -29,11 +27,11 @@ pub struct DomainServicesParts {
     pub rules: Arc<RuleService>,
     /// Evaluates rules, blocklists, and AI decisions; DNS answers from it.
     pub engine: Arc<RwLock<RuleEngine>>,
-    pub enforce: EnforcementClient,
     /// The lookup flows are enriched from; the `GeoIP` service fills it.
     pub geo: Arc<ArcSwap<GeoIpLookup>>,
     pub dns_interceptor: Arc<DnsInterceptorSlot>,
     pub dns_block_sink: Option<Arc<dyn DnsBlockSink>>,
+    pub dns_hint_sink: Option<Arc<dyn DnsHintSink>>,
     pub siem: SiemExporter,
     pub oui: Option<OuiResolver>,
     /// The registries, certificate index, and classifier asked on request.
@@ -46,7 +44,6 @@ pub struct DomainServicesParts {
 pub struct DomainServices {
     firewall_checks: crate::background::BackgroundTasks,
     pub rules: Arc<RuleService>,
-    pub doh: Arc<DohBlocker>,
     pub hosts_blocklist: Arc<HostsBlocklistService>,
     pub geo_database: Arc<GeoDatabaseService>,
     pub network_mapping: Arc<NetworkMappingWorker>,
@@ -61,20 +58,12 @@ impl DomainServices {
     /// Run one blocking verification at a time, after the startup installs.
     pub fn start_firewall_checks(&self) {
         let rules = Arc::clone(&self.rules);
-        let doh = Arc::clone(&self.doh);
         self.firewall_checks
             .every(antiwire_tuning::FIREWALL_CHECK_INTERVAL, move || {
                 let rules = Arc::clone(&rules);
-                let doh = Arc::clone(&doh);
                 async move {
-                    if let Err(error) = tokio::task::spawn_blocking(move || {
-                        let doh_error = doh
-                            .retry_failed()
-                            .err()
-                            .map(|error| format!("DNS-over-HTTPS enforcement failed: {error}"));
-                        rules.check_enforcement(doh_error);
-                    })
-                    .await
+                    if let Err(error) =
+                        tokio::task::spawn_blocking(move || rules.check_enforcement()).await
                     {
                         tracing::error!(%error, "firewall check failed");
                     }
@@ -93,15 +82,14 @@ impl DomainServices {
             context,
             rules,
             engine,
-            enforce,
             geo,
             dns_interceptor,
             dns_block_sink,
+            dns_hint_sink,
             siem,
             oui,
             lookups,
         } = parts;
-        let doh = Arc::new(DohBlocker::new(Arc::clone(&context.store), enforce));
         let hosts_blocklist = Arc::new(HostsBlocklistService::new(&context, Arc::clone(&engine)));
         let geo_database = Arc::new(GeoDatabaseService::new(&context, geo));
         let network_mapping = Arc::new(NetworkMappingWorker::new(&context, oui));
@@ -118,13 +106,13 @@ impl DomainServices {
             store: Arc::clone(&context.store),
             data_dir: context.data_paths.root.clone(),
             block_sink: dns_block_sink,
+            hint_sink: dns_hint_sink,
             alerts: Some(context.alerts.clone()),
             registration_dates: Some(lookups.registration_dates.clone()),
         };
         let settings = Arc::new(SettingsService::new(SettingsServiceParts {
             rules: Arc::clone(&rules),
             settings: context.settings.clone(),
-            doh: Arc::clone(&doh),
             dns: dns.clone(),
             dns_interceptor,
             hosts_blocklist: Arc::clone(&hosts_blocklist),
@@ -134,7 +122,6 @@ impl DomainServices {
         Self {
             firewall_checks: crate::background::BackgroundTasks::new(context.shutdown.clone()),
             rules,
-            doh,
             hosts_blocklist,
             geo_database,
             network_mapping,

@@ -1,10 +1,11 @@
 use std::sync::{Arc, Barrier};
 
+use antiwire_policy::AppIdentity;
 use tempfile::NamedTempFile;
 use time::macros::datetime;
 
 use super::*;
-use crate::models::{ConnectionLogQuery, DnsBlock, NewConnectionLog, activity_bucket_start};
+use crate::models::{ConnectionLogQuery, NewConnectionLog, activity_bucket_start};
 
 /// The time filters read one end of a connection each, so a clock that steps
 /// back while it is open must not leave its end before its start.
@@ -14,7 +15,7 @@ fn a_connection_never_ends_before_it_started() {
     let start = datetime!(2026-02-01 10:00:00 UTC);
     let stepped_back = NewConnectionLog {
         last_seen: start - time::Duration::hours(1),
-        ..close_test_log(start)
+        ..test_log(start)
     };
     let ends = || {
         let page = store
@@ -51,8 +52,6 @@ fn connection_log_upsert_accumulates_one_connection_and_splits_another() {
     let first = NewConnectionLog {
         country_code: "US".to_owned(),
         isp: "Example ISP".to_owned(),
-        conn_id: 11,
-        conn_pid: 7100,
         ..test_log(base)
     };
     let second = NewConnectionLog {
@@ -74,7 +73,7 @@ fn connection_log_upsert_accumulates_one_connection_and_splits_another() {
         .query_connection_logs(&ConnectionLogQuery::default())
         .expect("query logs");
     assert_eq!(page.total_count, 1);
-    assert_eq!(page.logs[0].conn_id, 11);
+    assert_eq!(i64::from(page.logs[0].id), first.id);
     assert_eq!(page.logs[0].bytes_sent, 1536);
     assert_eq!(page.logs[0].bytes_received, 4352);
     assert_eq!(page.logs[0].last_seen, base + time::Duration::seconds(30));
@@ -113,7 +112,7 @@ fn connection_log_upsert_accumulates_one_connection_and_splits_another() {
         bytes_received: 9,
         action_taken: "ALLOWED".to_owned(),
         blocklist_names: String::new(),
-        conn_id: 12,
+        id: next_row(),
         ..first.clone()
     };
     store
@@ -124,64 +123,20 @@ fn connection_log_upsert_accumulates_one_connection_and_splits_another() {
         .query_connection_logs(&ConnectionLogQuery::default())
         .expect("query both connections");
     assert_eq!(page.total_count, 2);
-    let mut by_conn: Vec<(i64, i64, i64)> = page
-        .logs
+    let mut rows = page.logs;
+    rows.sort_unstable_by_key(|log| log.id);
+    let bytes: Vec<_> = rows
         .iter()
-        .map(|log| (log.conn_id, log.bytes_sent, log.bytes_received))
+        .map(|log| (log.bytes_sent, log.bytes_received))
         .collect();
-    by_conn.sort_unstable();
-    assert_eq!(by_conn, vec![(11, 1537, 4354), (12, 7, 9)]);
-}
-
-#[test]
-fn close_marker_records_close_time_and_freezes_the_row() {
-    let (_file, store) = temp_store();
-    let base = datetime!(2026-02-01 10:00:00 UTC);
-    store
-        .insert_connection_logs(std::slice::from_ref(&close_test_log(base)))
-        .expect("insert connection");
-
-    let closed_at = base + time::Duration::seconds(30);
-    let close = NewConnectionLog {
-        bytes_sent: 0,
-        bytes_received: 0,
-        last_seen: closed_at,
-        is_close: true,
-        ..close_test_log(base)
-    };
-    store
-        .insert_connection_logs(std::slice::from_ref(&close))
-        .expect("record close");
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query closed row");
-    assert_eq!(page.total_count, 1);
-    assert_eq!(page.logs[0].bytes_sent, 1024);
-    assert_eq!(page.logs[0].bytes_received, 4096);
-    assert_eq!(page.logs[0].closed_at, Some(closed_at));
-
-    // A repeated close never moves the recorded end time.
-    let again = NewConnectionLog {
-        last_seen: closed_at + time::Duration::seconds(30),
-        ..close
-    };
-    store
-        .insert_connection_logs(std::slice::from_ref(&again))
-        .expect("repeat close");
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query after repeat close");
-    assert_eq!(page.total_count, 1);
-    assert_eq!(page.logs[0].closed_at, Some(closed_at));
+    assert_eq!(bytes, [(1537, 4354), (7, 9)]);
 }
 
 #[test]
 fn active_connection_status_requires_current_session_evidence() {
     let (file, store) = temp_store();
     let base = datetime!(2026-02-01 10:00:00 UTC);
-    let live = close_test_log(base);
+    let live = test_log(base);
     store
         .insert_connection_logs(std::slice::from_ref(&live))
         .expect("open");
@@ -199,70 +154,20 @@ fn active_connection_status_requires_current_session_evidence() {
         !rows.logs[0].is_active,
         "an unclosed historical row is not proof of liveness"
     );
+    // The ids go on from the earlier run's, so this run's connection has a row of its own.
+    let id = store.reserve_connection_row();
+    assert!(id > live.id);
+    let next = NewConnectionLog { id, ..live };
+    store
+        .insert_connection_logs(std::slice::from_ref(&next))
+        .expect("open");
+    assert!(row_of(&store, &next).is_active);
     let close = NewConnectionLog {
         is_close: true,
-        ..live
+        ..next.clone()
     };
     store.insert_connection_logs(&[close]).expect("close");
-    let rows = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query closed");
-    assert!(!rows.logs[0].is_active);
-    assert!(rows.logs[0].closed_at.is_some());
-}
-
-#[test]
-fn flush_after_close_starts_a_new_row() {
-    let (_file, store) = temp_store();
-    let base = datetime!(2026-02-01 10:00:00 UTC);
-    let first = close_test_log(base);
-    store
-        .insert_connection_logs(std::slice::from_ref(&first))
-        .expect("insert connection");
-
-    let closed_at = base + time::Duration::seconds(30);
-    store
-        .insert_connection_logs(&[NewConnectionLog {
-            bytes_sent: 0,
-            bytes_received: 0,
-            last_seen: closed_at,
-            is_close: true,
-            ..first.clone()
-        }])
-        .expect("record close");
-
-    // Traffic arriving after the close (reordered events, a late flush)
-    // must not rewrite the finished connection.
-    let late = NewConnectionLog {
-        bytes_sent: 100,
-        bytes_received: 200,
-        last_seen: base + time::Duration::seconds(90),
-        ..first
-    };
-    store
-        .insert_connection_logs(std::slice::from_ref(&late))
-        .expect("late flush");
-    store
-        .db
-        .execute("PRAGMA reverse_unordered_selects = ON", [])
-        .unwrap();
-    for _ in 0..3 {
-        store
-            .insert_connection_logs(std::slice::from_ref(&late))
-            .expect("subsequent late flush");
-    }
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query both rows");
-    assert_eq!(page.total_count, 2);
-    let mut rows: Vec<(i64, i64, Option<OffsetDateTime>)> = page
-        .logs
-        .iter()
-        .map(|log| (log.bytes_sent, log.bytes_received, log.closed_at))
-        .collect();
-    rows.sort_unstable();
-    assert_eq!(rows, vec![(400, 800, None), (1024, 4096, Some(closed_at))]);
+    assert!(!row_of(&store, &next).is_active);
 }
 
 #[test]
@@ -272,7 +177,7 @@ fn close_of_unknown_connection_inserts_born_closed_row() {
     let close = NewConnectionLog {
         last_seen: base + time::Duration::seconds(5),
         is_close: true,
-        ..close_test_log(base)
+        ..test_log(base)
     };
     store
         .insert_connection_logs(std::slice::from_ref(&close))
@@ -290,94 +195,29 @@ fn close_of_unknown_connection_inserts_born_closed_row() {
 }
 
 #[test]
-fn relaunched_session_id_does_not_adopt_the_old_row() {
+fn a_close_records_when_the_connection_ended() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-02-01 10:00:00 UTC);
-    let first = NewConnectionLog {
-        conn_id: 11,
-        conn_pid: 7100,
-        ..test_log(base)
-    };
+    let open = test_log(base);
     store
-        .insert_connection_logs(std::slice::from_ref(&first))
-        .expect("insert original connection");
+        .insert_connection_logs(std::slice::from_ref(&open))
+        .expect("insert connection");
+    assert_eq!(row_of(&store, &open).closed_at, None);
 
-    // A relaunched daemon reusing the session id must not adopt the old
-    // row: same conn_id but a different pid and start inserts fresh.
-    let restarted = NewConnectionLog {
-        is_close: false,
-        timestamp: base + time::Duration::days(1),
-        last_seen: base + time::Duration::days(1),
-        bytes_sent: 3,
-        bytes_received: 4,
-        conn_pid: 7200,
-        ..first.clone()
-    };
+    let closed_at = base + time::Duration::seconds(30);
     store
-        .insert_connection_logs(&[restarted])
-        .expect("insert restarted connection");
+        .insert_connection_logs(&[NewConnectionLog {
+            bytes_sent: 0,
+            bytes_received: 0,
+            last_seen: closed_at,
+            is_close: true,
+            ..open.clone()
+        }])
+        .expect("record close");
 
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query after restart");
-    assert_eq!(page.total_count, 2);
-    let mut by_conn: Vec<(i64, i32, i64, i64)> = page
-        .logs
-        .iter()
-        .map(|log| {
-            (
-                log.conn_id,
-                log.conn_pid,
-                log.bytes_sent,
-                log.bytes_received,
-            )
-        })
-        .collect();
-    by_conn.sort_unstable();
-    assert_eq!(by_conn, vec![(11, 7100, 1024, 4096), (11, 7200, 3, 4)]);
-}
-
-#[test]
-fn dns_batch_rolls_back_history_and_activity_together() {
-    let (_file, store) = temp_store();
-    let now = datetime!(2026-03-01 12:00:00 UTC);
-    store.db.execute("CREATE TRIGGER reject_activity BEFORE INSERT ON activity_buckets BEGIN SELECT RAISE(ABORT, 'test failure'); END", []).unwrap();
-    let rows = vec![
-        DnsBlock {
-            app_id: 1,
-            app_path: String::new(),
-            domain: "ads.example".to_owned(),
-            timestamp: now,
-            blocklist_names: String::new(),
-        };
-        256
-    ];
-    assert!(store.insert_dns_block_logs(&rows).is_err());
-    assert_eq!(
-        store
-            .query_connection_logs(&ConnectionLogQuery::default())
-            .unwrap()
-            .total_count,
-        0
-    );
-    let sightings: i64 = store
-        .db
-        .query_row("SELECT COUNT(*) FROM seen_domains", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(sightings, 0);
-    store
-        .db
-        .execute("DROP TRIGGER reject_activity", [])
-        .unwrap();
-    let first_sightings = store.insert_dns_block_logs(&rows).unwrap();
-    assert_eq!(first_sightings.iter().filter(|&&first| first).count(), 1);
-    assert_eq!(
-        store
-            .query_connection_logs(&ConnectionLogQuery::default())
-            .unwrap()
-            .total_count,
-        256
-    );
+    let row = row_of(&store, &open);
+    assert_eq!((row.bytes_sent, row.bytes_received), (1024, 4096));
+    assert_eq!(row.closed_at, Some(closed_at));
 }
 
 #[test]
@@ -385,13 +225,14 @@ fn dns_block_log_appends_each_block_as_its_own_row() {
     let (_file, store) = temp_store();
     let now = datetime!(2026-03-01 12:00:00 UTC);
     store
-        .insert_dns_block_log(
+        .insert_connection_logs(&[NewConnectionLog::blocked_query(
+            next_row(),
             1,
-            r"C:\Apps\browser.exe",
-            "ads.example",
+            r"C:\Apps\browser.exe".to_owned(),
+            "ads.example".to_owned(),
             now,
-            "hagezi_light",
-        )
+            "hagezi_light".to_owned(),
+        )])
         .expect("insert dns block");
 
     let page = store
@@ -400,19 +241,20 @@ fn dns_block_log_appends_each_block_as_its_own_row() {
     assert_eq!(page.total_count, 1);
     assert_eq!(page.logs[0].closed_at, Some(now));
     assert_eq!(page.logs[0].protocol, "DNS");
-    assert_eq!(page.logs[0].dst_domain, "ads.example");
+    assert_eq!(page.logs[0].dst_domain.to_string(), "ads.example");
     assert_eq!(page.logs[0].app_path, r"C:\Apps\browser.exe");
     assert_eq!(page.logs[0].blocklist_names, "hagezi_light");
 
     let later = now + time::Duration::seconds(30);
     store
-        .insert_dns_block_log(
+        .insert_connection_logs(&[NewConnectionLog::blocked_query(
+            next_row(),
             1,
-            r"C:\Apps\browser.exe",
-            "ads.example",
+            r"C:\Apps\browser.exe".to_owned(),
+            "ads.example".to_owned(),
             later,
-            "hagezi_light\nhagezi_tif",
-        )
+            "hagezi_light\nhagezi_tif".to_owned(),
+        )])
         .expect("second block is a new row");
     let page = store
         .query_connection_logs(&ConnectionLogQuery::default())
@@ -420,13 +262,14 @@ fn dns_block_log_appends_each_block_as_its_own_row() {
     assert_eq!(page.total_count, 2);
 
     store
-        .insert_dns_block_log(
+        .insert_connection_logs(&[NewConnectionLog::blocked_query(
+            next_row(),
             1,
-            r"C:\Apps\browser.exe",
-            "ads.example",
+            r"C:\Apps\browser.exe".to_owned(),
+            "ads.example".to_owned(),
             later + time::Duration::seconds(30),
-            "",
-        )
+            String::new(),
+        )])
         .expect("third block is a new row");
     let page = store
         .query_connection_logs(&ConnectionLogQuery::default())
@@ -440,6 +283,28 @@ fn dns_block_log_appends_each_block_as_its_own_row() {
         .collect();
     names.sort_unstable();
     assert_eq!(names, vec!["", "hagezi_light", "hagezi_light\nhagezi_tif"]);
+}
+
+#[test]
+fn a_batch_rolls_back_history_and_activity_together() {
+    let (_file, store) = temp_store();
+    let now = datetime!(2026-03-01 12:00:00 UTC);
+    store.db.execute("CREATE TRIGGER reject_activity BEFORE INSERT ON activity_buckets BEGIN SELECT RAISE(ABORT, 'test failure'); END", []).unwrap();
+    let rows: Vec<_> = (0..256).map(|_| test_log(now)).collect();
+    let saved = || {
+        store
+            .query_connection_logs(&ConnectionLogQuery::default())
+            .unwrap()
+            .total_count
+    };
+    assert!(store.insert_connection_logs(&rows).is_err());
+    assert_eq!(saved(), 0);
+    store
+        .db
+        .execute("DROP TRIGGER reject_activity", [])
+        .unwrap();
+    store.insert_connection_logs(&rows).unwrap();
+    assert_eq!(saved(), 256);
 }
 
 /// `insert_connection_logs` must hold the connection lock for its whole
@@ -469,9 +334,10 @@ fn concurrent_writes_are_not_swallowed_by_a_batch_insert() {
         let mut failures = Vec::new();
         for round in 0..ROUNDS {
             if let Err(error) = sighting_store.record_application_sighting(
-                &format!("app{round}.exe"),
-                &format!(r"C:\apps\app{round}.exe"),
-                true,
+                &AppIdentity::program(
+                    format!(r"C:\apps\app{round}.exe"),
+                    format!("app{round}.exe"),
+                ),
                 datetime!(2026-01-01 00:00:00 UTC),
             ) {
                 failures.push(error.to_string());

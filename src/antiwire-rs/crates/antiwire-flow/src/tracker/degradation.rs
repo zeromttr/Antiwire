@@ -1,15 +1,15 @@
 //! Degradation and health reporting for the flow tracker, de-duplicated by reason.
 
 use super::FlowTracker;
-use crate::store::FlowStore;
+use crate::history::FlowStore;
 use antiwire_events::CollectorHealth;
 use antiwire_tuning::{FLOW_ATTRIBUTION_REPORT_INTERVAL, FLOW_EVENT_LAG_REPORT};
-use netmetrics_core::{AttributionStats, DegradeReason};
+use netmetrics::{AttributionStats, DegradeReason};
 use std::time::{Duration, Instant};
 
 /// When attribution was last reported at info level, and the counts it showed.
 ///
-/// Maintenance runs every few seconds; the report comes at most once per
+/// The counters are read every few seconds; the report comes at most once per
 /// [`FLOW_ATTRIBUTION_REPORT_INTERVAL`], and only when flows went unowned, the owner
 /// sources disagreed, or owner records or process lifecycle events were dropped since the
 /// last one.
@@ -70,13 +70,9 @@ impl<S: FlowStore> FlowTracker<S> {
         let closed_owners = self.closed_owner_stats();
         let attribution = netmetrics::attribution_stats();
         let event_lag = netmetrics::event_clock_lag();
-        let system_folds = self
-            .processor
-            .as_ref()
-            .map(|processor| processor.system_attribution_stats());
+        let system_folds = self.processor.system_attribution_stats();
         tracing::debug!(
             ?closed_owners,
-            inferred_opens = self.inferred_opens(),
             ?attribution,
             ?event_lag,
             ?system_folds,
@@ -92,11 +88,9 @@ impl<S: FlowStore> FlowTracker<S> {
         if let Some(health) = &self.collector_health {
             report_event_lag(health, event_lag);
         }
-        if let Some(processor) = &self.processor {
-            let domains = processor.domain_lookup_stats();
-            let dns_event_flushes = netmetrics::dns_event_flush_stats();
-            tracing::debug!(?domains, ?dns_event_flushes, "connection domain telemetry");
-        }
+        let domains = self.processor.domain_lookup_stats();
+        let dns_event_flushes = netmetrics::dns_event_flush_stats();
+        tracing::debug!(?domains, ?dns_event_flushes, "connection domain telemetry");
     }
 
     /// Reports a collector capability loss, once per stable reason category.
@@ -166,22 +160,6 @@ impl<S: FlowStore> FlowTracker<S> {
             health.clear_snapshot_fallback();
         }
     }
-
-    /// Reports that observed traffic is not reaching the database.
-    ///
-    /// Not a collector fault: a store outage is usually transient, and has its own slot
-    /// that clears when writes recover.
-    pub(super) fn report_store_unavailable(&self, detail: &str) {
-        if let Some(health) = &self.collector_health {
-            health.mark_store_unavailable(detail);
-        }
-    }
-
-    pub(super) fn report_store_recovered(&self) {
-        if let Some(health) = &self.collector_health {
-            health.clear_store_unavailable();
-        }
-    }
 }
 
 /// Returns a stable degradation category for log de-duplication.
@@ -209,7 +187,7 @@ mod tests {
     use super::{AttributionReport, report_event_lag};
     use antiwire_events::CollectorHealth;
     use antiwire_tuning::FLOW_ATTRIBUTION_REPORT_INTERVAL;
-    use netmetrics_core::AttributionStats;
+    use netmetrics::AttributionStats;
     use std::time::{Duration, Instant};
 
     /// A source with no measurement (every host but Windows) reports nothing; one whose

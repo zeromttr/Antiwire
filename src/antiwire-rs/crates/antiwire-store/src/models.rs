@@ -18,9 +18,8 @@ pub use applications::{
     Application, ApplicationLogSummary, ApplicationLogSummaryQuery, ApplicationSighting,
 };
 pub use connection_logs::{
-    ConnectionDomainUpgrade, ConnectionLog, ConnectionLogAttribution, ConnectionLogPage,
-    ConnectionLogQuery, CountryStatistics, DnsBlock, NewConnectionLog, decode_blocklist_names,
-    encode_blocklist_names,
+    ConnectionLog, ConnectionLogPage, ConnectionLogQuery, CountryStatistics, NewConnectionLog,
+    decode_blocklist_names, encode_blocklist_names,
 };
 pub(crate) use domain_decisions::normalize_scan_tier;
 pub use domain_decisions::{
@@ -29,8 +28,6 @@ pub use domain_decisions::{
 };
 pub use firewall::FirewallRule;
 pub use network::{NetworkDevice, NetworkDeviceWatch, NetworkScanRange};
-pub use settings::{
-    DaemonSetting, DnsBypass, MIN_AI_CONFIDENCE, clamp_ai_confidence, normalize_update_channel,
-};
-pub(crate) use settings::{normalize_ai_action, normalize_ai_decision_mode};
+pub(crate) use settings::normalize_ai_decision_mode;
+pub use settings::{DaemonSetting, DnsBypass, normalize_update_channel};
 pub(crate) use timestamps::{format_timestamp, from_unix_nanos, parse_timestamp, to_unix_nanos};

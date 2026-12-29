@@ -23,7 +23,6 @@ antiwire-tuning = { workspace = true }
 arc-swap = { workspace = true }
 futures-util = { workspace = true }
 netmetrics = { workspace = true }
-netmetrics-core = { workspace = true }
 moka = { workspace = true }
 lru = { workspace = true }
 parking_lot = { workspace = true }
@@ -45,6 +44,7 @@ windows = { workspace = true, features = [
 [dev-dependencies]
 antiwire-store = { workspace = true, features = ["test-support"] }
 antiwire-secrets = { workspace = true, features = ["test-support"] }
+netmetrics = { workspace = true, features = ["test-support"] }
 netmetrics-core = { workspace = true, features = ["test-support"] }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }

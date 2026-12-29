@@ -7,14 +7,11 @@ use std::sync::Arc;
 
 use antiwire_dns::{RecordInspector, UpstreamAddresses};
 use antiwire_lookup::{CertificateSearchResult, Registration};
-use antiwire_store::{
-    DeletionFence, DomainLookup, INFERRED_SUFFIX, SeenSubdomain, Store, StoreError,
-};
+use antiwire_store::{DeletionFence, DomainLookup, SeenSubdomain, SettingsFeed, Store, StoreError};
 use time::OffsetDateTime;
 
 use crate::context::ServiceContext;
 use crate::lookup_clients::{CertificateLog, LookupClients, RegistryClient};
-use crate::settings_feed::SettingsFeed;
 
 #[cfg(test)]
 mod tests;
@@ -111,7 +108,7 @@ impl DomainLookupService {
         domain: &str,
     ) -> Result<RegistrationLookup, antiwire_lookup::Error> {
         let fence = DeletionFence::now();
-        let record = self.registry.lookup(lookup_name(domain)).await?;
+        let record = self.registry.lookup(domain.trim()).await?;
         let fetched_at = OffsetDateTime::now_utc();
         if self.settings.current().save_domain_lookups {
             let store = Arc::clone(&self.store);
@@ -144,7 +141,7 @@ impl DomainLookupService {
         let settings = self.settings.current();
         Ok(self
             .records
-            .lookup_records(&settings, lookup_name(host), hint(domain_hint), address)
+            .lookup_records(&settings, host.trim(), hint(domain_hint), address)
             .await?)
     }
 
@@ -203,7 +200,7 @@ impl DomainLookupService {
         let settings = self.settings.current();
         Ok(self
             .records
-            .find_domain(&settings, lookup_name(host), hint(domain_hint))
+            .find_domain(&settings, host.trim(), hint(domain_hint))
             .await?)
     }
 }
@@ -228,16 +225,6 @@ pub(crate) fn registration_row(record: &Registration, fetched_at: OffsetDateTime
     }
 }
 
-/// The hostname to ask about: a stored domain may end in the
-/// inferred-domain marker, which is display text and not part of the name.
-pub(crate) fn lookup_name(domain: &str) -> &str {
-    let domain = domain.trim();
-    domain
-        .strip_suffix(INFERRED_SUFFIX)
-        .unwrap_or(domain)
-        .trim()
-}
-
 fn hint(domain_hint: &str) -> Option<&str> {
-    Some(lookup_name(domain_hint)).filter(|hint| !hint.is_empty())
+    Some(domain_hint.trim()).filter(|hint| !hint.is_empty())
 }

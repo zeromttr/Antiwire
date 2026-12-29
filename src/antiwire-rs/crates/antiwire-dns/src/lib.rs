@@ -53,8 +53,8 @@ pub use block::forget_cached_answers;
 pub use error::DnsError;
 pub(crate) use error::Result;
 pub use lifecycle::{
-    DnsDependencies, DnsInterceptorSlot, apply_dns_settings_change, attach_dns_hint_sink,
-    bootstrap_dns_interceptor, shutdown_dns_interceptor,
+    DnsDependencies, DnsInterceptorSlot, apply_dns_settings_change, bootstrap_dns_interceptor,
+    shutdown_dns_interceptor,
 };
 pub use new_domain::{NEW_DOMAIN_MAX_AGE_DAYS, RegistrationDates, is_supported_new_domain_max_age};
 pub use records::{RecordAnswer, RecordInspector, RecordLookup, RecordPurpose, RecordSet};

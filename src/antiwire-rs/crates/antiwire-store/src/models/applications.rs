@@ -1,14 +1,17 @@
 //! Applications and their totals.
 
+use antiwire_policy::AppKind;
 use time::OffsetDateTime;
 
-/// Known application executable on this host, identified by `app_path`.
+/// An owner connections are filed under: a program of this host, identified by `app_path`,
+/// or what `kind` says stands in its place.
 ///
 /// `app_name` is display metadata refreshed from the most recent sighting; a
 /// binary that adopts another application's name is a separate row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Application {
     pub id: i32,
+    pub kind: AppKind,
     pub app_path: String,
     pub app_name: String,
     pub signature_fingerprint: String,
@@ -30,13 +33,10 @@ pub struct ApplicationSighting {
     pub app_id: i32,
     /// A new application row was inserted for this executable path.
     pub is_new_application: bool,
-    /// An existing identity's stored location moved to a new path, typically a
-    /// version bump inside the same install family.
-    pub path_changed: bool,
-    /// Another row already carried this name from a different location, so the
-    /// new row is a move (or an impersonation) rather than a first sighting.
-    /// For an existing identity whose path moved, this is the previous
-    /// location of the same row.
+    /// For a new row, the location of another one that already carried this name, which
+    /// makes the new row a move (or an impersonation) rather than a first sighting. For
+    /// a known row whose program moved, typically by a version bump inside the same
+    /// install family, the location it had before.
     pub previous_path: Option<String>,
 }
 

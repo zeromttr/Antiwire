@@ -121,7 +121,8 @@ message SettingsRequest {
   string dns_protocol = 36; // "doh" or "doq"
 
   // ── SIEM sinks (file / syslog / webhook; independent under siem_enabled) ──
-  string wazuh_transport = 14;     // legacy diagnostic: "file" | "syslog"
+  reserved 14;                    // was wazuh_transport; the sink switches replaced it
+  reserved "wazuh_transport";
   string wazuh_file_path = 15;     // JSON event file the Wazuh agent tails (file sink)
   string wazuh_manager_host = 16;  // syslog host/IP
   uint32 wazuh_manager_port = 17;  // syslog port (default 514)
@@ -140,7 +141,8 @@ message SettingsRequest {
   bool hosts_blocklist_enabled = 24;
   string hosts_blocklist_selected_lists = 25;
   string hosts_blocklist_update_frequency = 26;
-  string hosts_blocklist_last_updated = 27;
+  reserved 27;                    // was hosts_blocklist_last_updated; the daemon records it
+  reserved "hosts_blocklist_last_updated";
   string hosts_blocklist_custom_urls = 28;
 
    bool notify_every_connection = 29;
@@ -243,7 +245,8 @@ message SettingsResponse {
   string dns_protocol = 36; // "doh" or "doq"
 
   // ── SIEM sinks ──
-  string wazuh_transport = 14;
+  reserved 14;                    // was wazuh_transport
+  reserved "wazuh_transport";
   string wazuh_file_path = 15;
   string wazuh_manager_host = 16;
   uint32 wazuh_manager_port = 17;
@@ -261,6 +264,7 @@ message SettingsResponse {
   bool hosts_blocklist_enabled = 24;
   string hosts_blocklist_selected_lists = 25;
   string hosts_blocklist_update_frequency = 26;
+  // When a list was last downloaded. Empty if none ever was.
   string hosts_blocklist_last_updated = 27;
   string hosts_blocklist_custom_urls = 28;
 
@@ -292,8 +296,10 @@ message SettingsResponse {
   reserved 43; // removed dns_edns_padding_enabled
   bool network_mapping_auto_enabled = 44;
   uint32 network_mapping_interval_minutes = 45;
-  string oui_database_last_updated = 46;
-  string geoip_database_last_updated = 47;
+  reserved 46;                    // was oui_database_last_updated; never set
+  reserved "oui_database_last_updated";
+  reserved 47;                    // was geoip_database_last_updated; nothing showed it
+  reserved "geoip_database_last_updated";
 
   string ai_decision_mode = 51;
   uint32 ai_confidence_advertising = 52;
@@ -436,6 +442,9 @@ message TrafficEvent {
   // closed. Close evidence wins over this flag.
   bool is_active = 19;
   TrafficEventKind kind = 20;
+  // `dst_domain` comes from DNS answers that do not say which process asked, so the
+  // connection may have gone to a different site.
+  bool dst_domain_inferred = 21;
 }
 
 message ExplainDomainBlockRequest {
@@ -647,7 +656,6 @@ message AdvancedAiDecisionRequest {
 
 message LookupDomainRequest {
   // Hostname as observed; the registry is asked for it, then its parents.
-  // A record's " (inferred)" marker is ignored.
   string domain = 1;
 }
 
@@ -719,7 +727,7 @@ message NameserverGlue {
 }
 
 message DnsRecordsRequest {
-  // Hostname as observed; a record's " (inferred)" marker is ignored.
+  // Hostname as observed.
   string host = 1;
   // Registered domain when known, e.g. from LookupDomain. When empty or not
   // a parent of host, the daemon uses the zone the upstream reports.
@@ -757,7 +765,7 @@ message DnsRecordsResponse {
 }
 
 message SeenSubdomainsRequest {
-  // Hostname as observed; a record's " (inferred)" marker is ignored.
+  // Hostname as observed.
   string host = 1;
   // Registered domain when known. When empty or not a parent of host, the
   // daemon uses the zone the DNS upstream reports.

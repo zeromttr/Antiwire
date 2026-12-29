@@ -1,8 +1,8 @@
 //! Service contexts over isolated stores.
-use crate::{context::ServiceContext, settings_feed::SettingsFeed};
+use crate::context::ServiceContext;
 use antiwire_events::{AlertPublisher, NotificationHub};
 use antiwire_platform::DataPaths;
-use antiwire_store::Store;
+use antiwire_store::{SettingsFeed, Store};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 

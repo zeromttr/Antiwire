@@ -21,6 +21,7 @@ mod alerts;
 mod applications;
 mod connection_logs;
 mod country_statistics;
+mod data_syncs;
 mod dns;
 mod dns_redirect;
 pub(crate) mod domain_decisions;
@@ -31,7 +32,7 @@ mod retention;
 mod settings;
 mod subdomains;
 
-pub(super) use connection_logs::ConnTriple;
+pub use data_syncs::SyncedData;
 pub use domain_decisions::{DeletionFence, OutcomeRevision, Resident, ResidentDecision};
 pub use subdomains::SeenSubdomain;
 

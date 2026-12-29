@@ -11,7 +11,8 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 use super::error::{Result, RuleServiceError};
 
 /// Owns the user's firewall rules: what is saved, what the policy engine
-/// evaluates, and what the native firewall enforces, kept in agreement.
+/// evaluates, and what the native firewall enforces, kept in agreement. Also
+/// keeps the firewall's `DoH` block as the settings ask.
 pub struct RuleService {
     pub(super) store: Arc<Store>,
     pub(super) engine: Arc<RwLock<RuleEngine>>,
@@ -162,14 +163,8 @@ impl RuleService {
 
 /// Proof that the caller holds the rule service's gate for a change.
 pub(super) struct ChangeGuard<'a> {
-    service: &'a RuleService,
+    pub(super) service: &'a RuleService,
     _gate: MutexGuard<'a, ()>,
-}
-
-impl<'a> ChangeGuard<'a> {
-    pub(super) fn service(&self) -> &'a RuleService {
-        self.service
-    }
 }
 
 impl Drop for ChangeGuard<'_> {

@@ -19,6 +19,7 @@ export interface ConnectionLogDto {
   applicationName: string;
   applicationPath: string;
   domain: string;
+  domainInferred: boolean;
   sourceIp: string;
   /** The local port the connection left from. 0 when the daemon did not record one. */
   sourcePort: number;
@@ -44,6 +45,7 @@ export function logToDto(l: TrafficEvent): ConnectionLogDto {
     applicationName: l.appName,
     applicationPath: l.appPath,
     domain: l.dstDomain,
+    domainInferred: l.dstDomainInferred,
     sourceIp: l.srcIp,
     sourcePort: l.srcPort,
     destinationIp: l.dstIp,
@@ -153,6 +155,7 @@ const CSV_HEADER = [
   'bytes_received',
   'timestamp',
   'country',
+  'domain_inferred',
 ];
 
 export function logsToCsv(logs: readonly ConnectionLogDto[]): string {
@@ -170,6 +173,7 @@ export function logsToCsv(logs: readonly ConnectionLogDto[]): string {
       String(log.bytesReceived),
       String(log.timestamp),
       neutralizeFormula(log.countryCode),
+      String(log.domainInferred),
     ]);
   }
   return rows.map((row) => row.map(csvField).join(',') + '\n').join('');

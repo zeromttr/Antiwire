@@ -90,6 +90,7 @@ export function normalizeConnectionLog(
     applicationName: String(d.applicationName ?? d.application_name ?? ''),
     applicationPath: String(d.applicationPath ?? d.application_path ?? ''),
     domain: String(d.domain ?? ''),
+    domainInferred: (d.domainInferred ?? d.domain_inferred ?? false) === true,
     sourceIp: String(d.sourceIp ?? d.source_ip ?? ''),
     sourcePort: Number(d.sourcePort ?? d.source_port ?? 0),
     destinationIp: String(d.destinationIp ?? d.destination_ip ?? ''),

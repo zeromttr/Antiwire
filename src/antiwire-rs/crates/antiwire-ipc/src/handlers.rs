@@ -123,7 +123,7 @@ delegate_rpcs! {
     async fn search_certificates(CertificateSearchRequest) -> Result<CertificateSearchResponse>;
 
     // Settings
-    fn get_settings(Empty) -> SettingsResponse;
+    async fn get_settings(Empty) -> Result<SettingsResponse>;
     async fn update_settings(SettingsRequest) -> Result<UpdateSettingsResponse>;
     async fn sync_hosts_blocklist(Empty) -> ActionResponse;
     async fn refresh_geo_database(Empty) -> ActionResponse;

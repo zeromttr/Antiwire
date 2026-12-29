@@ -9,7 +9,6 @@ import {
   safeWebUrl,
   isExpired,
   isHoldStatus,
-  isInferredDomain,
   isNewlyRegistered,
   lookupHostname,
   normalizeDomainLookup,
@@ -201,12 +200,6 @@ describe('registration extras', () => {
 describe('lookupHostname', () => {
   test('normalizes a hostname', () => {
     expect(lookupHostname(' WWW.Example.COM. ')).toBe('www.example.com');
-  });
-
-  test('drops the inferred marker the daemon appends', () => {
-    expect(lookupHostname('cdn.example.com (inferred)')).toBe('cdn.example.com');
-    expect(isInferredDomain('cdn.example.com (inferred)')).toBe(true);
-    expect(isInferredDomain('cdn.example.com')).toBe(false);
   });
 
   test('drops leading labels a hostname cannot carry', () => {

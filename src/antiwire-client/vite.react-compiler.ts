@@ -15,7 +15,7 @@ export interface CompiledModule {
 /**
  * Runs Bun's React Compiler over one module and returns it as JavaScript, with its
  * imports as written. The compiler memoizes components and hook values, so re-renders
- * driven by the once-a-second daemon store stay narrow without hand-written
+ * driven by the once-a-second traffic store stay narrow without hand-written
  * memo/useMemo/useCallback.
  *
  * Bun has the compiler in its bundler only (`Bun.build`), not in a single-file transform,

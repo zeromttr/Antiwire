@@ -3,9 +3,11 @@
 #![cfg(target_os = "linux")]
 
 use netmetrics::{
-    ByteDelta, Collector, CollectorBuilder, DegradeReason, FlowEvent, FlowKey, LocalEndpoint,
-    Protocol, endpoint_owner,
+    ByteDelta, Collector, CollectorBuilder, DegradeReason, FlowEvent, FlowKey, Protocol,
 };
+use netmetrics_core::LocalEndpoint;
+use netmetrics_core::endpoint_owner::{endpoint_owner_at, endpoint_owners_available};
+use netmetrics_core::test_support::{names_owner, owner_told};
 use socket2::SockRef;
 use std::collections::BTreeSet;
 use std::fs;
@@ -129,9 +131,9 @@ fn elevated_ebpf_observes_successful_tcp_send() {
 /// waits for its eBPF source, which is ready once it publishes endpoint ownership.
 fn start_ebpf(builder: CollectorBuilder) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
     let (collector, events) = start(builder.dns_hints(false));
-    wait_until(WAIT, endpoint_owner::available);
+    wait_until(WAIT, endpoint_owners_available);
     assert!(
-        endpoint_owner::available(),
+        endpoint_owners_available(),
         "the eBPF source did not start: {:#?}",
         events.lock().expect("events")
     );
@@ -187,7 +189,7 @@ fn reported_keys(events: &[FlowEvent], connection: FlowKey) -> BTreeSet<FlowKey>
     events
         .iter()
         .filter_map(|event| match event {
-            FlowEvent::Opened(key, _) | FlowEvent::Bytes(key, _) | FlowEvent::Closed(key, _) => {
+            FlowEvent::Opened(key, _) | FlowEvent::Bytes(key, _) | FlowEvent::Closed(key) => {
                 Some(*key)
             }
             _ => None,
@@ -217,18 +219,18 @@ fn bytes_reported(events: &[FlowEvent], wanted: FlowKey) -> ByteDelta {
 /// names the client's owner when it had `written` its payload, and has caught up with now.
 /// The client has closed by now, which ends its claim once the source reads the close.
 fn assert_owner_recorded(connection: FlowKey, written: Instant) {
-    use endpoint_owner::EndpointOwner::{NotFound, Resolved};
+    use netmetrics_core::EndpointOwner::{NotFound, Resolved};
     let client = LocalEndpoint {
         address: connection.local_addr,
         port: connection.local_port,
     };
     let owner = Resolved(std::process::id());
     assert_eq!(
-        endpoint_owner::owner_at(Protocol::Tcp, client, written, WAIT),
+        endpoint_owner_at(Protocol::Tcp, client, written, WAIT),
         owner,
         "the endpoint history does not name this process for {client:?}"
     );
-    let now = endpoint_owner::owner_at(Protocol::Tcp, client, Instant::now(), WAIT);
+    let now = endpoint_owner_at(Protocol::Tcp, client, Instant::now(), WAIT);
     assert!(
         [owner, NotFound].contains(&now),
         "the endpoint history did not catch up for {client:?}: {now:?}"
@@ -262,9 +264,7 @@ fn elevated_a_dual_stack_connection_is_one_ipv4_flow_per_end() {
     let pid = std::process::id();
     for end in [connection, accepted] {
         assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, FlowEvent::Opened(key, meta) if *key == end && meta.owner.pid() == Some(pid))),
+            names_owner(&events, end, pid),
             "{end:?} was not attributed to this process: {events:#?}"
         );
     }
@@ -607,14 +607,13 @@ fn finished_connection() -> FlowKey {
     }
 }
 
-/// The owners `events` report opening `wanted` with, one per open.
+/// The processes `events` name as the owner of `wanted`, one for each time they do.
 fn opened_by(events: &[FlowEvent], wanted: FlowKey) -> Vec<u32> {
     events
         .iter()
-        .filter_map(|event| match event {
-            FlowEvent::Opened(key, meta) if *key == wanted => meta.owner.pid(),
-            _ => None,
-        })
+        .filter_map(owner_told)
+        .filter(|(key, _)| *key == wanted)
+        .filter_map(|(_, owner)| owner.pid())
         .collect()
 }
 
@@ -706,7 +705,7 @@ fn close_positions(events: &[FlowEvent], key: FlowKey) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(position, event)| {
-            matches!(event, FlowEvent::Closed(closed, _) if *closed == key).then_some(position)
+            matches!(event, FlowEvent::Closed(closed) if *closed == key).then_some(position)
         })
         .collect()
 }
@@ -767,7 +766,7 @@ fn assert_procfs_fallback(events: &[FlowEvent]) {
         "eBPF has not started, so nothing was restored: {events:#?}"
     );
     assert!(
-        !endpoint_owner::available(),
+        !endpoint_owners_available(),
         "endpoint owners must be unavailable while the collector polls procfs"
     );
 }
@@ -814,11 +813,7 @@ fn elevated_ebpf_that_cannot_start_falls_back_and_takes_over() {
         sharer: 0,
     };
     let pid = std::process::id();
-    let listed_by_procfs = |events: &[FlowEvent]| {
-        events.iter().any(|event| {
-            matches!(event, FlowEvent::Opened(key, meta) if *key == listed && meta.owner.pid() == Some(pid))
-        })
-    };
+    let listed_by_procfs = |events: &[FlowEvent]| names_owner(events, listed, pid);
     wait_until(WAIT, || listed_by_procfs(&events.lock().expect("events")));
     {
         let events = events.lock().expect("events");
@@ -836,14 +831,14 @@ fn elevated_ebpf_that_cannot_start_falls_back_and_takes_over() {
             .any(|event| matches!(event, FlowEvent::Restored { source } if source == "procfs"))
     };
     wait_until(RETRY_WAIT, || {
-        restored(&events.lock().expect("events")) && endpoint_owner::available()
+        restored(&events.lock().expect("events")) && endpoint_owners_available()
     });
     assert!(
         restored(&events.lock().expect("events")),
         "eBPF did not start within {RETRY_WAIT:?} of the object being installed"
     );
     assert!(
-        endpoint_owner::available(),
+        endpoint_owners_available(),
         "endpoint owners must be available once eBPF runs"
     );
 

@@ -794,6 +794,7 @@
   "records_lookup_failed": "Iskanje se ni končalo: {message}",
   "records_lookup_invalid_domain": "Ta zapis ne vsebuje domene, ki bi jo bilo mogoče poiskati.",
   "records_lookup_not_public": "{domain} ni javno ime domene, zato ga ne vodi noben register.",
+  "records_domain_inferred": "{domain} (sklepano)",
   "records_lookup_inferred": "To ime je bilo izpeljano iz prometa DNS in ne videno v zahtevi, zato je povezava morda šla na drugo spletno mesto.",
   "records_lookup_group_domain": "Domena",
   "records_lookup_group_dns": "DNS",

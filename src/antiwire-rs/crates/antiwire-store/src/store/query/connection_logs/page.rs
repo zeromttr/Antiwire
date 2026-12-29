@@ -6,9 +6,8 @@ use rusqlite::{params_from_iter, types::Value};
 
 use super::filter::{blocked_clause, build_log_where_clause};
 use crate::error::Result;
-use crate::models::{
-    ConnectionLog, ConnectionLogPage, ConnectionLogQuery, from_unix_nanos, to_unix_nanos,
-};
+use crate::models::{ConnectionLog, ConnectionLogPage, ConnectionLogQuery, from_unix_nanos};
+use crate::remote_name::RemoteName;
 use crate::store::{Store, get_unix_nanos};
 
 impl Store {
@@ -29,7 +28,7 @@ impl Store {
              )
              SELECT id, timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port,
                     dst_domain, bytes_sent, bytes_received, action_taken, last_seen, country_code, isp,
-                    blocklist_names, conn_id, conn_pid, closed_at, app_path
+                    blocklist_names, closed_at, app_path, dst_domain_inferred
              FROM connection_logs
              WHERE id IN (SELECT id FROM page)
              ORDER BY {order_clause}"
@@ -48,23 +47,21 @@ impl Store {
             Ok((counts, logs))
         })?;
 
-        // Overlay session liveness: a row is active only when it is unclosed,
-        // carries a real triple, and that triple saw a non-close write in this
-        // process lifetime. Closed rows are never active even while their
-        // triple lingers for a reopened successor; legacy `conn_id == 0` rows
-        // never match and stay inactive.
-        let active = self.active_conns.lock();
         for log in &mut logs {
-            log.is_active = log.closed_at.is_none()
-                && active.contains(&(log.conn_id, log.conn_pid, to_unix_nanos(log.timestamp)));
+            log.is_active = log.closed_at.is_none() && self.follows_connection(log.id);
         }
-        drop(active);
 
         Ok(ConnectionLogPage {
             logs,
             total_count: u64::try_from(total_count).unwrap_or(u64::MAX),
             blocked_count: u64::try_from(blocked_count).unwrap_or(u64::MAX),
         })
+    }
+
+    /// Whether the connection of row `id`, which has no close, is one this run of the
+    /// daemon follows. An unclosed row of an earlier run proves nothing.
+    fn follows_connection(&self, id: i32) -> bool {
+        i64::from(id) >= self.connection_rows.first
     }
 }
 
@@ -177,14 +174,27 @@ pub(super) fn build_log_order_clause(query: &ConnectionLogQuery) -> String {
     format!("{order_expr} {direction}, id {direction}")
 }
 
+/// Reads a `dst_domain` column and its `dst_domain_inferred`.
+fn remote_name(
+    row: &rusqlite::Row<'_>,
+    name: usize,
+    inferred: usize,
+) -> rusqlite::Result<RemoteName> {
+    Ok(RemoteName::new(
+        row.get::<_, String>(name)?,
+        row.get(inferred)?,
+    ))
+}
+
 row_mapper!(map_connection_log(row) -> ConnectionLog {
     is_active: (false),
     id: 0,
     timestamp: (get_unix_nanos(row, 1)?),
-    app_id: 2, protocol: 3, src_ip: 4, src_port: 5, dst_ip: 6, dst_port: 7, dst_domain: 8,
+    app_id: 2, protocol: 3, src_ip: 4, src_port: 5, dst_ip: 6, dst_port: 7,
+    dst_domain: (remote_name(row, 8, 18)?),
     bytes_sent: 9, bytes_received: 10, action_taken: 11,
     last_seen: (get_unix_nanos(row, 12)?),
-    country_code: 13, isp: 14, blocklist_names: 15, conn_id: 16, conn_pid: 17,
-    closed_at: (row.get::<_, Option<i64>>(18)?.map(from_unix_nanos)),
-    app_path: 19,
+    country_code: 13, isp: 14, blocklist_names: 15,
+    closed_at: (row.get::<_, Option<i64>>(16)?.map(from_unix_nanos)),
+    app_path: 17,
 });

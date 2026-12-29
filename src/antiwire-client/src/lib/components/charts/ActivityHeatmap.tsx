@@ -21,7 +21,6 @@ import {
   ACTIVITY_INTERVAL_SECONDS,
   ACTIVITY_INTERVALS,
   buildActivityHeatmapRows,
-  buildActivityHeatmapRowsForWeek,
   cellBackground,
   formatActivityWeekLabel,
   isInactiveCell,
@@ -39,8 +38,8 @@ import styles from './ActivityHeatmap.module.css';
 
 interface Props {
   buckets?: ActivityBucket[];
-  /** Monday 00:00 (local) unix seconds; when set, the heatmap pages by week. */
-  weekStartSec?: number | null;
+  /** Monday 00:00 (local) of the week shown, in unix seconds. */
+  weekStartSec: number;
   loading?: boolean;
   canGoPrev?: boolean;
   canGoNext?: boolean;
@@ -158,7 +157,7 @@ function openBucket(cell: ActivityHeatmapCell) {
 
 export const ActivityHeatmap = memo(function ActivityHeatmap({
   buckets = NO_BUCKETS,
-  weekStartSec = null,
+  weekStartSec,
   loading = false,
   canGoPrev = false,
   canGoNext = false,
@@ -184,21 +183,17 @@ export const ActivityHeatmap = memo(function ActivityHeatmap({
 
   const showPager = onPrev !== undefined || onNext !== undefined;
   const showDatePicker = showPager && onSelectDate !== undefined;
-  const weekLabel = weekStartSec != null ? formatActivityWeekLabel(weekStartSec) : '';
   // The week label itself is the picker trigger: it shows the viewed week's
   // range as a selectable button that opens the shared date picker, while
   // `value` (the week's Monday) drives the calendar. Picking any day jumps
   // to its week.
-  const pickerDateKey =
-    weekStartSec != null ? toDateKey(new Date(weekStartSec * 1000)) : toDateKey(new Date());
-  const pickerLabel = weekLabel ? `${weekLabel}${loading ? ' · …' : ''}` : undefined;
+  const pickerDateKey = toDateKey(new Date(weekStartSec * 1000));
+  const weekLabel = formatActivityWeekLabel(weekStartSec);
+  const pickerLabel = `${weekLabel}${loading ? ' · …' : ''}`;
   const { rows, builtAt } = useMemo(() => {
     const at = Date.now();
     return {
-      rows:
-        weekStartSec != null
-          ? buildActivityHeatmapRowsForWeek(buckets, weekStartSec * 1000, at, intervalSec)
-          : buildActivityHeatmapRows(buckets, at, intervalSec),
+      rows: buildActivityHeatmapRows(buckets, weekStartSec * 1000, at, intervalSec),
       builtAt: at,
     };
   }, [buckets, weekStartSec, intervalSec]);

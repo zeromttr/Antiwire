@@ -14,6 +14,7 @@ function log(overrides: Partial<ConnectionLog> = {}): ConnectionLog {
     applicationName: 'Chrome',
     applicationPath: 'C:\\Program Files\\Google\\Chrome\\chrome.exe',
     domain: 'ads.example.com',
+    domainInferred: false,
     sourceIp: '192.168.1.10',
     sourcePort: 0,
     destinationIp: '93.184.216.34',

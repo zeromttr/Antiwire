@@ -30,12 +30,9 @@ export function createFixtures(now: number) {
       id: i + 1,
       applicationName: apps[app],
       applicationPath: `C:\\Preview\\${apps[app]}\\app.exe`,
-      // Every fourth Safari row carries the daemon's inferred-domain marker.
-      domain: blocked
-        ? 'telemetry.example.net'
-        : app === 0 && i % 4 === 0
-          ? `${domains[app]} (inferred)`
-          : domains[app],
+      domain: blocked ? 'telemetry.example.net' : domains[app],
+      // Every fourth Safari row has a name that is only inferred.
+      domainInferred: !blocked && app === 0 && i % 4 === 0,
       sourceIp: '192.0.2.10',
       sourcePort: 49152 + i,
       destinationIp: `198.51.100.${app + 20}`,
@@ -162,7 +159,6 @@ export function createFixtures(now: number) {
     dohCustomUrl: '',
     dnsResolverEnabled: true,
     dnsProtocol: 'doh',
-    wazuhTransport: 'file',
     wazuhFilePath: '',
     wazuhManagerHost: '',
     wazuhManagerPort: 514,

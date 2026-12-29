@@ -1,11 +1,14 @@
 //! Tests of [`Store`] through its own methods, one file per area.
 
+use std::sync::atomic::Ordering;
+
 use antiwire_secrets::SecretBytes;
 use tempfile::NamedTempFile;
 use time::macros::datetime;
 
 use super::*;
-use crate::models::NewConnectionLog;
+use crate::RemoteName;
+use crate::models::{ConnectionLog, ConnectionLogQuery, NewConnectionLog};
 
 mod alerts;
 mod applications;
@@ -39,29 +42,23 @@ fn temp_store() -> (NamedTempFile, Store) {
     (file, store)
 }
 
-/// A store as a build that knew only `migrations` left it.
-fn store_with_migrations(migrations: &[(i64, &str)]) -> (NamedTempFile, Store) {
+/// A row no other log of this test run has.
+fn next_row() -> i64 {
+    static NEXT: AtomicI64 = AtomicI64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A store as the build whose newest migration was `version` left it.
+fn store_at_schema(version: i64) -> (NamedTempFile, Store) {
     let file = NamedTempFile::with_suffix(".libsql").expect("temp file");
-    let db = crate::db::Db::open_local(file.path()).expect("open db");
-    let store = Store::from_database(file.path(), db, None);
-    store
-        .db
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY NOT NULL,
-                applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-            );",
-        )
-        .expect("migration ledger");
-    store
-        .apply_new_migrations(migrations)
-        .expect("apply migrations");
+    let store = Store::create_at_schema(file.path(), version).expect("older database");
     (file, store)
 }
 
+/// A log of a connection of its own. A copy of it is of the same connection.
 fn test_log(base: OffsetDateTime) -> NewConnectionLog {
     NewConnectionLog {
-        replace_domain: false,
+        id: next_row(),
         updates: 1,
         timestamp: base,
         app_id: 1,
@@ -71,7 +68,7 @@ fn test_log(base: OffsetDateTime) -> NewConnectionLog {
         src_port: 12345,
         dst_ip: "93.184.216.34".to_owned(),
         dst_port: 443,
-        dst_domain: "example.com".to_owned(),
+        dst_domain: RemoteName::confirmed("example.com"),
         bytes_sent: 1024,
         bytes_received: 4096,
         action_taken: "ALLOWED".to_owned(),
@@ -79,29 +76,28 @@ fn test_log(base: OffsetDateTime) -> NewConnectionLog {
         country_code: String::new(),
         isp: String::new(),
         blocklist_names: String::new(),
-        conn_id: 0,
-        conn_pid: 0,
         is_close: false,
     }
 }
 
-fn close_test_log(base: OffsetDateTime) -> NewConnectionLog {
-    NewConnectionLog {
-        conn_id: 11,
-        conn_pid: 7100,
-        ..test_log(base)
-    }
+/// The row of `log`'s connection.
+fn row_of(store: &Store, log: &NewConnectionLog) -> ConnectionLog {
+    let page = store
+        .query_connection_logs(&ConnectionLogQuery::default())
+        .expect("query");
+    let mut logs = page.logs.into_iter();
+    logs.find(|row| i64::from(row.id) == log.id).expect("row")
 }
 
 fn sample_log(index: usize) -> NewConnectionLog {
     NewConnectionLog {
-        // Stable identity triples across batches: re-running the same
-        // batch must accumulate onto the same rows.
-        conn_id: i64::try_from(index % 250).unwrap_or(0) + 1,
+        // The same rows for the same indexes: re-running a batch must accumulate
+        // onto them.
+        id: i64::try_from(index % 250).unwrap_or(0) + 1,
         src_ip: "10.0.0.2".to_owned(),
         src_port: 40_000,
         dst_ip: format!("203.0.113.{}", index % 250),
-        dst_domain: String::new(),
+        dst_domain: RemoteName::default(),
         bytes_sent: 10,
         bytes_received: 20,
         last_seen: datetime!(2026-01-01 00:00:01 UTC),

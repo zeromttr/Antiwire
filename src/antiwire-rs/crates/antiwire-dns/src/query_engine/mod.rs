@@ -13,8 +13,6 @@ mod ai;
 mod filter;
 mod gates;
 mod hints;
-#[cfg(all(test, windows, feature = "bench-internals"))]
-pub(crate) use hints::HINT_QUEUE_CAPACITY;
 mod local;
 mod miss;
 mod new_domain;
@@ -35,7 +33,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::ai::AiCoordinator;
 use crate::ai::settings::AiRuntimeConfig;
-use crate::block::{BlockResponseMode, BlockSignalLogger, DnsBlockSink};
+use crate::block::{BlockResponseMode, BlockSignalLogger, DnsBlockSink, DnsHintSink};
 use crate::new_domain::{NewDomainGuard, RegistrationDates};
 use crate::provider_block::ProviderFilter;
 use crate::response_cache::ResponseCache;
@@ -77,8 +75,7 @@ pub(crate) struct QueryEngine<P> {
     #[cfg(test)]
     provider_filter: RwLock<ProviderFilter>,
     block_signals: Arc<BlockSignalLogger>,
-    /// Doubly wrapped: arc-swap holds only sized values.
-    hint_sink: ArcSwapOption<Arc<dyn crate::DnsHintSink>>,
+    hint_sink: Option<Arc<dyn DnsHintSink>>,
     /// Finishes hint attribution off the reply path; see `note_client_hint`.
     owner_worker: crate::bounded_worker::BoundedWorker<hints::HintJob>,
     prefetch_tasks: TaskTracker,
@@ -94,6 +91,8 @@ pub(crate) struct QueryEngine<P> {
 pub(crate) struct EngineServices {
     /// Receives every blocked query.
     pub(crate) block_sink: Option<Arc<dyn DnsBlockSink>>,
+    /// Receives every answer served, to name connections by.
+    pub(crate) hint_sink: Option<Arc<dyn DnsHintSink>>,
     /// Needed to block newly registered domains.
     pub(crate) registration_dates: Option<RegistrationDates>,
     pub(crate) upstream_addresses: UpstreamAddresses,
@@ -109,6 +108,7 @@ where
     pub(crate) fn try_new(policy: P, config: &DnsConfig, services: EngineServices) -> Result<Self> {
         let EngineServices {
             block_sink,
+            hint_sink,
             registration_dates,
             upstream_addresses,
         } = services;
@@ -144,7 +144,7 @@ where
             provider_filter: RwLock::new(ProviderFilter::for_endpoints(&config.upstreams)),
             block_signals: Arc::new(BlockSignalLogger::new(block_sink)),
             fail_fast_replies: FailFastBudget::new(),
-            hint_sink: ArcSwapOption::empty(),
+            hint_sink,
             owner_worker: hints::HintJob::worker(),
             prefetch_tasks: TaskTracker::new(),
             prefetch_cancel: CancellationToken::new(),
@@ -198,10 +198,6 @@ where
     #[cfg(any(test, feature = "bench-internals"))]
     pub(crate) fn response_cache(&self) -> &Arc<ResponseCache> {
         &self.response_cache
-    }
-
-    pub(crate) fn set_hint_sink(&self, sink: Arc<dyn crate::DnsHintSink>) {
-        self.hint_sink.store(Some(Arc::new(sink)));
     }
 
     /// Attaches the shared AI coordinator (built from store settings).

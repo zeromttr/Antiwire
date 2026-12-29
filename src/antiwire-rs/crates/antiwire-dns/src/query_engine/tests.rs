@@ -72,6 +72,7 @@ use hickory_proto::op::{Edns, Message, ResponseCode};
 use hickory_proto::op::{MessageType, OpCode, Query};
 use hickory_proto::rr::{DNSClass, Record, RecordType};
 use hickory_proto::rr::{Name, rdata::opt::EdnsOption};
+use netmetrics::Ownership;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -347,29 +348,43 @@ fn cache_key_domain_is_normalized() {
 }
 
 fn spy_engine() -> QueryEngine<AllowAll> {
-    QueryEngine::new(
-        AllowAll,
-        DnsConfig {
-            upstreams: vec!["127.0.0.1:1".to_owned()],
-            ..DnsConfig::default()
-        },
-    )
+    spy_engine_with(EngineServices::default())
 }
 
-/// Hints as `(pid, query, ttl_ms)`, and separately when each was answered.
+fn spy_engine_with(services: EngineServices) -> QueryEngine<AllowAll> {
+    let config = DnsConfig {
+        upstreams: vec!["127.0.0.1:1".to_owned()],
+        ..DnsConfig::default()
+    };
+    QueryEngine::try_new(AllowAll, &config, services).expect("query engine")
+}
+
+/// Hints as `(client, query, ttl_ms)`, and separately when each was answered.
 #[derive(Default)]
-struct RecordingHints(Mutex<Vec<(u32, String, u64)>>, Mutex<Vec<Instant>>);
+struct RecordingHints(Mutex<Vec<(Ownership, String, u64)>>, Mutex<Vec<Instant>>);
+
+impl RecordingHints {
+    /// A [`spy_engine`], and what it hands over.
+    fn of_an_engine() -> (QueryEngine<AllowAll>, Arc<Self>) {
+        let hints = Arc::new(Self::default());
+        let engine = spy_engine_with(EngineServices {
+            hint_sink: Some(Arc::clone(&hints) as Arc<dyn crate::DnsHintSink>),
+            ..EngineServices::default()
+        });
+        (engine, hints)
+    }
+}
 
 impl crate::DnsHintSink for RecordingHints {
     fn record_hint(
         &self,
-        pid: u32,
+        client: Ownership,
         query: &str,
         _answers: &[std::net::IpAddr],
         ttl_ms: u64,
         answered_at: Instant,
     ) {
-        self.0.lock().push((pid, query.to_owned(), ttl_ms));
+        self.0.lock().push((client, query.to_owned(), ttl_ms));
         self.1.lock().push(answered_at);
     }
 
@@ -398,9 +413,7 @@ fn hint_answer(address: std::net::Ipv4Addr, ttl: u32) -> Message {
 
 #[test]
 fn cached_hint_uses_the_ttl_sent_to_the_client() {
-    let engine = spy_engine();
-    let hints = Arc::new(RecordingHints::default());
-    engine.set_hint_sink(hints.clone());
+    let (engine, hints) = RecordingHints::of_an_engine();
     let message = hint_answer(std::net::Ipv4Addr::new(192, 0, 2, 1), 60);
     let mut answer = ResponseCache::entry_from_message(&message, false).expect("entry");
     answer.cached_at = Instant::now().checked_sub(Duration::from_secs(59)).unwrap();
@@ -415,7 +428,10 @@ fn cached_hint_uses_the_ttl_sent_to_the_client() {
     let after = Instant::now();
     engine.owner_worker.settle();
 
-    assert_eq!(&*hints.0.lock(), &[(0, "hint.example".to_owned(), 1_000)]);
+    assert_eq!(
+        &*hints.0.lock(),
+        &[(Ownership::NotFound, "hint.example".to_owned(), 1_000)]
+    );
     let answered_at = hints.1.lock()[0];
     assert!(
         (before..=after).contains(&answered_at),
@@ -478,9 +494,7 @@ fn a_served_answer_is_one_snapshot_on_either_side_of_each_boundary() {
 /// or more. That must not run on the thread serving the answer.
 #[test]
 fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
-    let engine = spy_engine();
-    let hints = Arc::new(RecordingHints::default());
-    engine.set_hint_sink(hints.clone());
+    let (engine, hints) = RecordingHints::of_an_engine();
     let message = hint_answer(std::net::Ipv4Addr::new(192, 0, 2, 1), 60);
     let answer = ResponseCache::entry_from_message(&message, false).expect("entry");
     let served = answer.clone().serve_at(answer.cached_at);
@@ -513,7 +527,7 @@ fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
     serve("full.example");
     assert_eq!(
         &*hints.0.lock(),
-        &[(0, "full.example".to_owned(), 60_000)],
+        &[(Ownership::NotFound, "full.example".to_owned(), 60_000)],
         "a full queue records the hint at once, without an owner"
     );
 
@@ -532,12 +546,10 @@ fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
 
 #[test]
 fn cached_provider_block_does_not_create_a_hint() {
-    let engine = spy_engine();
+    let (engine, hints) = RecordingHints::of_an_engine();
     engine.set_upstream_endpoints_for_test(vec![
         "https://security.cloudflare-dns.com/dns-query".to_owned(),
     ]);
-    let hints = Arc::new(RecordingHints::default());
-    engine.set_hint_sink(hints.clone());
     let message = hint_answer(std::net::Ipv4Addr::UNSPECIFIED, 60);
     let request = a_query(1, "hint.example.");
     let answer = crate::upstream::UpstreamAnswer {
@@ -562,9 +574,7 @@ fn cached_provider_block_does_not_create_a_hint() {
 
 #[tokio::test]
 async fn async_miss_credits_the_client_when_another_request_filled_the_cache() {
-    let engine = spy_engine();
-    let hints = Arc::new(RecordingHints::default());
-    engine.set_hint_sink(hints.clone());
+    let (engine, hints) = RecordingHints::of_an_engine();
     let message = hint_answer(std::net::Ipv4Addr::new(192, 0, 2, 1), 60);
     let mut request = Message::new(1, MessageType::Query, OpCode::Query);
     request.add_query(message.queries[0].clone());
@@ -723,34 +733,14 @@ async fn expired_query_deadline_records_a_timeout() {
 mod ai_gate {
     use super::*;
     use crate::ai::classifier::test_helpers::{MockClassifier, assessment_for};
-    use crate::ai::decision::{AiCategorySetting, AiDecisionMode, AiEvaluation, CategoryScores};
+    use crate::ai::decision::{AiDecisionMode, AiEvaluation, CategoryScores};
     use crate::ai::{AiCoordinator, AiPolicySnapshot};
 
     fn proactive_block_policy() -> AiPolicySnapshot {
-        let mk = |id: &'static str, block: bool| AiCategorySetting {
-            id,
-            enabled: true,
-            threshold_percent: 80,
-            block,
-        };
-        AiPolicySnapshot {
-            enabled: true,
-            mode: AiDecisionMode::Proactive,
-            categories: [
-                mk("advertising", false),
-                mk("tracking", false),
-                mk("telemetry", false),
-                mk("analytics", false),
-                mk("malicious", true),
-                mk("security_fraud", false),
-                mk("cryptomining", false),
-                mk("tunnel", false),
-            ],
-            generation: 1,
-        }
+        policy_with(AiDecisionMode::Proactive, true)
     }
 
-    use crate::test_support::memory_store as test_store;
+    use crate::test_support::{memory_store as test_store, policy_with};
 
     fn query_for(name: &str) -> Message {
         crate::test_support::a_query(7, name)
@@ -875,7 +865,7 @@ mod ai_gate {
             _domain: &str,
             _ownership: netmetrics::Ownership,
             blocklist_names: &[String],
-            _blocked_at: netmetrics_core::Timestamp,
+            _blocked_at: netmetrics::Timestamp,
         ) {
             *self.names.lock().expect("names") = blocklist_names.to_vec();
         }
@@ -1123,28 +1113,7 @@ mod ai_gate {
 
     #[tokio::test]
     async fn retroactive_post_response_saves_without_delaying_answer() {
-        use crate::ai::decision::AiDecisionMode as Mode;
-        let mk = |id: &'static str| AiCategorySetting {
-            id,
-            enabled: true,
-            threshold_percent: 80,
-            block: false,
-        };
-        let policy = AiPolicySnapshot {
-            enabled: true,
-            mode: Mode::Retroactive,
-            categories: [
-                mk("advertising"),
-                mk("tracking"),
-                mk("telemetry"),
-                mk("analytics"),
-                mk("malicious"),
-                mk("security_fraud"),
-                mk("cryptomining"),
-                mk("tunnel"),
-            ],
-            generation: 1,
-        };
+        let policy = policy_with(AiDecisionMode::Retroactive, false);
         let store = test_store();
         let assessment = assessment_for("retro.example", 0.95);
         let classifier = MockClassifier::with_assessment("retro.example", assessment);
@@ -1416,7 +1385,7 @@ mod new_domain_gate {
             _domain: &str,
             _ownership: netmetrics::Ownership,
             blocklist_names: &[String],
-            _blocked_at: netmetrics_core::Timestamp,
+            _blocked_at: netmetrics::Timestamp,
         ) {
             *self.names.lock().expect("names") = blocklist_names.to_vec();
         }

@@ -1,240 +1,109 @@
-//! The writer thread: batching blocked queries, retrying failed writes,
-//! settling what is left at shutdown, and announcing each saved block.
+//! The thread that decides who asked for each blocked query, hands its row over and
+//! announces it.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Instant;
 
 use antiwire_events::{Alert, AlertKind, Severity};
-use antiwire_store::DnsBlock;
+use antiwire_policy::AppIdentity;
+use antiwire_store::NewConnectionLog;
 use antiwire_tuning::{DNS_BLOCK_DEDUP_WINDOW, RECENT_DNS_BLOCKS_CAP};
+use netmetrics::{Asker, Owner, UnknownCause};
 use time::OffsetDateTime;
 use tracing::warn;
 
-use super::attribution::{
-    attributed_owner_pid, attributed_requesting_pid, correlate_block, sent_its_own_query,
-};
 use super::{
-    DnsBlockKey, DnsBlockWorker, DnsWriteBatch, PendingBlock, PreparedBlock, ReceiveResult,
-    RecentLru, RetryState, SHUTDOWN_WRITE_RETRY_ATTEMPTS, ShutdownState, WORKER_STOP_POLL,
-    WRITE_BATCH_SIZE, WRITE_QUEUE_CAPACITY, WRITE_RETRY_BACKOFF, is_daemon_executable,
+    BLOCK_QUEUE_CAPACITY, DnsBlockKey, DnsBlockWorker, PendingBlock, RecentLru,
+    is_daemon_executable,
 };
-use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult};
-use crate::system_services::ResolverHost;
+use crate::history::{FlowStore, RowChange};
 use crate::timestamps::{from_unix_ms, unix_secs};
 
 impl DnsBlockWorker {
-    pub(super) fn run(self, rx: &mpsc::Receiver<PendingBlock>, stop: &AtomicBool) {
+    /// Records the blocks that come until the recorder closes the queue, then those left.
+    pub(super) fn run(&self, blocks: &mpsc::Receiver<PendingBlock>) {
         let mut recent = RecentLru::new(RECENT_DNS_BLOCKS_CAP);
-        let mut pending: VecDeque<(Instant, PendingBlock)> =
-            VecDeque::with_capacity(WRITE_QUEUE_CAPACITY);
-
-        let mut batch = DnsWriteBatch::with_capacity(WRITE_BATCH_SIZE);
-        let mut retry = RetryState::default();
-        let mut shutdown = ShutdownState::default();
-        'worker: loop {
-            if !self.retry_batch(&mut batch, &mut retry, stop, &mut shutdown) {
-                continue 'worker;
-            }
-
-            if stop.load(Ordering::Acquire) || shutdown.connection_logs_failed {
-                break 'worker;
-            }
-
-            if self.persist_ready_pending(&mut pending, &mut recent, &mut batch, &mut retry) {
-                continue 'worker;
-            }
-
-            if batch.len() >= WRITE_BATCH_SIZE
-                && !self.flush_batch_with_retry(&mut batch, &mut retry)
-            {
-                continue 'worker;
-            }
-
-            match self.receive_next(rx, stop, &pending, &mut batch, &mut retry) {
-                ReceiveResult::Item(item) => {
-                    self.process_received(item, &mut pending, &mut recent, &mut batch);
+        // Blocks that wait for the evidence of who asked, by when each has waited enough.
+        let mut waiting: VecDeque<(Instant, PendingBlock)> = VecDeque::new();
+        loop {
+            let received = match waiting.front() {
+                Some((ready_at, _)) => {
+                    blocks.recv_timeout(ready_at.saturating_duration_since(Instant::now()))
                 }
-                ReceiveResult::Timeout | ReceiveResult::Retry => {}
-                ReceiveResult::Stop | ReceiveResult::Disconnected => break 'worker,
+                None => blocks.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match received {
+                Ok(block) => self.receive(block, &mut waiting, &mut recent),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            let now = Instant::now();
+            while waiting
+                .front()
+                .is_some_and(|(ready_at, _)| *ready_at <= now)
+            {
+                self.record_oldest(&mut waiting, &mut recent);
             }
         }
-
-        if shutdown.connection_logs_failed {
-            self.shed_pending_and_queued(rx, &mut pending);
-            return;
-        }
-
-        // Admission is closed before the stop flag is set by the recorder.
-        // Drain anything that was accepted before closure, including an item
-        // that arrived after the worker's last empty `try_recv`.
-        self.drain_queued(rx, &mut pending, &mut recent, &mut batch);
-        self.finish_pending_shutdown(pending, &mut recent, &mut batch, &mut shutdown);
-    }
-
-    fn receive_next(
-        &self,
-        rx: &mpsc::Receiver<PendingBlock>,
-        stop: &AtomicBool,
-        pending: &VecDeque<(Instant, PendingBlock)>,
-        batch: &mut DnsWriteBatch,
-        retry: &mut RetryState,
-    ) -> ReceiveResult {
-        if let Ok(item) = rx.try_recv() {
-            return ReceiveResult::Item(item);
-        }
-        if stop.load(Ordering::Acquire) {
-            return ReceiveResult::Stop;
-        }
-        if !batch.is_empty() && !self.flush_batch_with_retry(batch, retry) {
-            return ReceiveResult::Retry;
-        }
-        // Bound the wait so the stop flag is observed within one poll interval
-        // even while the channel sender is still alive.
-        let wait = pending.front().map_or(WORKER_STOP_POLL, |(ready_at, _)| {
-            ready_at
-                .saturating_duration_since(Instant::now())
-                .min(WORKER_STOP_POLL)
-        });
-        match rx.recv_timeout(wait) {
-            Ok(item) => ReceiveResult::Item(item),
-            Err(RecvTimeoutError::Timeout) => ReceiveResult::Timeout,
-            Err(RecvTimeoutError::Disconnected) => ReceiveResult::Disconnected,
+        while !waiting.is_empty() {
+            self.record_oldest(&mut waiting, &mut recent);
         }
     }
 
-    fn process_received(
+    fn receive(
         &self,
         item: PendingBlock,
-        pending: &mut VecDeque<(Instant, PendingBlock)>,
+        waiting: &mut VecDeque<(Instant, PendingBlock)>,
         recent: &mut RecentLru,
-        batch: &mut DnsWriteBatch,
     ) {
-        // A sender no process start has named yet may still be named by the
-        // time its block is written, so the block waits rather than take
-        // caller-only evidence, which may name another caller of the name.
-        let Some(direct) = self.sent_by_its_owner(&item) else {
-            self.enqueue_pending(item, pending, recent, batch);
-            return;
-        };
-        let correlation = correlate_block(&self.correlator, &item, direct);
-        if direct || attributed_requesting_pid(correlation).is_some() {
-            self.persist_item_with_correlation(&item, correlation, recent, batch);
+        let asker = self.asker(&item);
+        if asker.settled {
+            self.record(&item, &asker, recent);
         } else {
-            self.enqueue_pending(item, pending, recent, batch);
+            self.put_off(item, waiting, recent);
         }
     }
 
-    /// Whether `item`'s socket owner, the process that had its PID when the
-    /// query was sent, is taken to have sent the query itself (see
-    /// [`sent_its_own_query`]), so its block need not wait for caller
-    /// evidence. `None` when no process is known to have had the PID then:
-    /// its start may not have been heard of yet.
-    fn sent_by_its_owner(&self, item: &PendingBlock) -> Option<bool> {
-        let Some(pid) = item.ownership.resolved_pid() else {
-            return Some(false);
-        };
-        self.app_resolver
-            .processes()
-            .identity_at(pid, item.blocked_at.at)
-            .map(|owner| sent_its_own_query(ResolverHost::CURRENT, &owner))
-    }
-
-    /// Retries the batch a failed write left behind, when its time has come.
-    /// Returns whether the worker may go on to newer blocks.
-    ///
-    /// A retry is only ever scheduled by a failed write, which leaves its
-    /// batch in place, and is cleared by whatever empties that batch. So a
-    /// scheduled retry always has a batch to write.
-    fn retry_batch(
-        &self,
-        batch: &mut DnsWriteBatch,
-        retry: &mut RetryState,
-        stop: &AtomicBool,
-        shutdown: &mut ShutdownState,
-    ) -> bool {
-        let Some(next_attempt) = retry.at else {
-            return true;
-        };
-        if stop.load(Ordering::Acquire) {
-            if shutdown.connection_logs_failed {
-                self.shed_batch(batch);
-                shutdown.records_shed = true;
-            } else if !self.flush_batch_for_shutdown(batch, !shutdown.records_shed, shutdown) {
-                self.salvage_shutdown_batch(batch, shutdown);
-            }
-            *retry = RetryState::default();
-            true
-        } else if Instant::now() < next_attempt {
-            // Keep the failed batch at the head of the stream. Do not receive
-            // newer blocks while waiting, so the bounded channel absorbs the
-            // outage and preserves event order once the database recovers.
-            let wait = next_attempt
-                .saturating_duration_since(Instant::now())
-                .min(WORKER_STOP_POLL);
-            std::thread::sleep(wait);
-            false
-        } else {
-            self.flush_batch_with_retry(batch, retry)
-        }
-    }
-
-    fn flush_batch_with_retry(&self, batch: &mut DnsWriteBatch, retry: &mut RetryState) -> bool {
-        if self.flush_batch(batch) {
-            retry.at = None;
-            retry.attempt = 0;
-            true
-        } else {
-            retry.attempt = retry.attempt.saturating_add(1);
-            retry.at = Some(Instant::now() + WRITE_RETRY_BACKOFF.delay(retry.attempt));
-            false
-        }
-    }
-
-    fn persist_ready_pending(
-        &self,
-        pending: &mut VecDeque<(Instant, PendingBlock)>,
-        recent: &mut RecentLru,
-        batch: &mut DnsWriteBatch,
-        retry: &mut RetryState,
-    ) -> bool {
-        let now = Instant::now();
-        while pending
-            .front()
-            .is_some_and(|(ready_at, _)| *ready_at <= now)
-        {
-            let (_, item) = pending.pop_front().expect("front was present");
-            self.pending_reconciliations.fetch_sub(1, Ordering::Relaxed);
-            self.persist_item(&item, recent, batch);
-            if batch.len() >= WRITE_BATCH_SIZE && !self.flush_batch_with_retry(batch, retry) {
-                return true;
-            }
-        }
-        false
+    /// Who asked for `item`, by what netmet has heard so far.
+    pub(super) fn asker(&self, item: &PendingBlock) -> Asker {
+        let owners = self.app_resolver.processes().owners();
+        owners.asker(&item.domain, item.ownership, item.blocked_at.at)
     }
 
     /// Leaves `item` to wait for the evidence that names who asked, and asks
     /// for that evidence. Windows logged it before the query was sent, but
     /// would otherwise deliver it up to a second later, half the wait.
-    pub(super) fn enqueue_pending(
+    pub(super) fn put_off(
         &self,
         item: PendingBlock,
-        pending: &mut VecDeque<(Instant, PendingBlock)>,
+        waiting: &mut VecDeque<(Instant, PendingBlock)>,
         recent: &mut RecentLru,
-        batch: &mut DnsWriteBatch,
     ) {
-        if pending.len() >= WRITE_QUEUE_CAPACITY
-            && let Some((_, oldest)) = pending.pop_front()
-        {
-            self.pending_reconciliations.fetch_sub(1, Ordering::Relaxed);
+        if waiting.len() >= BLOCK_QUEUE_CAPACITY {
             self.note_early_reconciliation();
-            self.persist_item(&oldest, recent, batch);
+            self.record_oldest(waiting, recent);
         }
-        pending.push_back((Instant::now() + self.reconciliation_delay, item));
+        waiting.push_back((Instant::now() + self.reconciliation_delay, item));
+        #[cfg(test)]
         self.pending_reconciliations.fetch_add(1, Ordering::Relaxed);
         // The queries of one lookup, and of others within milliseconds, share a flush.
         netmetrics::request_dns_event_flush();
+    }
+
+    /// Records the block that has waited longest, by the evidence there is now.
+    fn record_oldest(
+        &self,
+        waiting: &mut VecDeque<(Instant, PendingBlock)>,
+        recent: &mut RecentLru,
+    ) {
+        let Some((_, item)) = waiting.pop_front() else {
+            return;
+        };
+        #[cfg(test)]
+        self.pending_reconciliations.fetch_sub(1, Ordering::Relaxed);
+        self.record(&item, &self.asker(&item), recent);
     }
 
     /// Counts a block written before late evidence could reach it. The record
@@ -249,265 +118,11 @@ impl DnsBlockWorker {
         }
     }
 
-    fn finish_pending_shutdown(
-        &self,
-        mut pending: VecDeque<(Instant, PendingBlock)>,
-        recent: &mut RecentLru,
-        batch: &mut DnsWriteBatch,
-        shutdown: &mut ShutdownState,
-    ) {
-        while !pending.is_empty() {
-            if shutdown.connection_logs_failed {
-                self.shed_pending(&mut pending);
-                break;
-            }
-            let (_, item) = pending.pop_front().expect("pending was not empty");
-            self.pending_reconciliations.fetch_sub(1, Ordering::Relaxed);
-            self.persist_item(&item, recent, batch);
-            if batch.len() >= WRITE_BATCH_SIZE
-                && !self.flush_batch_for_shutdown(batch, !shutdown.records_shed, shutdown)
-            {
-                self.salvage_shutdown_batch(batch, shutdown);
-            }
-        }
-        if shutdown.connection_logs_failed {
-            self.shed_batch(batch);
-        } else if !batch.is_empty()
-            && !self.flush_batch_for_shutdown(batch, !shutdown.records_shed, shutdown)
-        {
-            self.salvage_shutdown_batch(batch, shutdown);
-        }
-    }
-
-    fn flush_batch(&self, batch: &mut DnsWriteBatch) -> bool {
-        self.flush_batch_with_health_recovery(batch, true)
-    }
-
-    fn flush_batch_with_health_recovery(
-        &self,
-        batch: &mut DnsWriteBatch,
-        recover_health: bool,
-    ) -> bool {
-        if batch.is_empty() {
-            return true;
-        }
-        if !self.resolve_unresolved_apps(batch) {
-            warn!(
-                count = batch.len(),
-                "dns block batch is waiting for application persistence"
-            );
-            return false;
-        }
-        if !self.persist_prepared_items(batch) {
-            // Keep the prepared rows intact. `run` owns the bounded retry
-            // schedule, and fan-out happens only after this transaction
-            // commits successfully.
-            self.shed.report();
-            return false;
-        }
-        if recover_health {
-            self.shed.recovered();
-        }
-        batch.clear();
-        true
-    }
-
-    /// Application creation is part of the same bounded batch retry as the
-    /// connection-log write. The prepared path/name and correlation stay in
-    /// `batch`, so an outage cannot cause a recycled PID to be resolved for an
-    /// older blocked query.
-    fn resolve_unresolved_apps(&self, batch: &mut DnsWriteBatch) -> bool {
-        let mut all_resolved = true;
-        for item in batch.iter_mut().filter(|item| item.app_id <= 0) {
-            let app_id = self
-                .app_resolver
-                .get_or_create_app_id(&item.app_path, &item.app_name);
-            if app_id <= 0 {
-                self.shed.report();
-                all_resolved = false;
-            } else {
-                item.app_id = app_id;
-            }
-        }
-        all_resolved
-    }
-
-    fn flush_batch_for_shutdown(
-        &self,
-        batch: &mut DnsWriteBatch,
-        recover_health: bool,
-        shutdown: &mut ShutdownState,
-    ) -> bool {
-        for attempt in 0..SHUTDOWN_WRITE_RETRY_ATTEMPTS {
-            if self.flush_batch_with_health_recovery(batch, recover_health) {
-                return true;
-            }
-            let has_unresolved_app = batch.iter().any(|item| item.app_id <= 0);
-            if has_unresolved_app && shutdown.application_retry_exhausted {
-                break;
-            }
-            if attempt + 1 < SHUTDOWN_WRITE_RETRY_ATTEMPTS {
-                std::thread::sleep(WRITE_RETRY_BACKOFF.delay(attempt + 1));
-            }
-        }
-        if batch.iter().any(|item| item.app_id <= 0) {
-            shutdown.application_retry_exhausted = true;
-        }
-        false
-    }
-
-    fn persist_prepared_items(&self, items: &[PreparedBlock]) -> bool {
-        let rows = items
-            .iter()
-            .map(|item| DnsBlock {
-                app_id: item.app_id,
-                app_path: item.app_path.clone(),
-                domain: item.domain.clone(),
-                timestamp: item.timestamp,
-                blocklist_names: item.encoded_names.clone(),
-            })
-            .collect::<Vec<_>>();
-        match self.store.insert_dns_block_logs(&rows) {
-            Ok(first_sightings) => {
-                for (item, first_sighting) in items.iter().zip(first_sightings) {
-                    self.publish_persisted_block(item, first_sighting);
-                }
-                true
-            }
-            Err(error) => {
-                warn!(%error, count = items.len(), "dns block batch persistence failed");
-                false
-            }
-        }
-    }
-
-    fn salvage_shutdown_batch(&self, batch: &mut DnsWriteBatch, shutdown: &mut ShutdownState) {
-        if batch.is_empty() {
-            return;
-        }
-
-        let unresolved_count = batch.iter().filter(|item| item.app_id <= 0).count();
-        if unresolved_count == 0 {
-            self.shed_batch(batch);
-            shutdown.records_shed = true;
-            shutdown.connection_logs_failed = true;
-            return;
-        }
-
-        let resolved = batch
-            .iter()
-            .filter(|item| item.app_id > 0)
-            .cloned()
-            .collect::<DnsWriteBatch>();
-        if resolved.is_empty() {
-            let count = batch.len();
-            batch.clear();
-            shutdown.records_shed = true;
-            self.shed.report();
-            warn!(
-                count,
-                "shedding dns blocks with unresolved applications on shutdown"
-            );
-            return;
-        }
-
-        if self.persist_prepared_items(&resolved) {
-            let resolved_count = resolved.len();
-            batch.clear();
-            shutdown.records_shed = true;
-            self.shed.report();
-            warn!(
-                resolved_count,
-                unresolved_count,
-                "shedding dns blocks with unresolved applications after persisting resolved subset"
-            );
-        } else {
-            self.shed_batch(batch);
-            shutdown.records_shed = true;
-            shutdown.connection_logs_failed = true;
-        }
-    }
-
-    fn shed_batch(&self, batch: &mut DnsWriteBatch) {
-        if batch.is_empty() {
-            return;
-        }
-        let count = batch.len();
-        batch.clear();
-        self.shed.report();
-        warn!(
-            count,
-            "shedding unrecoverable dns block batch during shutdown"
-        );
-    }
-
-    fn drain_queued(
-        &self,
-        rx: &mpsc::Receiver<PendingBlock>,
-        pending: &mut VecDeque<(Instant, PendingBlock)>,
-        recent: &mut RecentLru,
-        batch: &mut DnsWriteBatch,
-    ) {
-        while let Ok(item) = rx.try_recv() {
-            self.process_received(item, pending, recent, batch);
-        }
-    }
-
-    fn shed_pending_and_queued(
-        &self,
-        rx: &mpsc::Receiver<PendingBlock>,
-        pending: &mut VecDeque<(Instant, PendingBlock)>,
-    ) {
-        let mut count = 0usize;
-        while rx.try_recv().is_ok() {
-            count = count.saturating_add(1);
-        }
-        for _ in pending.drain(..) {
-            self.pending_reconciliations.fetch_sub(1, Ordering::Relaxed);
-            count = count.saturating_add(1);
-        }
-        if count > 0 {
-            self.shed.report();
-            warn!(
-                count,
-                "shedding queued dns blocks after unrecoverable write failure"
-            );
-        }
-    }
-
-    fn shed_pending(&self, pending: &mut VecDeque<(Instant, PendingBlock)>) {
-        let count = pending.len();
-        for _ in pending.drain(..) {
-            self.pending_reconciliations.fetch_sub(1, Ordering::Relaxed);
-        }
-        if count > 0 {
-            self.shed.report();
-            warn!(
-                count,
-                "shedding pending dns blocks after unrecoverable shutdown write failure"
-            );
-        }
-    }
-
-    fn persist_item(&self, item: &PendingBlock, recent: &mut RecentLru, batch: &mut DnsWriteBatch) {
-        // A block waits here because it could not be written at once or
-        // because its sender was not known yet. The second kind was never
-        // judged, so the sender is asked for again. One still unknown is not
-        // taken as direct.
-        let direct = self.sent_by_its_owner(item).unwrap_or(false);
-        let correlation = correlate_block(&self.correlator, item, direct);
-        self.persist_item_with_correlation(item, correlation, recent, batch);
-    }
-
-    fn persist_item_with_correlation(
-        &self,
-        item: &PendingBlock,
-        correlation: DnsCorrelationResult,
-        recent: &mut RecentLru,
-        batch: &mut DnsWriteBatch,
-    ) {
+    /// Hands over the row of `item`, which `asker` asked for, unless another query of the same
+    /// lookup has one, and announces it.
+    pub(super) fn record(&self, item: &PendingBlock, asker: &Asker, recent: &mut RecentLru) {
         let key = DnsBlockKey {
-            pid: attributed_owner_pid(correlation, item.ownership),
+            asker: asker.owner.clone(),
             domain: item.domain.clone(),
         };
         // The other queries of a lookup that has its row add nothing to history,
@@ -515,176 +130,67 @@ impl DnsBlockWorker {
         if recent.repeats_recorded(&key, item.blocked_at.at) {
             return;
         }
-        let mut prepared = self.prepare_dns_block(item, correlation);
+        let app = self.app_resolver.processes().identity_of(&asker.owner);
+        let log = NewConnectionLog::blocked_query(
+            self.history.reserve_row(),
+            self.app_resolver.get_or_create_app_id(&app),
+            app.path.clone(),
+            item.domain.clone(),
+            from_unix_ms(item.blocked_at.unix_ms).unwrap_or_else(OffsetDateTime::now_utc),
+            antiwire_store::encode_blocklist_names(&item.blocklist_names),
+        );
         // A later lookup inside the dedup window keeps its row, SIEM event and
         // sighting: that window only throttles the user notification.
-        let notify_admitted = recent.should_admit(key, Instant::now(), DNS_BLOCK_DEDUP_WINDOW);
-        prepared.suppress_notification |= !notify_admitted;
-        batch.push(prepared);
+        if recent.should_admit(key, Instant::now(), DNS_BLOCK_DEDUP_WINDOW) {
+            self.notify(item, asker, &app, log.timestamp);
+        }
+        self.siem.queue_connection_event(&log, &app.name, &app.path);
+        self.sightings.note(&item.domain, log.timestamp, &app);
+        self.history.save(vec![RowChange::new(log, &app)]);
     }
 
-    pub(super) fn prepare_dns_block(
-        &self,
-        item: &PendingBlock,
-        correlation: DnsCorrelationResult,
-    ) -> PreparedBlock {
-        let domain = item.domain.as_str();
-        let blocklist_names = &item.blocklist_names;
-        let ownership = item.ownership;
-        let resolver_pid = correlation.resolver_pid.unwrap_or(0);
-        let owner_pid = attributed_owner_pid(correlation, ownership);
-
-        // The owner is named after the reconciliation delay, as the process that
-        // had the PID when the query was sent: by now the PID may belong to a
-        // later process, which must not be credited with it.
-        let processes = self.app_resolver.processes();
-        let (app_id, app_path, app_name) =
-            if let Some(identity) = processes.identity_at(owner_pid, item.blocked_at.at) {
-                let (id, path, name) = self.app_resolver.application_for(identity).into_parts();
-                if id == 0 && (path.is_empty() || name.is_empty()) {
-                    self.app_resolver.unknown_exited()
-                } else {
-                    // An id of zero means the application write failed. The identity
-                    // stays with the block, and only this app key is retried during
-                    // batch flush.
-                    (id, path, name)
-                }
-            } else if owner_pid > 0 {
-                self.app_resolver.unknown_exited()
-            } else {
-                self.app_resolver.unknown_no_owner()
-            };
-        // The daemon's own lookups are persisted either way; `log_daemon_connections`
+    /// Tells the user of the block of `item`, asked for by `asker`, which is `app`, if that is
+    /// wanted.
+    fn notify(&self, item: &PendingBlock, asker: &Asker, app: &AppIdentity, at: OffsetDateTime) {
+        // The daemon's own lookups are recorded either way; `log_daemon_connections`
         // only decides whether they notify the user. Suppressing the row itself let a
         // process that adopted the daemon's file name erase its blocked-DNS history.
-        let suppress_notification = !self.settings.log_daemon_connections.load(Ordering::Relaxed)
-            && is_daemon_executable(self.daemon_path.as_deref(), &app_path);
-
-        // A resolver description only adds information when the record's owner
-        // is a different process; the fallback owner *is* the resolver. It is only
-        // a label, so it is not registered as an application, and it names the
-        // process that had the PID when the query was sent, as for the owner.
-        let resolver_desc = (resolver_pid > 0 && resolver_pid != owner_pid)
-            .then(|| processes.identity_at(resolver_pid, item.blocked_at.at))
-            .flatten()
-            .map(|identity| identity.name)
-            .filter(|name| {
-                !name.is_empty()
-                    && !name.eq_ignore_ascii_case(crate::process_resolver::UNKNOWN_APP_NAME)
-            });
-
-        let encoded_names = antiwire_store::encode_blocklist_names(blocklist_names);
-        PreparedBlock {
-            app_id,
-            app_path,
-            app_name,
-            domain: domain.to_owned(),
-            blocklist_names: blocklist_names.clone(),
-            encoded_names,
-            timestamp: from_unix_ms(item.blocked_at.unix_ms)
-                .unwrap_or_else(OffsetDateTime::now_utc),
-            correlation,
-            attributed: owner_pid > 0,
-            resolver_desc,
-            suppress_notification,
-        }
-    }
-
-    fn publish_persisted_block(&self, item: &PreparedBlock, first_sighting: bool) {
-        self.publish_block_notification(
-            &item.domain,
-            &item.blocklist_names,
-            item.attributed,
-            item.correlation,
-            &item.app_name,
-            item.resolver_desc.as_deref(),
-            item.suppress_notification,
-            item.timestamp,
-        );
-
-        let log = antiwire_store::NewConnectionLog {
-            is_close: true,
-            replace_domain: false,
-            updates: 1,
-            conn_pid: 0,
-            conn_id: 0,
-            timestamp: item.timestamp,
-            app_id: item.app_id,
-            app_path: item.app_path.clone(),
-            protocol: "DNS".to_owned(),
-            src_ip: String::new(),
-            src_port: 0,
-            dst_ip: String::new(),
-            dst_port: 0,
-            dst_domain: item.domain.clone(),
-            bytes_sent: 0,
-            bytes_received: 0,
-            action_taken: "BLOCKED".to_owned(),
-            last_seen: item.timestamp,
-            country_code: String::new(),
-            isp: String::new(),
-            blocklist_names: item.encoded_names.clone(),
-        };
-        self.siem
-            .queue_connection_event(&log, &item.app_name, &item.app_path);
-        if first_sighting {
-            self.siem
-                .queue_new_domain_event(&item.domain, &item.app_name, &item.app_path);
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "notification composition needs the block's identity, attribution, and settings"
-    )]
-    fn publish_block_notification(
-        &self,
-        domain: &str,
-        blocklist_names: &[String],
-        attributed: bool,
-        correlation: DnsCorrelationResult,
-        app_name: &str,
-        resolver_desc: Option<&str>,
-        suppress_notification: bool,
-        now: OffsetDateTime,
-    ) {
-        if !self.settings.notify_threat_detected.load(Ordering::Relaxed) || suppress_notification {
+        let settings = self.settings.current();
+        let own_lookup = !settings.log_daemon_connections
+            && is_daemon_executable(self.daemon_path.as_deref(), &app.path);
+        if own_lookup || !settings.notify_threat_detected {
             return;
         }
 
-        let caller = if attributed {
-            format!("'{app_name}'")
-        } else {
-            match correlation.status {
-                DnsAttributionStatus::Ambiguous => "an ambiguous caller".to_owned(),
-                DnsAttributionStatus::Correlated | DnsAttributionStatus::Inferred => {
-                    format!("'{app_name}'")
-                }
-                DnsAttributionStatus::Unattributed => "an unknown application".to_owned(),
+        let caller = match &asker.owner {
+            Owner::Unknown(UnknownCause::SeveralAsked | UnknownCause::SharedPort) => {
+                "an ambiguous caller".to_owned()
             }
+            Owner::Unknown(_) => "an unknown application".to_owned(),
+            _ => format!("'{}'", app.name),
         };
-        let message = match (blocklist_names.is_empty(), resolver_desc) {
-            (true, Some(res)) => {
-                format!("Blocked DNS request to '{domain}' from {caller} (via {res}).")
-            }
-            (false, Some(res)) => format!(
-                "Blocked DNS request to '{domain}' from {caller} (via {res}) ({lists}).",
-                lists = blocklist_names.join(", ")
-            ),
-            (true, None) => format!("Blocked DNS request to '{domain}' from {caller}."),
-            (false, None) => format!(
-                "Blocked DNS request to '{domain}' from {caller} ({lists}).",
-                lists = blocklist_names.join(", ")
-            ),
+        let via = asker
+            .via
+            .as_ref()
+            .map(|resolver| self.app_resolver.processes().identity_of(resolver))
+            .filter(|resolver| !resolver.is_unknown())
+            .map_or_else(String::new, |resolver| format!(" (via {})", resolver.name));
+        let lists = if item.blocklist_names.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", item.blocklist_names.join(", "))
         };
         self.alerts.publish(
             Alert::new(
                 AlertKind::MaliciousFlow,
                 Severity::Critical,
                 "Blocked DNS Request",
-                message,
+                format!(
+                    "Blocked DNS request to '{}' from {caller}{via}{lists}.",
+                    item.domain
+                ),
             )
-            .at(unix_secs(now)),
+            .at(unix_secs(at)),
         );
     }
 }

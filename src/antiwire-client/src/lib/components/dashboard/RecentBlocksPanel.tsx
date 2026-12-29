@@ -15,7 +15,7 @@ import {
   type RecentBlocksFetch,
 } from '#lib/models/recent-blocks.ts';
 import { useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { traffic } from '#lib/stores/traffic.ts';
 import type { ConnectionLog } from '#lib/types/index.ts';
 import { debugError, displayText, formatTimeAgo } from '#lib/utils/index.ts';
 import shared from './DashboardPanel.module.css';
@@ -78,7 +78,7 @@ function BlockRow({
 
 /** The newest blocked connections, so "Blocked today" has the detail behind its number. */
 export function RecentBlocksPanel({ connected, onOpen, className }: Props) {
-  const blockedCount = useSelector(daemon, (d) => d.state.stats.blockedConnections ?? 0);
+  const blockedCount = useSelector(traffic, (t) => t.stats.blockedConnections);
   const [logs, setLogs] = useState<ConnectionLog[] | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const lastFetch = useRef<RecentBlocksFetch | null>(null);

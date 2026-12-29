@@ -36,10 +36,28 @@ mod unit {
     use std::sync::Arc;
 
     use antiwire_secrets::UnixSecureFileKeyProvider;
-    use antiwire_store::Store;
+    use antiwire_store::{AiAction, AiCategory, AiCategorySettings, Store};
     use hickory_proto::op::{Message, MessageType, OpCode, Query};
     use hickory_proto::rr::{Name, RecordType};
     use tempfile::TempDir;
+
+    use crate::ai::AiPolicySnapshot;
+    use crate::ai::decision::AiDecisionMode;
+
+    /// AI on in `mode`, which blocks a domain judged malicious or only records it. It records
+    /// every other category.
+    pub(crate) fn policy_with(mode: AiDecisionMode, block_malicious: bool) -> AiPolicySnapshot {
+        let mut categories = AiCategorySettings::default();
+        if block_malicious {
+            categories[AiCategory::Malicious].action = AiAction::Block;
+        }
+        AiPolicySnapshot {
+            enabled: true,
+            mode,
+            categories,
+            generation: 1,
+        }
+    }
 
     /// A store in a fresh temporary directory. Keep the directory alive for as
     /// long as the store is used; dropping it deletes the database.

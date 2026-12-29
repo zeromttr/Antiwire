@@ -26,8 +26,8 @@ pub struct AttributionStats {
     /// Flows that closed with no owner because their process was outside the collector's
     /// PID namespace (Linux only).
     pub flows_unknown_outside_namespace: u64,
-    /// DNS questions and answers whose sender was a system resolver asking for others
-    /// (Linux only). Not flows: a resolver's own flows are its own.
+    /// DNS answers to a question a system resolver sent for others (Linux only). Not flows: a
+    /// resolver's own flows are its own.
     pub dns_via_system_resolver: u64,
     /// Times a flow owned by a process known only in part learned its program's path.
     pub partial_filled: u64,
@@ -51,21 +51,21 @@ pub struct AttributionStats {
     pub clock_drops: u64,
     /// Scans of every process's open files for the owner of a DNS socket (Linux only).
     pub procfs_fd_scans: u64,
-    /// New flows and DNS events held for their owner that were released once it settled
+    /// New flows and DNS answers held for their owner that were released once it settled
     /// (Windows only).
     pub holds_settled: u64,
-    /// Held flows and DNS events released when the hold's limit ran out (Windows only).
+    /// Held flows and DNS answers released when the hold's limit ran out (Windows only).
     pub holds_expired: u64,
     /// Held flows released early because the hold held as many flows as it can, and the
-    /// DNS events that may name them, released before them (Windows only).
+    /// DNS answers that may name them, released before them (Windows only).
     pub holds_flows_full: u64,
-    /// Held DNS events released early because the hold held as many DNS events as it can
+    /// Held DNS answers released early because the hold held as many as it can
     /// (Windows only).
     pub holds_dns_full: u64,
     /// Held flows released early because they ended another way: a new flow on their
     /// addresses, or the flow table dropping them (Windows only).
     pub holds_ended: u64,
-    /// Held flows and DNS events released because the backend stopped (Windows only).
+    /// Held flows and DNS answers released because the backend stopped (Windows only).
     pub holds_stopped: u64,
     /// Flows released when the hold's limit ran out and renamed later, when their
     /// process's start arrived (Windows only).
@@ -118,6 +118,34 @@ pub struct AttributionStats {
     pub owner_timeouts: u64,
     /// Client lookups served by a confirmed TCP connection owner.
     pub tcp_owner_cache_hits: u64,
+    /// Finished lookups of a request's sender (`ClientSocket`) that the record of native events
+    /// named. With the next four they sum to the lookups that asked it.
+    pub client_recorded: u64,
+    /// Those for which the record's reader had caught up and had seen no such socket.
+    pub client_not_found: u64,
+    /// Those for which the record had an event whose owner could not be trusted.
+    pub client_untrusted: u64,
+    /// Those whose reader had not caught up with the request in time.
+    pub client_behind: u64,
+    /// Those made while no reader ran.
+    pub client_unavailable: u64,
+    /// Of the lookups the record did not name, those of a client on this host by its address.
+    pub client_loopback_misses: u64,
+    /// Of the lookups the record did not name, those the socket tables then named.
+    pub client_table_resolved: u64,
+    /// Of the lookups the record did not name, those the socket tables did not name either.
+    pub client_table_unresolved: u64,
+    /// Of the lookups the record did not name, those finished too late to read the tables for.
+    pub client_table_skipped: u64,
+    /// Of the lookups the record did not name, those whose address another socket was bound to
+    /// since, by the record, so that the tables were not read.
+    pub client_table_rebound: u64,
+    /// Owners the record named before its reader had caught up, and again once it had.
+    pub client_provisional_confirmed: u64,
+    /// Owners the record named before its reader had caught up, but not once it had.
+    pub client_provisional_overturned: u64,
+    /// Reads of the socket tables made to answer lookups.
+    pub socket_table_scans: u64,
     /// Flushes of the TCPIP session asked for because a UDP datagram's socket had no bind
     /// recorded, at most one for each port every few seconds (Windows only).
     pub udp_bind_flushes: u64,
@@ -135,7 +163,7 @@ pub struct AttributionStats {
     /// Byte counts are not among them; every event lost is in
     /// [`crate::DegradeReason::BufferOverflow`].
     pub lifecycle_events_lost: u64,
-    /// The longest a flow or DNS event was held before its owner settled or the limit ran
+    /// The longest a flow or DNS answer was held before its owner settled or the limit ran
     /// out, in milliseconds (Windows only). A maximum, not a count.
     pub max_hold_ms: u64,
 }
@@ -215,6 +243,32 @@ pub struct AttributionCounters {
     pub owner_timeouts: AtomicU64,
     /// See [`AttributionStats::tcp_owner_cache_hits`].
     pub tcp_owner_cache_hits: AtomicU64,
+    /// See [`AttributionStats::client_recorded`].
+    pub client_recorded: AtomicU64,
+    /// See [`AttributionStats::client_not_found`].
+    pub client_not_found: AtomicU64,
+    /// See [`AttributionStats::client_untrusted`].
+    pub client_untrusted: AtomicU64,
+    /// See [`AttributionStats::client_behind`].
+    pub client_behind: AtomicU64,
+    /// See [`AttributionStats::client_unavailable`].
+    pub client_unavailable: AtomicU64,
+    /// See [`AttributionStats::client_loopback_misses`].
+    pub client_loopback_misses: AtomicU64,
+    /// See [`AttributionStats::client_table_resolved`].
+    pub client_table_resolved: AtomicU64,
+    /// See [`AttributionStats::client_table_unresolved`].
+    pub client_table_unresolved: AtomicU64,
+    /// See [`AttributionStats::client_table_skipped`].
+    pub client_table_skipped: AtomicU64,
+    /// See [`AttributionStats::client_table_rebound`].
+    pub client_table_rebound: AtomicU64,
+    /// See [`AttributionStats::client_provisional_confirmed`].
+    pub client_provisional_confirmed: AtomicU64,
+    /// See [`AttributionStats::client_provisional_overturned`].
+    pub client_provisional_overturned: AtomicU64,
+    /// See [`AttributionStats::socket_table_scans`].
+    pub socket_table_scans: AtomicU64,
     /// See [`AttributionStats::udp_bind_flushes`].
     pub udp_bind_flushes: AtomicU64,
     /// See [`AttributionStats::udp_closes_unbound`].
@@ -281,6 +335,19 @@ impl AttributionCounters {
             tcpip_marker_max_us: AtomicU64::new(0),
             owner_timeouts: AtomicU64::new(0),
             tcp_owner_cache_hits: AtomicU64::new(0),
+            client_recorded: AtomicU64::new(0),
+            client_not_found: AtomicU64::new(0),
+            client_untrusted: AtomicU64::new(0),
+            client_behind: AtomicU64::new(0),
+            client_unavailable: AtomicU64::new(0),
+            client_loopback_misses: AtomicU64::new(0),
+            client_table_resolved: AtomicU64::new(0),
+            client_table_unresolved: AtomicU64::new(0),
+            client_table_skipped: AtomicU64::new(0),
+            client_table_rebound: AtomicU64::new(0),
+            client_provisional_confirmed: AtomicU64::new(0),
+            client_provisional_overturned: AtomicU64::new(0),
+            socket_table_scans: AtomicU64::new(0),
             udp_bind_flushes: AtomicU64::new(0),
             udp_closes_unbound: AtomicU64::new(0),
             udp_bound_closes_unbound: AtomicU64::new(0),
@@ -306,10 +373,12 @@ impl AttributionCounters {
             Owner::Process(_) => &self.flows_process,
             Owner::Partial { .. } => &self.flows_partial,
             Owner::Kernel => &self.flows_kernel,
-            // No flow is named for a system resolver's asker.
-            Owner::Unknown(UnknownCause::NoSource | UnknownCause::ViaSystemResolver) => {
-                &self.flows_unknown_no_source
-            }
+            // The last two are said of DNS questions, never of a flow.
+            Owner::Unknown(
+                UnknownCause::NoSource
+                | UnknownCause::ViaSystemResolver
+                | UnknownCause::SeveralAsked,
+            ) => &self.flows_unknown_no_source,
             Owner::Unknown(UnknownCause::SharedPort) => &self.flows_unknown_shared_port,
             Owner::Unknown(UnknownCause::FallbackMode) => &self.flows_unknown_fallback_mode,
             Owner::Unknown(UnknownCause::OutsideNamespace) => &self.flows_unknown_outside_namespace,
@@ -361,6 +430,19 @@ impl AttributionCounters {
             tcpip_marker_max_us: load(&self.tcpip_marker_max_us),
             owner_timeouts: load(&self.owner_timeouts),
             tcp_owner_cache_hits: load(&self.tcp_owner_cache_hits),
+            client_recorded: load(&self.client_recorded),
+            client_not_found: load(&self.client_not_found),
+            client_untrusted: load(&self.client_untrusted),
+            client_behind: load(&self.client_behind),
+            client_unavailable: load(&self.client_unavailable),
+            client_loopback_misses: load(&self.client_loopback_misses),
+            client_table_resolved: load(&self.client_table_resolved),
+            client_table_unresolved: load(&self.client_table_unresolved),
+            client_table_skipped: load(&self.client_table_skipped),
+            client_table_rebound: load(&self.client_table_rebound),
+            client_provisional_confirmed: load(&self.client_provisional_confirmed),
+            client_provisional_overturned: load(&self.client_provisional_overturned),
+            socket_table_scans: load(&self.socket_table_scans),
             udp_bind_flushes: load(&self.udp_bind_flushes),
             udp_closes_unbound: load(&self.udp_closes_unbound),
             udp_bound_closes_unbound: load(&self.udp_bound_closes_unbound),
@@ -403,6 +485,7 @@ mod tests {
             Owner::Kernel,
             Owner::Unknown(UnknownCause::NoSource),
             Owner::Unknown(UnknownCause::ViaSystemResolver),
+            Owner::Unknown(UnknownCause::SeveralAsked),
             Owner::Unknown(UnknownCause::SharedPort),
             Owner::Unknown(UnknownCause::FallbackMode),
             Owner::Unknown(UnknownCause::OutsideNamespace),
@@ -416,7 +499,7 @@ mod tests {
             flows_process: 2,
             flows_partial: 1,
             flows_kernel: 1,
-            flows_unknown_no_source: 2,
+            flows_unknown_no_source: 3,
             flows_unknown_shared_port: 1,
             flows_unknown_fallback_mode: 1,
             flows_unknown_outside_namespace: 1,

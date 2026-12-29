@@ -1,4 +1,5 @@
-//! Maps [`antiwire_policy::EnforcementOp`] intents to host firewall rules via [`firew_rs`].
+//! Keeps the host firewall holding what each [`antiwire_policy::UserRule`] and the `DoH`
+//! block ask for, via [`firew_rs`].
 
 #![expect(
     clippy::missing_errors_doc,
@@ -30,10 +31,11 @@ use std::path::Path;
 
 pub use error::{EnforceError, Result};
 
+pub use filter::DohBlock;
 #[cfg(any(test, feature = "test-support"))]
 pub use filter::FirewallFilter;
 
-pub use worker::{EnforcementClient, FailedOp};
+pub use worker::{EnforcementClient, RejectedRule};
 
 /// Removes firewall rules a daemon with the data directory `data_dir` installed.
 ///

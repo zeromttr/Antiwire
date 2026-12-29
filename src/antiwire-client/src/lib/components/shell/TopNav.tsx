@@ -21,7 +21,7 @@ import { m } from '#lib/i18n/messages.ts';
 import { navigate } from '#lib/navigation.ts';
 import { useReactive, useSelector } from '#lib/state/reactive.ts';
 import { alertReads } from '#lib/stores/alert-reads.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { alertFeed } from '#lib/stores/alert-feed.ts';
 import { NAV_ITEMS, type NavRoute } from '#lib/types/index.ts';
 import styles from './TopNav.module.css';
 
@@ -65,10 +65,10 @@ function onNavClick(event: MouseEvent<HTMLAnchorElement>, href: string) {
 
 export function TopNav() {
   const { pathname } = useLocation();
-  const notifications = useSelector(daemon, (d) => d.state.notifications);
+  const alerts = useSelector(alertFeed, (feed) => feed.alerts);
   useReactive(alertReads);
   // Unread warnings and threats: reading them on the Alerts page clears the badge.
-  const alertCount = notifications.filter(
+  const alertCount = alerts.filter(
     (alert) => (alert.severity === 'bad' || alert.severity === 'warn') && !alertReads.has(alert.id),
   ).length;
 

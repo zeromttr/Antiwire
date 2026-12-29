@@ -1,7 +1,7 @@
 use crate::{EventSink, StopFlag};
 use netmetrics_core::{
-    ByteDelta, ClosedUdpSocket, DegradeReason, DnsQueryObservation, FlowKey, ProcessIdentity,
-    ProcessInfo, Protocol, SocketCookie, Timestamp, UnknownCause, canonicalize_ip,
+    ByteDelta, ClosedUdpSocket, DegradeReason, DnsAnswer, DnsQueryObservation, FlowKey,
+    ProcessIdentity, ProcessInfo, Protocol, SocketCookie, Timestamp, UnknownCause,
 };
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -210,18 +210,7 @@ pub enum BackendEvent {
     /// Process-level DNS query attempt (from ETW or platform probe).
     DnsQuery(DnsQueryObservation),
     /// Best-effort DNS result.
-    DnsResolved {
-        /// Querying process.
-        pid: u32,
-        /// Domain query.
-        query: String,
-        /// Canonical IP answers.
-        answers: Vec<IpAddr>,
-        /// Cache lifetime. Zero asks the collector to apply its configured default.
-        ttl_ms: u64,
-        /// When the answer was observed.
-        at: Instant,
-    },
+    DnsResolved(DnsAnswer),
     /// Backend-specific degradation that does not stop the stream.
     Degraded(DegradeReason),
     /// The native source started, ending any [`DegradeReason::SnapshotOnly`] fallback reported
@@ -250,15 +239,15 @@ impl BackendEvent {
             | Self::Finishing { key }
             | Self::Bytes { key, .. } => *key = key.canonical(),
             Self::LocalEndpointClosed { local_addr, .. } | Self::UdpBound { local_addr, .. } => {
-                *local_addr = canonicalize_ip(*local_addr);
+                *local_addr = local_addr.to_canonical();
             }
-            Self::UdpClosed(socket) => socket.local_addr = canonicalize_ip(socket.local_addr),
+            Self::UdpClosed(socket) => socket.local_addr = socket.local_addr.to_canonical(),
             Self::ProcessStarted { .. }
             | Self::StartKeys { .. }
             | Self::ProcessStopped { .. }
             | Self::ProcessEventsReached { .. }
             | Self::DnsQuery(_)
-            | Self::DnsResolved { .. }
+            | Self::DnsResolved(_)
             | Self::Degraded(_)
             | Self::Restored { .. } => {}
         }
@@ -334,7 +323,7 @@ pub trait Backend: Send + 'static {
     /// Stable backend name used in diagnostics.
     fn name(&self) -> &'static str;
 
-    /// How long the collector holds a new flow, and a DNS event whose sender it cannot
+    /// How long the collector holds a new flow, and a DNS answer whose asker it cannot
     /// name yet, for the backend's process events to catch up: for a backend whose process
     /// events can arrive after the flows they own. `None`, the default, publishes at once.
     fn owner_hold(&self) -> Option<Duration> {

@@ -11,6 +11,7 @@ pub(crate) use crate::test_support::AllowAll as AllowAllPolicy;
 pub(crate) use crate::test_support::BlockOnePolicy;
 use crate::{DnsConfig, QueryEngine};
 use antiwire_policy::PolicyEngine;
+use antiwire_store::{AiAction, AiCategory};
 use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,13 +20,12 @@ use tokio::task::JoinHandle;
 
 /// AI settings that block a name judged malicious, in `mode`.
 pub fn ai_policy(mode: &str) -> crate::ai::AiPolicySnapshot {
-    let settings = antiwire_store::DaemonSetting {
+    let mut settings = antiwire_store::DaemonSetting {
         ai_enabled: true,
         ai_decision_mode: mode.to_owned(),
-        ai_malicious_action: "block".to_owned(),
-        ai_confidence_malicious: 80,
         ..Default::default()
     };
+    settings.ai_categories[AiCategory::Malicious].action = AiAction::Block;
     crate::ai::AiPolicySnapshot::from_settings(&settings, 1)
 }
 

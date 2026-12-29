@@ -11,12 +11,13 @@ import NetworkDeviceList from '#lib/components/network/NetworkDeviceList.tsx';
 import { NetworkWorkspace, type NetworkHost } from '#lib/components/network/network-workspace.ts';
 import type { WatchInterval } from '#lib/models/network-watch.ts';
 import { useReactive, useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import { api } from '#lib/api/daemon.ts';
 import { m } from '#lib/i18n/messages.ts';
 import styles from './NetworkPage.module.css';
 
-// Reads the daemon store directly, so it is stable for the page's lifetime.
+// Reads the connection directly, so it is stable for the page's lifetime.
 /** Writes a tracked workspace field (the former `bind:` target). */
 function setField<T extends object, K extends keyof T>(target: T, key: K, value: T[K]): void {
   target[key] = value;
@@ -24,15 +25,15 @@ function setField<T extends object, K extends keyof T>(target: T, key: K, value:
 
 const networkHost: NetworkHost = {
   get connected() {
-    return daemon.state.connected;
+    return connection.connected;
   },
-  toast: (title, body, color) => daemon.addToast(title, body, color),
+  toast: toasts.add,
 };
 
 export default function NetworkPage() {
   const [net] = useState(() => new NetworkWorkspace(api, networkHost));
   useReactive(net);
-  const connected = useSelector(daemon, (d) => d.state.connected);
+  const connected = useSelector(connection, (c) => c.connected);
 
   useEffect(() => {
     net.mount();

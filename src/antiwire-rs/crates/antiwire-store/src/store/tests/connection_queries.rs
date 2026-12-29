@@ -1,3 +1,4 @@
+use antiwire_policy::AppKind;
 use time::macros::datetime;
 
 use super::*;
@@ -21,7 +22,7 @@ fn connection_log_batch_insert_and_paginated_query() {
             src_port: 53,
             dst_ip: "1.1.1.1".to_owned(),
             dst_port: 53,
-            dst_domain: String::new(),
+            dst_domain: RemoteName::default(),
             bytes_sent: 128,
             bytes_received: 64,
             action_taken: "BLOCKED".to_owned(),
@@ -64,6 +65,7 @@ fn connection_log_query_filters_by_application_name() {
     let chrome_id = store
         .upsert_application(&Application {
             id: 0,
+            kind: AppKind::Program,
             app_path: "C:\\Chrome\\chrome.exe".to_owned(),
             app_name: "chrome.exe".to_owned(),
             signature_fingerprint: String::new(),
@@ -73,6 +75,7 @@ fn connection_log_query_filters_by_application_name() {
     let firefox_id = store
         .upsert_application(&Application {
             id: 0,
+            kind: AppKind::Program,
             app_path: "C:\\Firefox\\firefox.exe".to_owned(),
             app_name: "firefox.exe".to_owned(),
             signature_fingerprint: String::new(),
@@ -92,7 +95,7 @@ fn connection_log_query_filters_by_application_name() {
                 src_ip: "10.0.0.2".to_owned(),
                 src_port: 54321,
                 dst_ip: "93.184.216.35".to_owned(),
-                dst_domain: "mozilla.org".to_owned(),
+                dst_domain: RemoteName::confirmed("mozilla.org"),
                 bytes_sent: 512,
                 bytes_received: 256,
                 ..test_log(base)
@@ -110,7 +113,7 @@ fn connection_log_query_filters_by_application_name() {
     assert_eq!(chrome_only.total_count, 1);
     assert_eq!(chrome_only.logs.len(), 1);
     assert_eq!(chrome_only.logs[0].app_id, chrome_id);
-    assert_eq!(chrome_only.logs[0].dst_domain, "example.com");
+    assert_eq!(chrome_only.logs[0].dst_domain.to_string(), "example.com");
 }
 
 #[test]
@@ -120,7 +123,7 @@ fn connection_log_query_filters_by_application_id_within_shared_name() {
     let log_for = |app_id: i32, dst_ip: &str| NewConnectionLog {
         app_id,
         dst_ip: dst_ip.to_owned(),
-        dst_domain: String::new(),
+        dst_domain: RemoteName::default(),
         bytes_sent: 10,
         bytes_received: 10,
         ..test_log(base)
@@ -130,6 +133,7 @@ fn connection_log_query_filters_by_application_id_within_shared_name() {
     let first_id = store
         .upsert_application(&Application {
             id: 0,
+            kind: AppKind::Program,
             app_path: "C:\\Apps\\v1\\tool.exe".to_owned(),
             app_name: "tool.exe".to_owned(),
             signature_fingerprint: String::new(),
@@ -139,6 +143,7 @@ fn connection_log_query_filters_by_application_id_within_shared_name() {
     let second_id = store
         .upsert_application(&Application {
             id: 0,
+            kind: AppKind::Program,
             app_path: "C:\\Apps\\v2\\tool.exe".to_owned(),
             app_name: "tool.exe".to_owned(),
             signature_fingerprint: String::new(),
@@ -208,7 +213,7 @@ fn connection_log_query_orders_globally_by_bytes_received() {
                 src_ip: format!("10.0.0.{index}"),
                 src_port: 40_000 + index,
                 dst_ip: format!("93.184.216.{index}"),
-                dst_domain: format!("host{index}.example"),
+                dst_domain: RemoteName::confirmed(format!("host{index}.example")),
                 bytes_sent: 10,
                 bytes_received,
                 ..test_log(base + time::Duration::seconds(i64::from(index)))
@@ -257,7 +262,7 @@ fn connection_log_query_filters_by_protocol() {
                 src_port: 53,
                 dst_ip: "1.1.1.1".to_owned(),
                 dst_port: 53,
-                dst_domain: String::new(),
+                dst_domain: RemoteName::default(),
                 bytes_sent: 128,
                 bytes_received: 64,
                 ..test_log(base)
@@ -291,7 +296,7 @@ fn connection_log_query_filters_by_country_code() {
             NewConnectionLog {
                 src_port: 12_346,
                 dst_ip: "198.51.100.1".to_owned(),
-                dst_domain: "other.example".to_owned(),
+                dst_domain: RemoteName::confirmed("other.example"),
                 bytes_sent: 512,
                 bytes_received: 256,
                 country_code: "PR".to_owned(),
@@ -300,7 +305,7 @@ fn connection_log_query_filters_by_country_code() {
             NewConnectionLog {
                 src_port: 12_347,
                 dst_ip: "203.0.113.1".to_owned(),
-                dst_domain: "nl.example".to_owned(),
+                dst_domain: RemoteName::confirmed("nl.example"),
                 bytes_sent: 256,
                 bytes_received: 128,
                 country_code: "NL".to_owned(),
@@ -423,7 +428,7 @@ fn partially_specified_time_windows_filter_returned_rows() {
 
     let log = |dst_port: i32, timestamp, last_seen| NewConnectionLog {
         dst_port,
-        dst_domain: format!("host-{dst_port}"),
+        dst_domain: RemoteName::confirmed(format!("host-{dst_port}")),
         bytes_sent: 10,
         bytes_received: 10,
         last_seen,
@@ -453,7 +458,7 @@ fn partially_specified_time_windows_filter_returned_rows() {
         let mut domains: Vec<String> = page
             .logs
             .iter()
-            .map(|entry| entry.dst_domain.clone())
+            .map(|entry| entry.dst_domain.to_string())
             .collect();
         domains.sort();
         domains
@@ -558,29 +563,6 @@ fn history_uses_exact_subsecond_filter_and_retention_boundaries() {
             .logs[0]
             .timestamp,
         end
-    );
-}
-
-#[test]
-fn connection_log_conn_lookup_uses_the_identity_index() {
-    let (_file, store) = temp_store();
-    // Mirrors the lookup in `insert_connection_logs`: the identity triple
-    // must resolve through the composite identity index rather than scanning
-    // the table.
-    let plan: Vec<String> = store
-        .db
-        .query_map(
-            "EXPLAIN QUERY PLAN
-             SELECT id, dst_domain, conn_id, conn_pid, timestamp FROM connection_logs
-              WHERE (conn_id, conn_pid, timestamp) IN ((1, 2, 3))",
-            [],
-            |row| row.get::<_, String>(3),
-        )
-        .expect("query plan");
-    assert!(
-        plan.iter()
-            .any(|detail| detail.contains("idx_connection_logs_conn_identity")),
-        "conn lookup must use the identity index: {plan:?}"
     );
 }
 

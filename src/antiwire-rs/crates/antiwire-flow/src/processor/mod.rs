@@ -1,7 +1,5 @@
 use std::net::IpAddr;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use antiwire_events::{
@@ -9,22 +7,18 @@ use antiwire_events::{
 };
 use antiwire_geo::GeoIpLookup;
 use antiwire_platform::SiemExporter;
-use antiwire_policy::{DomainBlockSource, FIREWALL_RULE_LABEL, RuleEngine, Verdict};
-use antiwire_store::NewConnectionLog;
-use antiwire_tuning::SEEN_DOMAINS_CAP;
+use antiwire_policy::{AppIdentity, DomainBlockSource, FIREWALL_RULE_LABEL, RuleEngine, Verdict};
+use antiwire_store::{NewConnectionLog, Store};
 use arc_swap::ArcSwap;
-use lru::LruCache;
-use netmetrics_core::{
-    ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, ProcessInfo, Protocol, WINDOWS_SYSTEM_PID,
-};
+use netmetrics::{ByteDelta, DnsHints, FlowEvent, FlowKey, Opener, Owners, Protocol};
 use parking_lot::{Mutex, RwLock};
 use time::OffsetDateTime;
 
-use crate::app_resolver::{AppIdResolver, ResolvedApplication};
-use crate::correlator::DnsQueryCorrelator;
+use crate::app_resolver::AppIdResolver;
 use crate::domain_stats::{DomainLookupSnapshot, DomainLookupStats, HintSource};
+use crate::history::HistoryWriter;
 use crate::sanitize;
-use crate::store::DomainStore;
+use crate::sightings::DomainSightings;
 use crate::system_services::SystemAttributor;
 use crate::timestamps::unix_secs;
 
@@ -32,15 +26,11 @@ mod closed_names;
 mod dns_answers;
 mod dns_hints;
 mod domain_names;
-mod hint_scopes;
 mod newly_named;
 mod system_attribution;
 
-use closed_names::{ClosedNames, ReadyUpgrade};
+use closed_names::ClosedNames;
 use dns_answers::DnsAnswers;
-use domain_names::{needs_dns_sanitization, strip_inferred_suffix};
-use hint_scopes::HintScopes;
-pub(crate) use hint_scopes::Opening;
 pub(crate) use newly_named::NewlyNamed;
 
 /// How far the answer of one name lookup can be relied on.
@@ -75,6 +65,16 @@ impl Naming {
     pub(crate) fn open_at(self, at: Instant) -> bool {
         !self.lasting || self.provisional_at(at)
     }
+}
+
+/// A connection's opening, as far as naming it needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Opening {
+    /// Who opened it, and when.
+    pub(crate) opener: Opener,
+    /// When the tracker heard of it. The hints from before it opened have all
+    /// arrived within `HINTS_ARRIVE_WITHIN` of then.
+    pub(crate) heard_at: Instant,
 }
 
 /// What is asked of a connection's name as its row is written.
@@ -117,29 +117,20 @@ pub struct FlowProcessor {
     app_resolver: Arc<AppIdResolver>,
     geo: Option<Arc<ArcSwap<GeoIpLookup>>>,
     rule_engine: Arc<RwLock<RuleEngine>>,
-    store: Arc<dyn DomainStore>,
+    history: HistoryWriter,
     traffic_hub: TrafficStreamingHub,
     alerts: AlertPublisher,
     siem: SiemExporter,
-    correlator: Arc<DnsQueryCorrelator>,
-    dns_hints: RwLock<HintScopes>,
+    dns_hints: RwLock<DnsHints>,
     /// The last name each address was an answer for, for what no hint names.
     dns_answers: DnsAnswers,
-    /// Domains already recorded in `seen_domains`, so a repeated close does not
-    /// compile and run an `INSERT OR IGNORE` for a domain it has already seen.
-    /// A domain that falls out is announced again, which the store ignores.
-    seen_domains: Mutex<LruCache<String, ()>>,
-    /// Inferred-to-confirmed domain upgrades performed by enrichment.
-    domain_upgrades: AtomicU64,
+    sightings: DomainSightings,
     /// Which lookup step named each connection, and where hints came from.
     domain_stats: DomainLookupStats,
     /// Closed connections whose name could still change.
     closed_names: Mutex<ClosedNames>,
     /// Addresses DNS evidence has arrived for since the tracker last asked.
     newly_named: Mutex<NewlyNamed>,
-    /// Names for closed connections' written or queued rows, oldest first,
-    /// with write attempts left.
-    ready_domain_upgrades: Mutex<Vec<ReadyUpgrade>>,
     /// Rate-limited impersonation alert gate for system-service signatures.
     system_attributor: SystemAttributor,
 }
@@ -147,9 +138,7 @@ pub struct FlowProcessor {
 #[derive(Clone, Copy)]
 pub(crate) struct EnrichContext<'a> {
     pub(crate) key: &'a FlowKey,
-    pub(crate) flow_pid: u32,
-    pub(crate) app_path: &'a str,
-    pub(crate) app_name: &'a str,
+    pub(crate) app: &'a AppIdentity,
     pub(crate) request: NameRequest,
     pub(crate) geo_resolved: bool,
 }
@@ -159,41 +148,43 @@ impl FlowProcessor {
         clippy::too_many_arguments,
         reason = "each argument is a distinct collaborator of the processor"
     )]
-    pub fn with_correlator(
+    pub fn new(
         app_resolver: Arc<AppIdResolver>,
         geo: Option<Arc<ArcSwap<GeoIpLookup>>>,
         rule_engine: Arc<RwLock<RuleEngine>>,
-        store: Arc<impl DomainStore + 'static>,
+        store: Arc<Store>,
+        history: HistoryWriter,
         traffic_hub: TrafficStreamingHub,
         alerts: AlertPublisher,
         siem: SiemExporter,
-        correlator: Arc<DnsQueryCorrelator>,
     ) -> Self {
         Self {
             app_resolver,
             geo,
             rule_engine,
-            store,
+            sightings: DomainSightings::new(store, siem.clone()),
+            history,
             traffic_hub,
             alerts,
             siem,
-            correlator,
-            dns_hints: RwLock::new(HintScopes::new()),
+            dns_hints: RwLock::new(DnsHints::new()),
             dns_answers: DnsAnswers::new(),
-            seen_domains: Mutex::new(bounded(SEEN_DOMAINS_CAP)),
-            domain_upgrades: AtomicU64::new(0),
             domain_stats: DomainLookupStats::default(),
             closed_names: Mutex::new(ClosedNames::default()),
             newly_named: Mutex::new(NewlyNamed::default()),
-            ready_domain_upgrades: Mutex::new(Vec::new()),
             system_attributor: SystemAttributor::new(),
         }
     }
 
-    /// Number of inferred domains that process-scoped evidence upgraded.
-    #[must_use]
-    pub fn domain_upgrade_count(&self) -> u64 {
-        self.domain_upgrades.load(Ordering::Relaxed)
+    /// The writer this hands names over to.
+    #[cfg(test)]
+    pub(crate) fn history(&self) -> HistoryWriter {
+        self.history.clone()
+    }
+
+    /// Who had each PID, which the collector whose events this handles records.
+    pub(crate) fn owners(&self) -> &Owners {
+        self.app_resolver.processes().owners()
     }
 
     /// Counters for how connection domains were named.
@@ -202,117 +193,64 @@ impl FlowProcessor {
         self.domain_stats.snapshot()
     }
 
-    /// Takes in an event that is only evidence for naming others, and says
-    /// whether it did: a process start, a DNS query's caller, or a DNS answer.
+    /// Takes in an event that is only evidence for naming others, a DNS answer,
+    /// and says whether it did.
     ///
     /// Called on the collector thread, ahead of the events still queued for
     /// [`Self::handle_event`]. It takes locks held for one lookup or insert,
     /// and never waits for the store or asks the system anything. So an answer
     /// stays queued when naming its process means asking Windows what a
-    /// service host runs, which the tracker then does. A process stop stays
-    /// queued because it forgets the label that flows queued before it still
-    /// need.
+    /// service host runs, which the tracker then does.
     pub(crate) fn take_evidence(&self, event: &FlowEvent) -> bool {
         match event {
-            FlowEvent::DnsQuery(query) => {
-                if needs_dns_sanitization(&query.name) {
-                    let mut sanitized = query.clone();
-                    sanitized.name = sanitize::trimmed(&query.name, sanitize::MAX_DOMAIN_CHARS);
-                    self.correlator.record_query(&sanitized);
-                } else {
-                    self.correlator.record_query(query);
-                }
-            }
-            FlowEvent::ProcessStarted { process, seen } => {
-                self.app_resolver
-                    .processes()
-                    .process_started(process, *seen);
-                // A reused PID must not inherit its predecessor's names as
-                // confirmed. Hints recorded since the start are this process's.
-                if let Some(started) = self.process_start(process.pid, process.identity.start_ts) {
-                    self.dns_hints
-                        .write()
-                        .forget_before(process.pid, netmetrics::counting_sleep(started));
-                }
-            }
             #[cfg(windows)]
-            FlowEvent::DnsResolvedWithMetadata {
-                attribution,
-                observed_at,
-                ..
-            } if self
-                .app_resolver
-                .processes()
-                .must_ask(ReportedOwner::of(attribution).pid, *observed_at) =>
+            FlowEvent::DnsResolvedWithMetadata { attribution, .. }
+                if self.app_resolver.processes().must_ask(attribution) =>
             {
-                return false;
+                false
             }
-            FlowEvent::DnsResolvedWithMetadata { .. } => self.handle_event(event),
-            _ => return false,
+            FlowEvent::DnsResolvedWithMetadata { .. } => {
+                self.handle_event(event);
+                true
+            }
+            _ => false,
         }
-        true
     }
 
     /// Handles an event [`Self::take_evidence`] left, in the order the
     /// collector reported it.
     pub(crate) fn handle_event(&self, event: &FlowEvent) {
-        match event {
-            FlowEvent::DnsResolvedWithMetadata {
-                attribution,
-                answers,
-                query,
-                ttl_ms,
-                observed_at,
-            } => {
-                let pid = ReportedOwner::of(attribution).pid;
-                // Parsed once, which also canonicalizes IPv6 spellings and drops
-                // what is not an address.
-                let addresses: Vec<IpAddr> = answers
-                    .iter()
-                    .filter_map(|answer| answer.parse().ok())
-                    .collect();
-                self.record_hint(
-                    HintSource::Etw,
-                    pid,
-                    query,
-                    &addresses,
-                    *ttl_ms,
-                    *observed_at,
-                );
-            }
-            FlowEvent::ProcessStopped { pid, stopped } => {
-                self.app_resolver
-                    .processes()
-                    .process_stopped(*pid, *stopped);
-            }
-            _ => {}
-        }
-    }
-
-    /// The application of the owner netmet names for a flow. netmet names the process
-    /// that had the PID when the flow opened, never one that took the PID over since.
-    pub(crate) fn resolve_app(&self, meta: &FlowMeta) -> ResolvedApplication {
-        let identity = self.app_resolver.processes().identity_of(&meta.owner);
-        self.app_resolver.application_for(identity)
-    }
-
-    /// When the process of `pid` that netmet dates `start_ts` started, if it reported it.
-    pub(crate) fn process_start(&self, pid: u32, start_ts: u64) -> Option<Instant> {
-        self.app_resolver.processes().start_of(pid, start_ts)
-    }
-
-    /// Canonical identity for a flow with no observed PID at persist time.
-    pub(crate) fn unknown_no_owner(&self) -> (i32, String, String) {
-        self.app_resolver.unknown_no_owner()
+        let FlowEvent::DnsResolvedWithMetadata {
+            attribution,
+            answers,
+            query,
+            ttl_ms,
+            observed_at,
+        } = event
+        else {
+            return;
+        };
+        // Parsed once, which also canonicalizes IPv6 spellings and drops what is
+        // not an address.
+        let addresses: Vec<IpAddr> = answers
+            .iter()
+            .filter_map(|answer| answer.parse().ok())
+            .collect();
+        self.record_hint(
+            HintSource::Etw,
+            attribution,
+            query,
+            &addresses,
+            *ttl_ms,
+            *observed_at,
+        );
     }
 
     /// Enrich a log whose byte counters represent the flow's lifetime totals.
     /// Persistence deltas cannot establish whether traffic was actually blocked.
     ///
     /// `log.dst_domain` comes in as the name the row has now and leaves as
-    /// the name it should have, which `request` says how to arrive at. Where
-    /// the store would not take that name over its own, the log is marked as
-    /// replacing it.
+    /// the name it should have, which `request` says how to arrive at.
     ///
     /// Returns what the lookup said of its answer, or `None` when the name
     /// was kept as written.
@@ -320,7 +258,6 @@ impl FlowProcessor {
     pub(crate) fn enrich_connection_log(
         &self,
         key: &FlowKey,
-        flow_pid: u32,
         app_path: &str,
         app_name: &str,
         request: NameRequest,
@@ -329,9 +266,7 @@ impl FlowProcessor {
         self.enrich_connection_log_with_geo(
             EnrichContext {
                 key,
-                flow_pid,
-                app_path,
-                app_name,
+                app: &AppIdentity::program(app_path, app_name),
                 request,
                 geo_resolved: false,
             },
@@ -346,24 +281,14 @@ impl FlowProcessor {
     ) -> Option<Naming> {
         let EnrichContext {
             key,
-            flow_pid,
-            app_path,
-            app_name,
+            app,
             request,
             geo_resolved,
         } = ctx;
-        if log.app_id <= 0 {
-            if app_path.is_empty() {
-                log.app_id = self.app_resolver.unknown_no_owner().0;
-            } else {
-                log.app_id = self.app_resolver.get_or_create_app_id(app_path, app_name);
-            }
-        }
-
         let naming = match request {
             NameRequest::Keep => None,
             NameRequest::Judge { opening, replaces } => {
-                Some(self.name_log(key, flow_pid, app_path, opening, replaces, log))
+                Some(self.name_log(key, opening, replaces, log))
             }
         };
 
@@ -381,15 +306,15 @@ impl FlowProcessor {
         }
 
         let engine = self.rule_engine.read();
-        let eval_domain = strip_inferred_suffix(&log.dst_domain);
+        let eval_domain = log.dst_domain.as_str();
         // Nothing reports which side opened a flow, so it is judged as an outbound one. The
         // verdict only decides for a flow that moved no bytes, and a refused one of those is
         // an attempt to connect out: a refused inbound connection never reaches a socket.
-        let verdict = engine.evaluate_with_ip(app_path, key.remote_addr, eval_domain);
+        let verdict = engine.evaluate_with_ip(&app.path, key.remote_addr, eval_domain);
         if verdict == Some(Verdict::Block) {
             log.blocklist_names = antiwire_store::encode_blocklist_names(connection_block_labels(
                 &engine,
-                app_path,
+                &app.path,
                 eval_domain,
             ));
         }
@@ -414,14 +339,10 @@ impl FlowProcessor {
         self.traffic_hub.has_subscribers()
     }
 
-    pub(crate) fn byte_update_template(
-        key: &FlowKey,
-        app_name: &str,
-        app_path: &str,
-    ) -> Arc<TrafficEvent> {
+    pub(crate) fn byte_update_template(key: &FlowKey, app: &AppIdentity) -> Arc<TrafficEvent> {
         Arc::new(TrafficEvent {
-            app_name: app_name.to_owned(),
-            app_path: app_path.to_owned(),
+            app_name: app.name.clone(),
+            app_path: app.path.clone(),
             protocol: protocol_label(key.protocol).to_owned(),
             src_ip: key.local_addr.to_string(),
             src_port: u32::from(key.local_port),
@@ -469,7 +390,7 @@ impl FlowProcessor {
         if self.wants_byte_updates() {
             self.publish_byte_update_shared(
                 delta,
-                Self::byte_update_template(key, app_name, app_path),
+                Self::byte_update_template(key, &AppIdentity::program(app_path, app_name)),
                 now,
             );
         } else {
@@ -477,17 +398,12 @@ impl FlowProcessor {
         }
     }
 
-    pub(crate) fn publish_closed_flow(
-        &self,
-        app_path: &str,
-        app_name: &str,
-        log: &NewConnectionLog,
-    ) {
-        self.traffic_hub
-            .publish(traffic_event_from_log(app_name, app_path, log));
-        self.maybe_notify_blocked_traffic(app_name, log);
-        self.siem.queue_connection_event(log, app_name, app_path);
-        self.maybe_queue_new_domain(log, app_name, app_path);
+    pub(crate) fn publish_closed_flow(&self, app: &AppIdentity, log: &NewConnectionLog) {
+        self.traffic_hub.publish(traffic_event_from_log(app, log));
+        self.maybe_notify_blocked_traffic(&app.name, log);
+        self.siem.queue_connection_event(log, &app.name, &app.path);
+        self.sightings
+            .note(log.dst_domain.as_str(), log.last_seen, app);
     }
 
     fn maybe_notify_blocked_traffic(&self, app_name: &str, log: &NewConnectionLog) {
@@ -495,7 +411,7 @@ impl FlowProcessor {
             return;
         }
         let app_name = sanitize::trimmed(app_name, sanitize::MAX_NAME_CHARS);
-        let domain = sanitize::text(log.dst_domain.trim(), sanitize::MAX_NAME_CHARS);
+        let domain = sanitize::text(&log.dst_domain.to_string(), sanitize::MAX_NAME_CHARS);
         let message = if domain.is_empty() {
             format!(
                 "Blocked connection to {ip}:{port} from {app_name}.",
@@ -521,37 +437,12 @@ impl FlowProcessor {
     }
 }
 
-/// Which process netmet says owns a flow: its PID, zero for none, and the creation time
-/// it gives. The kernel is the System process's PID on Windows and no owner elsewhere.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ReportedOwner {
-    pub(crate) pid: u32,
-    pub(crate) start_ts: Option<u64>,
-}
-
-impl ReportedOwner {
-    pub(crate) fn of(owner: &Owner) -> Self {
-        let (pid, start_ts) = match owner {
-            Owner::Process(ProcessInfo { pid, identity }) => (*pid, Some(identity.start_ts)),
-            Owner::Partial { pid, start_ts, .. } => (*pid, Some(*start_ts)),
-            Owner::Kernel if cfg!(windows) => (WINDOWS_SYSTEM_PID, None),
-            _ => (0, None),
-        };
-        Self { pid, start_ts }
-    }
-}
-
 /// The protocol name a connection log stores.
 pub(crate) fn protocol_label(protocol: Protocol) -> &'static str {
     match protocol {
         Protocol::Tcp => "TCP",
         Protocol::Udp => "UDP",
     }
-}
-
-/// An LRU holding at most `capacity` entries, and at least one.
-fn bounded<K: std::hash::Hash + Eq, V>(capacity: usize) -> LruCache<K, V> {
-    LruCache::new(NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN))
 }
 
 fn connection_block_labels(engine: &RuleEngine, app_path: &str, dest_domain: &str) -> Vec<String> {
@@ -580,18 +471,19 @@ fn verdict_to_action(verdict: Option<Verdict>) -> String {
     }
 }
 
-fn traffic_event_from_log(app_name: &str, app_path: &str, log: &NewConnectionLog) -> TrafficEvent {
+fn traffic_event_from_log(app: &AppIdentity, log: &NewConnectionLog) -> TrafficEvent {
     TrafficEvent {
         kind: TrafficEventKind::FlowRecord,
         timestamp: unix_secs(log.timestamp),
-        app_name: app_name.to_owned(),
-        app_path: app_path.to_owned(),
+        app_name: app.name.clone(),
+        app_path: app.path.clone(),
         protocol: log.protocol.clone(),
         src_ip: log.src_ip.clone(),
         src_port: i32_to_u32(log.src_port),
         dst_ip: log.dst_ip.clone(),
         dst_port: i32_to_u32(log.dst_port),
-        dst_domain: log.dst_domain.clone(),
+        dst_domain: log.dst_domain.as_str().to_owned(),
+        dst_domain_inferred: log.dst_domain.is_inferred(),
         bytes_sent: i64_to_u64(log.bytes_sent),
         bytes_received: i64_to_u64(log.bytes_received),
         action: log.action_taken.clone(),

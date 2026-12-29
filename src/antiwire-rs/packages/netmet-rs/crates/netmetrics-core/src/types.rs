@@ -1,4 +1,4 @@
-use crate::{Timestamp, canonicalize_ip, unspecified_address, wildcards_covering};
+use crate::{Timestamp, unspecified_address, wildcards_covering};
 use std::net::IpAddr;
 use std::time::Instant;
 
@@ -101,8 +101,8 @@ impl FlowKey {
     #[doc(hidden)]
     #[must_use]
     pub fn canonical(self) -> Self {
-        let local_addr = canonicalize_ip(self.local_addr);
-        let remote_addr = canonicalize_ip(self.remote_addr);
+        let local_addr = self.local_addr.to_canonical();
+        let remote_addr = self.remote_addr.to_canonical();
         Self {
             local_addr: in_family_of(local_addr, remote_addr),
             remote_addr: in_family_of(remote_addr, local_addr),
@@ -226,7 +226,7 @@ impl SocketCookie {
 }
 
 /// Stable process identity across PID reuse.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ProcessIdentity {
     /// Best available executable path.
     pub executable: String,
@@ -246,15 +246,13 @@ pub struct ProcessIdentity {
 
 impl ProcessIdentity {
     /// Whether the identity names the process by path or name, not just its start time.
-    #[must_use]
-    pub fn is_usable(&self) -> bool {
+    pub(crate) fn is_usable(&self) -> bool {
         !self.executable.is_empty() || !self.name.is_empty()
     }
 
     /// Whether `executable` is a path, not a bare file name: Windows' rundown and process
     /// stops give only the name of the image.
-    #[must_use]
-    pub fn has_path(&self) -> bool {
+    pub(crate) fn has_path(&self) -> bool {
         self.executable.contains(['\\', '/'])
     }
 
@@ -270,7 +268,7 @@ impl ProcessIdentity {
 }
 
 /// Process identity together with its current PID.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ProcessInfo {
     /// Operating-system process identifier.
     pub pid: u32,
@@ -279,7 +277,7 @@ pub struct ProcessInfo {
 }
 
 /// Who owns a flow, as far as the sources tell.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum Owner {
     /// A process, named by the path of its program.
@@ -311,6 +309,17 @@ impl Owner {
             Self::Kernel | Self::Unknown(_) => None,
         }
     }
+
+    /// When the owning process was created, in Unix epoch milliseconds, when that is known.
+    #[must_use]
+    pub fn start_ts(&self) -> Option<u64> {
+        let start_ts = match self {
+            Self::Process(process) => process.identity.start_ts,
+            Self::Partial { start_ts, .. } => *start_ts,
+            Self::Kernel | Self::Unknown(_) => 0,
+        };
+        (start_ts > 0).then_some(start_ts)
+    }
 }
 
 /// Why a flow's owner is not known.
@@ -320,7 +329,9 @@ pub enum UnknownCause {
     /// No source named the flow's owner.
     NoSource,
     /// Sockets of several processes were bound to the flow's local port, and nothing said
-    /// which of them the flow is of. Only Windows tells, and only of UDP.
+    /// which of them the flow is of. Only Windows tells, and only of UDP. Also said of who
+    /// asked a DNS question, on every platform, when several processes had the socket it
+    /// came from.
     SharedPort,
     /// The native source is unavailable, and the socket-table fallback that reported the
     /// flow ([`DegradeReason::SnapshotOnly`]) did not name its owner. On Windows also: the
@@ -331,26 +342,22 @@ pub enum UnknownCause {
     /// `nscd`) sent for whichever process asked it. Only Linux tells, and only of DNS
     /// events: a flow of the resolver's own stays the resolver's.
     ViaSystemResolver,
+    /// Several processes asked for the name of a DNS question at about the same time, and
+    /// nothing said which of them asked it. No flow is unknown for this.
+    SeveralAsked,
     /// The process that used the socket is outside the collector's PID namespace, which
     /// cannot name it: a process on the host or in another container, seen by a collector
     /// in a container. Only Linux tells.
     OutsideNamespace,
 }
 
-/// Attribution attached to flow lifecycle events.
+/// Who opened a flow, and when.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FlowMeta {
-    /// The flow's owner, which a later event may name better: a flow keeps the first
-    /// process it is given, and is renamed only for that process's path or for the
-    /// process that had its PID when it opened.
+    /// The flow's owner, which a later [`FlowEvent::OwnerChanged`] may name better.
     pub owner: Owner,
     /// When it opened.
     pub opened: Timestamp,
-    /// Per-socket identity, when the platform exposed one for this observation.
-    ///
-    /// Absent is common and never means "different socket": UDP on Windows, inferred opens,
-    /// and any flow seen before its backend could resolve a token all report `None`.
-    pub cookie: Option<SocketCookie>,
 }
 
 /// Incremental byte counts. Values are never absolute counters.
@@ -462,7 +469,7 @@ pub struct DnsCorrelationId {
     pub query_blob: Option<u64>,
 }
 
-/// A DNS query as a backend observed it, before the collector names who asked.
+/// A DNS query as a backend observed it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DnsQueryObservation {
     /// Query name.
@@ -473,23 +480,6 @@ pub struct DnsQueryObservation {
     pub correlation: DnsCorrelationId,
     /// When the event happened.
     pub at: Instant,
-}
-
-/// DNS query event carrying the query name and caller attribution.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DnsQueryEvent {
-    /// Query name.
-    pub name: String,
-    /// Requesting and resolver caller identity.
-    pub caller: DnsCallerIdentity,
-    /// Correlation identifiers (`ActivityId`, `QueryBlob`).
-    pub correlation: DnsCorrelationId,
-    /// When the event happened.
-    pub at: Instant,
-    /// Who asked: the process `caller.requesting_pid` names, as the collector knows it, or
-    /// why no process is named. A query a system resolver sent for others is
-    /// `Unknown(ViaSystemResolver)`, and its PID is then `caller.resolver_pid`.
-    pub requester: Owner,
 }
 
 /// Requests to deliver DNS events ahead of the event source's own timer, and
@@ -505,10 +495,22 @@ pub struct DnsFlushStats {
 }
 
 /// Unified event stream emitted on every supported operating system.
+///
+/// The events of one flow come in order, and its [`FlowKey`] is all that tells it from the
+/// others: a flow is opened once, then its owner may change, it moves bytes and it may
+/// finish, and it is closed once. Nothing is said of a key before its flow opens or after it
+/// closes, and a new flow on the same key opens only after the old one has closed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FlowEvent {
     /// A flow became visible to the native source.
     Opened(FlowKey, FlowMeta),
+    /// An open flow's owner is known better than it was, and is this one from here on.
+    ///
+    /// A flow keeps the first process it is given, and is renamed only for more of that
+    /// process, such as its path, or for the process that had its PID when it opened. On
+    /// Windows, one first owned by the kernel, which sends for others, takes the first user
+    /// process.
+    OwnerChanged(FlowKey, Owner),
     /// A flow's TCP connection is no longer established, and its socket is still open.
     ///
     /// This end has sent its FIN: the application shut down its sending side and may still
@@ -520,29 +522,16 @@ pub enum FlowEvent {
     /// that sees a connection change state: Linux eBPF and macOS packet capture. Windows
     /// and the socket-table fallbacks report only `Closed`.
     Finishing(FlowKey),
-    /// A flow terminated or aged out.
-    Closed(FlowKey, FlowMeta),
+    /// A flow ended, owned by the owner last named for it: its socket closed, or nothing had
+    /// been heard of it for 30 minutes and, of a TCP connection, the socket table no longer
+    /// shows it.
+    Closed(FlowKey),
     /// Incremental byte accounting for a flow.
     Bytes(FlowKey, ByteDelta),
-    /// A process began, or was found running.
-    ProcessStarted {
-        /// The process.
-        process: ProcessInfo,
-        /// A moment it ran at: when it started, or when it was found running or, had its
-        /// start not been reported, stopping.
-        seen: Timestamp,
-    },
-    /// A process ended.
-    ProcessStopped {
-        /// Process identifier.
-        pid: u32,
-        /// When it ended.
-        stopped: Timestamp,
-    },
     /// DNS side-channel information with native TTL and attribution provenance.
     DnsResolvedWithMetadata {
-        /// Who asked, as for [`DnsQueryEvent::requester`]. An answer no process is named
-        /// for is only safe as a system-wide hint.
+        /// Who asked, or why no process is named. An answer no process is named for is
+        /// only safe as a system-wide hint.
         attribution: Owner,
         /// Normalized queried domain.
         query: String,
@@ -553,8 +542,6 @@ pub enum FlowEvent {
         /// When the answer was observed.
         observed_at: Instant,
     },
-    /// Process-level DNS query attempt.
-    DnsQuery(DnsQueryEvent),
     /// Collection continues with reduced fidelity.
     Degraded {
         /// Normalized degradation reason.

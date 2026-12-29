@@ -7,12 +7,13 @@
 
 mod active;
 mod attribution;
+mod client_socket;
 mod collector;
 mod config;
 pub mod dns_divert;
-pub mod endpoint_owner;
-pub mod owner_cache;
-mod sockets;
+mod dns_hints;
+mod owner_cache;
+mod owners;
 pub mod windivert;
 
 /// The backend crate for the OS this is built for, with its backend as `NativeBackend`.
@@ -29,25 +30,23 @@ pub use active::{SocketCount, active_connection_count};
 pub use attribution::{
     attribution_stats, dns_event_flush_stats, event_clock_lag, request_dns_event_flush,
 };
+pub use client_socket::{ClientSocket, OwnerLookup, TableRead, TableUse};
 #[cfg(feature = "test-support")]
 pub use collector::journal::{
     HoldCounts, HoldJournal, HoldRelease, Release as HoldReason, hold_counts, start_hold_journal,
     take_hold_journal,
 };
-#[cfg(target_os = "linux")]
-pub use collector::system_resolver::is_system_resolver;
 pub use collector::{Collector, FlowConsumer};
 pub use config::CollectorBuilder;
+pub use dns_hints::{DnsHints, HintedName, Opener};
+/// One accepted TCP connection, whose owner is remembered once found. Make one for each
+/// connection a server accepts, from the addresses of its client and of the server.
+pub use netmetrics_core::endpoint_owner::TcpConnection;
 pub use netmetrics_core::{
-    AttributionStats, ByteDelta, CookieSource, DegradeReason, DnsCallerIdentity, DnsCorrelationId,
-    DnsFlushStats, DnsQueryEvent, FlowEvent, FlowKey, FlowMeta, LocalEndpoint, MetricsError, Owner,
-    Ownership, ProcessIdentity, ProcessInfo, Protocol, SocketCookie, SocketOwnerSnapshot,
-    UnknownCause,
+    AttributionStats, ByteDelta, DegradeReason, DnsFlushStats, FlowEvent, FlowKey, FlowMeta,
+    MetricsError, Owner, Ownership, ProcessIdentity, ProcessInfo, Protocol, Timestamp,
+    UnknownCause, time_between,
 };
-#[cfg(target_os = "linux")]
-pub use netmetrics_linux::process_executable;
 #[cfg(target_os = "macos")]
 pub use netmetrics_macos::PfReference;
-pub use netmetrics_sys::counting_sleep;
-pub use owner_cache::SocketOwnerCache;
-pub use sockets::socket_owner_snapshot_for;
+pub use owners::{Asker, Owners};

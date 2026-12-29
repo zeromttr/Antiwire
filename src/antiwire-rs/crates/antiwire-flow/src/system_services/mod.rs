@@ -28,87 +28,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use moka::sync::Cache;
-use netmetrics_core::{FlowKey, Protocol};
+use netmetrics::{FlowKey, Protocol};
 
 use antiwire_tuning::{IMPERSONATION_ALERT_CACHE_CAP, IMPERSONATION_ALERT_TTL_SECS};
 
-use crate::process_resolver::ResolvedIdentity;
 #[cfg(any(test, target_os = "windows"))]
 use crate::process_resolver::is_system_host_binary;
+use antiwire_policy::AppIdentity;
 
 mod tables;
-
-/// Canonical `System` application identity. The path is synthetic (see
-/// `process_resolver`), so it neither raises new-application alerts nor joins
-/// any real program's row.
-pub(crate) const SYSTEM_APP_PATH: &str = "System";
-pub(crate) const SYSTEM_APP_NAME: &str = "system";
-
-/// Returns true for the canonical `System` identity the classifier folds to.
-pub(crate) fn is_system_identity(app_path: &str, app_name: &str) -> bool {
-    app_path.eq_ignore_ascii_case(SYSTEM_APP_PATH) && app_name.eq_ignore_ascii_case(SYSTEM_APP_NAME)
-}
-
-/// A host, as far as telling its DNS resolver from other processes goes.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ResolverHost {
-    #[cfg(any(test, windows))]
-    Windows,
-    #[cfg(any(test, target_os = "macos"))]
-    Macos,
-    #[cfg(target_os = "linux")]
-    Linux,
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    Other,
-}
-
-impl ResolverHost {
-    #[cfg(windows)]
-    pub(crate) const CURRENT: Self = Self::Windows;
-    #[cfg(target_os = "macos")]
-    pub(crate) const CURRENT: Self = Self::Macos;
-    #[cfg(target_os = "linux")]
-    pub(crate) const CURRENT: Self = Self::Linux;
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    pub(crate) const CURRENT: Self = Self::Other;
-}
-
-/// Whether `owner` is, or may be, `host`'s DNS resolver, which sends queries
-/// for the processes that ask it: on Windows and macOS a `SystemDns` owner of
-/// the host's allowlist (the DNS Client, `dns.exe` and Internet Connection
-/// Sharing on Windows, `mDNSResponder` on macOS), and on Linux a system
-/// resolver as netmet knows one (`netmetrics::is_system_resolver`).
-///
-/// The set is closed, and the resolvers a user runs are not in it: a
-/// forwarder such as `dnsmasq` or Pi-hole outside a system directory, Acrylic,
-/// or `tailscaled` counts as any other process. A block it sends for a caller
-/// is then filed under the forwarder, not the caller. Telling those apart by
-/// the port-53 listener they hold would need the socket table, which the block
-/// recorder does not read.
-pub(crate) fn is_dns_resolver(host: ResolverHost, owner: &ResolvedIdentity) -> bool {
-    let path = owner.path.as_str();
-    match host {
-        #[cfg(any(test, windows))]
-        // A service host whose services are not known yet (the SCM lookup
-        // failed) may be the DNS Client's, so it counts as one.
-        ResolverHost::Windows => {
-            windows().allows(SystemService::SystemDns, path, &owner.name)
-                || is_system_host_binary(path, "svchost.exe")
-        }
-        #[cfg(any(test, target_os = "macos"))]
-        ResolverHost::Macos => macos().allows(SystemService::SystemDns, path, &owner.name),
-        #[cfg(target_os = "linux")]
-        ResolverHost::Linux => netmetrics::is_system_resolver(path),
-        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-        ResolverHost::Other => false,
-    }
-}
 
 /// Whether `owner` is the service host running the Windows DNS Client
 /// (`Dnscache`), which resolves names for other processes, as the allowlist
 /// names it ([`tables::DNS_CLIENT`]).
 #[cfg(any(test, windows))]
-pub(crate) fn hosts_dns_client(owner: &ResolvedIdentity) -> bool {
+pub(crate) fn hosts_dns_client(owner: &AppIdentity) -> bool {
     tables::DNS_CLIENT.matches(windows(), &owner.path, &owner.name)
 }
 
@@ -179,23 +113,22 @@ pub(crate) enum SystemVerdict {
 /// resolves normally), so no variant is needed for it here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OwnerEvidence<'a> {
-    /// A PID was observed but resolution produced no real executable
-    /// (empty path or a synthetic placeholder).
+    /// The owner is not a program with a known executable.
     Unresolved,
     /// Owner resolved to a real executable identity.
     Known { path: &'a str, name: &'a str },
 }
 
 impl<'a> OwnerEvidence<'a> {
-    /// Evidence for a resolved identity. An empty path or a synthetic
-    /// placeholder carries no executable to verify against the allowlist, so it
-    /// can neither fold nor impersonate.
-    pub(crate) fn from_identity(path: &'a str, name: &'a str) -> Self {
-        if path.is_empty() || crate::process_resolver::is_synthetic_path(path) {
-            Self::Unresolved
-        } else {
-            Self::Known { path, name }
-        }
+    /// Evidence for a resolved identity. An owner without an executable has nothing to
+    /// verify against the allowlist, so it can neither fold nor impersonate.
+    pub(crate) fn from_identity(owner: &'a AppIdentity) -> Self {
+        owner
+            .executable()
+            .map_or(Self::Unresolved, |path| Self::Known {
+                path,
+                name: &owner.name,
+            })
     }
 }
 
@@ -727,14 +660,7 @@ mod tests {
     /// Only a real service host labelled with the DNS Client hosts it.
     #[test]
     fn the_dns_client_host_is_the_allowlisted_one() {
-        let hosts = |path: &str, name: &str| {
-            let owner = ResolvedIdentity {
-                path: path.to_owned(),
-                name: name.to_owned(),
-                start_ts: 0,
-            };
-            hosts_dns_client(&owner)
-        };
+        let hosts = |path: &str, name: &str| hosts_dns_client(&AppIdentity::program(path, name));
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
         let shared = format!(r"{root}\System32\svchost.exe::Dnscache,NlaSvc");
         assert!(hosts(&shared, "Dnscache,NlaSvc (svchost.exe)"));

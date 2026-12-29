@@ -6,14 +6,14 @@ use std::sync::Arc;
 use antiwire_ai::RegistrationEvidence;
 use antiwire_lookup::Registration;
 use antiwire_store::{
-    DeletionFence, DomainDecision, DomainDecisionPage, DomainDecisionQuery, Store, StoreError,
+    DeletionFence, DomainDecision, DomainDecisionPage, DomainDecisionQuery, SettingsFeed, Store,
+    StoreError,
 };
 use time::OffsetDateTime;
 
 use crate::context::ServiceContext;
 use crate::domain_lookup::registration_row;
 use crate::lookup_clients::{ClassifierSource, LookupClients, RegistryClient};
-use crate::settings_feed::SettingsFeed;
 
 #[cfg(test)]
 mod tests;

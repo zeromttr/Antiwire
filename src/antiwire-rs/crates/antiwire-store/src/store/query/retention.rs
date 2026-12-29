@@ -29,14 +29,6 @@ impl Store {
                 SELECT id FROM connection_logs WHERE timestamp < ?1 ORDER BY timestamp LIMIT ?2)",
             connection_cutoff,
         )?;
-        // Bound the liveness set: a query can never again return a connection
-        // whose start was purged. A full batch may leave older rows for the
-        // next pass, and those keep their liveness until they are gone.
-        if connections < u64::from(LOG_RETENTION_PURGE_BATCH_SIZE) {
-            self.active_conns
-                .lock()
-                .retain(|(_, _, start)| *start >= connection_cutoff);
-        }
 
         let buckets = self.purge_batch(
             "DELETE FROM activity_buckets WHERE bucket_start IN (

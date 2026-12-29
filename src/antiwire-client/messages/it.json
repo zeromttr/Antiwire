@@ -794,6 +794,7 @@
   "records_lookup_failed": "La ricerca non è stata completata: {message}",
   "records_lookup_invalid_domain": "Questo record non contiene un dominio che si possa cercare.",
   "records_lookup_not_public": "{domain} non è un nome di dominio pubblico, quindi nessun registro lo gestisce.",
+  "records_domain_inferred": "{domain} (dedotto)",
   "records_lookup_inferred": "Questo nome è stato dedotto dal traffico DNS e non visto richiesto, quindi la connessione potrebbe essere andata a un altro sito.",
   "records_lookup_group_domain": "Dominio",
   "records_lookup_group_dns": "DNS",

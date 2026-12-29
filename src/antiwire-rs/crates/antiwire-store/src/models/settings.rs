@@ -1,18 +1,14 @@
 //! The daemon's settings, their defaults and their accepted values.
 
 use antiwire_secrets::SecretBytes;
-use time::OffsetDateTime;
 
-/// Daemon configuration persisted as a singleton row (`id = 1`).
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "mirrors the settings table, one column per flag"
-)]
+use crate::ai_categories::AiCategorySettings;
+
+/// What the user chose for the daemon to do.
+#[expect(clippy::struct_excessive_bools, reason = "each is a switch of its own")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonSetting {
-    pub id: i32,
     pub siem_enabled: bool,
-    pub wazuh_transport: String,
     pub wazuh_file_path: String,
     pub wazuh_manager_host: String,
     pub wazuh_manager_port: i32,
@@ -34,32 +30,8 @@ pub struct DaemonSetting {
     /// `proactive` classifies before answering. `retroactive` answers first,
     /// then blocks the next query when the saved score meets a block action.
     pub ai_decision_mode: String,
-    pub ai_confidence_advertising: i32,
-    pub ai_confidence_tracking: i32,
-    pub ai_confidence_telemetry: i32,
-    pub ai_confidence_analytics: i32,
-    pub ai_confidence_malicious: i32,
-    pub ai_confidence_fraud: i32,
-    pub ai_confidence_cryptomining: i32,
-    pub ai_confidence_tunnel: i32,
-    /// Whether each classification category is considered at all.
-    pub ai_advertising_enabled: bool,
-    /// `block` enforces the decision; `record` only logs it.
-    pub ai_advertising_action: String,
-    pub ai_tracking_enabled: bool,
-    pub ai_tracking_action: String,
-    pub ai_telemetry_enabled: bool,
-    pub ai_telemetry_action: String,
-    pub ai_analytics_enabled: bool,
-    pub ai_analytics_action: String,
-    pub ai_malicious_enabled: bool,
-    pub ai_malicious_action: String,
-    pub ai_fraud_enabled: bool,
-    pub ai_fraud_action: String,
-    pub ai_cryptomining_enabled: bool,
-    pub ai_cryptomining_action: String,
-    pub ai_tunnel_enabled: bool,
-    pub ai_tunnel_action: String,
+    /// What to do with a domain, for each thing it can be rated for.
+    pub ai_categories: AiCategorySettings,
     /// When set, an advanced check stores the registration record.
     pub save_domain_lookups: bool,
     pub log_retention_enabled: bool,
@@ -72,7 +44,6 @@ pub struct DaemonSetting {
     pub hosts_blocklist_enabled: bool,
     pub hosts_blocklist_selected_lists: String,
     pub hosts_blocklist_update_frequency: String,
-    pub hosts_blocklist_last_updated: OffsetDateTime,
     pub hosts_blocklist_custom_urls: String,
     pub notify_every_connection: bool,
     pub notify_new_connection: bool,
@@ -112,25 +83,10 @@ pub struct DaemonSetting {
     pub dns_bypass_blocking_enabled: bool,
     pub network_mapping_auto_enabled: bool,
     pub network_mapping_interval_minutes: i32,
-    pub network_mapping_baseline_established: bool,
-    pub oui_database_last_updated: OffsetDateTime,
-    pub geoip_database_last_updated: OffsetDateTime,
-    pub updated_at: OffsetDateTime,
 }
 
 fn default_ai_decision_mode() -> String {
     "retroactive".to_owned()
-}
-
-/// The score a category requires until the user picks another.
-const DEFAULT_AI_CONFIDENCE: i32 = 80;
-
-/// Lowest score a category can require. Below this, classifications are too
-/// uncertain to treat as a decision.
-pub const MIN_AI_CONFIDENCE: i32 = 60;
-
-pub fn clamp_ai_confidence(value: i32) -> i32 {
-    value.clamp(MIN_AI_CONFIDENCE, 100)
 }
 
 pub(crate) fn normalize_ai_decision_mode(mode: &str) -> String {
@@ -139,10 +95,6 @@ pub(crate) fn normalize_ai_decision_mode(mode: &str) -> String {
     } else {
         default_ai_decision_mode()
     }
-}
-
-fn default_ai_action() -> String {
-    "record".to_owned()
 }
 
 fn default_update_channel() -> String {
@@ -158,15 +110,6 @@ pub fn normalize_update_channel(channel: &str) -> String {
         "beta" => "beta".to_owned(),
         "nightly" => "nightly".to_owned(),
         _ => default_update_channel(),
-    }
-}
-
-/// Coerces a stored action to `block` or `record`, defaulting to `record`.
-pub(crate) fn normalize_ai_action(action: &str) -> String {
-    if action == "block" {
-        "block".to_owned()
-    } else {
-        default_ai_action()
     }
 }
 
@@ -222,9 +165,7 @@ pub enum DnsBypass {
 impl Default for DaemonSetting {
     fn default() -> Self {
         Self {
-            id: 1,
             siem_enabled: false,
-            wazuh_transport: "file".to_owned(),
             wazuh_file_path: String::new(),
             wazuh_manager_host: String::new(),
             wazuh_manager_port: 514,
@@ -243,30 +184,7 @@ impl Default for DaemonSetting {
             ai_enabled: false,
             ai_api_key: SecretBytes::default(),
             ai_decision_mode: default_ai_decision_mode(),
-            ai_confidence_advertising: DEFAULT_AI_CONFIDENCE,
-            ai_confidence_tracking: DEFAULT_AI_CONFIDENCE,
-            ai_confidence_telemetry: DEFAULT_AI_CONFIDENCE,
-            ai_confidence_analytics: DEFAULT_AI_CONFIDENCE,
-            ai_confidence_malicious: DEFAULT_AI_CONFIDENCE,
-            ai_confidence_fraud: DEFAULT_AI_CONFIDENCE,
-            ai_confidence_cryptomining: DEFAULT_AI_CONFIDENCE,
-            ai_confidence_tunnel: DEFAULT_AI_CONFIDENCE,
-            ai_advertising_enabled: true,
-            ai_advertising_action: default_ai_action(),
-            ai_tracking_enabled: true,
-            ai_tracking_action: default_ai_action(),
-            ai_telemetry_enabled: true,
-            ai_telemetry_action: default_ai_action(),
-            ai_analytics_enabled: true,
-            ai_analytics_action: default_ai_action(),
-            ai_malicious_enabled: true,
-            ai_malicious_action: default_ai_action(),
-            ai_fraud_enabled: true,
-            ai_fraud_action: default_ai_action(),
-            ai_cryptomining_enabled: true,
-            ai_cryptomining_action: default_ai_action(),
-            ai_tunnel_enabled: true,
-            ai_tunnel_action: default_ai_action(),
+            ai_categories: AiCategorySettings::default(),
             save_domain_lookups: false,
             log_retention_enabled: true,
             log_retention_days: antiwire_tuning::DEFAULT_LOG_RETENTION_DAYS,
@@ -278,7 +196,6 @@ impl Default for DaemonSetting {
             hosts_blocklist_enabled: false,
             hosts_blocklist_selected_lists: "hagezi_light".to_owned(),
             hosts_blocklist_update_frequency: "24hours".to_owned(),
-            hosts_blocklist_last_updated: OffsetDateTime::UNIX_EPOCH,
             hosts_blocklist_custom_urls: String::new(),
             notify_every_connection: false,
             notify_new_connection: false,
@@ -301,10 +218,6 @@ impl Default for DaemonSetting {
             dns_bypass_blocking_enabled: false,
             network_mapping_auto_enabled: false,
             network_mapping_interval_minutes: 30,
-            network_mapping_baseline_established: false,
-            oui_database_last_updated: OffsetDateTime::UNIX_EPOCH,
-            geoip_database_last_updated: OffsetDateTime::UNIX_EPOCH,
-            updated_at: OffsetDateTime::now_utc(),
         }
     }
 }

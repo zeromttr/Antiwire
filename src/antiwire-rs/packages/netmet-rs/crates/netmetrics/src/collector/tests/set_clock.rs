@@ -23,11 +23,6 @@ fn set_identity(step: i64, identity: &mut ProcessIdentity) {
     identity.start_ts = date(step, identity.start_ts);
 }
 
-fn set_meta(step: i64, meta: &mut FlowMeta) {
-    meta.opened.unix_ms = date(step, meta.opened.unix_ms);
-    set_owner(step, &mut meta.owner);
-}
-
 fn set_owner(step: i64, owner: &mut Owner) {
     if let Owner::Process(process) = owner {
         set_identity(step, &mut process.identity);
@@ -53,7 +48,7 @@ fn sourced(step: i64, mut event: BackendEvent) -> BackendEvent {
                 set_identity(step, identity);
             }
         }
-        BackendEvent::DnsQuery(_)
+        BackendEvent::DnsResolved(_)
         | BackendEvent::OwnerKeyed { .. }
         | BackendEvent::UdpBound { .. }
         | BackendEvent::UdpClosed(_)
@@ -70,14 +65,13 @@ fn sourced(step: i64, mut event: BackendEvent) -> BackendEvent {
 fn published(step: i64, mut event: FlowEvent) -> FlowEvent {
     let set = |time: &mut Timestamp| time.unix_ms = date(step, time.unix_ms);
     match &mut event {
-        FlowEvent::Opened(_, meta) | FlowEvent::Closed(_, meta) => set_meta(step, meta),
-        FlowEvent::DnsQuery(query) => set_owner(step, &mut query.requester),
-        FlowEvent::ProcessStarted { process, seen } => {
-            set(seen);
-            set_identity(step, &mut process.identity);
+        FlowEvent::Opened(_, meta) => {
+            set(&mut meta.opened);
+            set_owner(step, &mut meta.owner);
         }
-        FlowEvent::ProcessStopped { stopped, .. } => set(stopped),
-        FlowEvent::Bytes(..) => {}
+        FlowEvent::OwnerChanged(_, owner) => set_owner(step, owner),
+        FlowEvent::DnsResolvedWithMetadata { attribution, .. } => set_owner(step, attribution),
+        FlowEvent::Bytes(..) | FlowEvent::Closed(..) => {}
         other => panic!("no script publishes {other:?}"),
     }
     event
@@ -106,7 +100,7 @@ fn keys_expected(start_key: u64) -> Step {
 }
 
 /// Every script, each with what it is of, the processes known by the start key `start_key`
-/// or, for zero, by none. In all of them every flow and question is named, and every flow
+/// or, for zero, by none. In all of them every flow and DNS answer is named, and every flow
 /// closes, while nothing sets the clock.
 fn scripts(start_key: u64) -> Vec<(String, Vec<Step>)> {
     let mut scripts = opened_after(start_key);
@@ -151,7 +145,7 @@ fn opened_after(start_key: u64) -> Vec<(String, Vec<Step>)> {
             format!("a program started just before, that connects {after} ms after"),
             vec![
                 Event(SET_AT - 90, started(42, of(SET_AT - 100))),
-                Event(created, question(42, created - 1)),
+                Event(created, answered(42, created - 1)),
                 Event(created, opened_keyed(tcp, created, start_key)),
                 Event(created + 1, reached(created)),
                 Event(
@@ -261,12 +255,9 @@ fn a_set_clock_changes_the_dates_and_nothing_else() {
             .map(|(name, script)| (name, trace_held(script)))
             .collect();
         for (name, events) in &unset {
-            let last = events.iter().rev().find_map(|event| match event {
-                FlowEvent::Closed(_, meta) => Some(&meta.owner),
-                _ => None,
-            });
+            let last = events.iter().rev().find_map(owner_told);
             assert!(
-                matches!(last, Some(Owner::Process(_))),
+                matches!(last, Some((_, Owner::Process(_)))),
                 "{name}: {events:#?}"
             );
         }

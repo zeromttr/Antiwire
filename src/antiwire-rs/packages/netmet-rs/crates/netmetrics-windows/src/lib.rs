@@ -25,6 +25,7 @@ mod owner_module;
 mod process_image;
 mod retry;
 mod session_names;
+mod system_directory;
 #[cfg(target_arch = "x86_64")]
 mod windivert_handle;
 mod windivert_opt_in;
@@ -37,6 +38,7 @@ pub use dns_bypass::{
     DnsDivert, install as install_dns_divert, original_endpoint as dns_divert_original_endpoint,
 };
 pub use owner_module::recent_socket_owners;
+pub use system_directory::system_program;
 pub use windivert_opt_in::{
     disable_windivert, enable_windivert, windivert_enabled, windivert_supported,
 };

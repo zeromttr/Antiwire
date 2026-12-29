@@ -40,7 +40,7 @@ use crate::response_cache::SentSection;
 /// listener's buffer: parsing copies out what the answer needs.
 #[derive(Clone, Copy)]
 pub(crate) struct Query<'a> {
-    pub(crate) tcp: Option<&'a Arc<netmetrics::endpoint_owner::TcpConnection>>,
+    pub(crate) tcp: Option<&'a Arc<netmetrics::TcpConnection>>,
     pub(crate) wire: &'a [u8],
     pub(crate) src: SocketAddr,
     pub(crate) transport: Transport,
@@ -138,9 +138,9 @@ fn question_section(wire: &[u8], count: usize) -> Option<&[u8]> {
 pub(crate) struct Reply {
     bytes: Vec<u8>,
     receipt: Receipt,
-    /// Owner lookups handed off the receive loop that answered it, to run
-    /// before it is sent: they may scan the socket tables, and must see the
-    /// client's socket while the client still waits. Only UDP hands them off.
+    /// Reads of the socket tables handed off the receive loop that answered it,
+    /// to run before it is sent: they must see the client's socket while the
+    /// client still waits. Only UDP hands them off.
     lookups: Option<HandedOffLookups>,
 }
 

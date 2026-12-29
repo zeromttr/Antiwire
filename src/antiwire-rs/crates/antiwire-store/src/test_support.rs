@@ -2,9 +2,9 @@ use std::path::Path;
 use std::sync::Once;
 use std::time::Duration;
 
-use crate::DomainDecision;
 #[cfg(test)]
 use crate::DomainLookup;
+use crate::{DomainDecision, RemoteName};
 use time::OffsetDateTime;
 
 /// How the name of every directory [`tempdir`] makes starts.
@@ -41,6 +41,14 @@ fn remove_abandoned(root: &Path, age: Duration) {
             // Another run may be deleting it as well.
             let _ = std::fs::remove_dir_all(entry.path());
         }
+    }
+}
+
+/// The name that reads as `label`: an inferred one when it says so.
+pub fn remote_name(label: &str) -> RemoteName {
+    match label.strip_suffix(" (inferred)") {
+        Some(name) => RemoteName::inferred(name),
+        None => RemoteName::confirmed(label),
     }
 }
 

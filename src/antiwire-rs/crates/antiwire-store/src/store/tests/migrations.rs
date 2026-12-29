@@ -2,7 +2,8 @@ use tempfile::NamedTempFile;
 use time::macros::datetime;
 
 use super::*;
-use crate::models::ConnectionLogQuery;
+use crate::models::{ConnectionLogQuery, DaemonSetting, format_timestamp};
+use crate::{AiAction, AiCategory, AiConfidence};
 
 #[test]
 fn migrate_is_idempotent() {
@@ -67,7 +68,7 @@ fn a_newer_database_is_refused_until_the_daemon_is_upgraded() {
 /// column as it was.
 #[test]
 fn an_upgrade_turns_history_times_into_integers() {
-    let (_file, store) = store_with_migrations(&MIGRATIONS[..7]);
+    let (_file, store) = store_at_schema(7);
     store
         .db
         .execute_batch(
@@ -107,11 +108,10 @@ fn an_upgrade_turns_history_times_into_integers() {
         Some(datetime!(2026-10-16 00:00:06.000000002 UTC))
     );
     assert_eq!(
-        (closed.id, closed.app_id, closed.dst_domain.as_str()),
-        (7, 3, "one.example")
+        (closed.id, closed.app_id, &closed.dst_domain),
+        (7, 3, &RemoteName::confirmed("one.example"))
     );
     assert_eq!((closed.bytes_sent, closed.bytes_received), (11, 12));
-    assert_eq!((closed.conn_id, closed.conn_pid), (21, 22));
     assert_eq!(closed.app_path, "app.exe");
     assert_eq!(open.closed_at, None);
     assert_eq!(
@@ -124,17 +124,9 @@ fn an_upgrade_turns_history_times_into_integers() {
         seen[0].first_seen,
         Some(datetime!(2026-10-16 00:00:05.123456789 UTC))
     );
-    store
-        .insert_connection_logs(&[test_log(datetime!(2026-10-17 00:00 UTC))])
-        .expect("insert");
-    let newest = store
-        .query_connection_logs(&ConnectionLogQuery {
-            limit: 1,
-            ..ConnectionLogQuery::default()
-        })
-        .expect("newest");
     assert_eq!(
-        newest.logs[0].id, 41,
+        store.last_connection_row().expect("last row"),
+        40,
         "the id of a deleted row is not reused"
     );
 }
@@ -142,7 +134,7 @@ fn an_upgrade_turns_history_times_into_integers() {
 /// Earlier builds saved the address-to-name cache in the database.
 #[test]
 fn an_upgrade_drops_the_dns_cache() {
-    let (_file, store) = store_with_migrations(&MIGRATIONS[..5]);
+    let (_file, store) = store_at_schema(5);
     let cache_objects = || {
         store
             .db
@@ -170,7 +162,7 @@ fn an_upgrade_drops_the_dns_cache() {
 
 #[test]
 fn incremental_migrations_apply_once_and_stamp_versions() {
-    let (_file, store) = store_with_migrations(&[]);
+    let (_file, store) = store_at_schema(0);
 
     let steps: &[(i64, &str)] = &[
         (1, "CREATE TABLE incremental_test (value TEXT NOT NULL);"),
@@ -214,25 +206,7 @@ fn incremental_migrations_apply_once_and_stamp_versions() {
 /// A database from before the newer settings existed gains them at their defaults.
 #[test]
 fn a_database_without_the_newer_settings_gains_their_defaults() {
-    let (_file, store) = temp_store();
-    for column in [
-        "windivert_enabled",
-        "dns_bypass_blocking_enabled",
-        "update_channel_version",
-        "update_check_interval_hours",
-    ] {
-        store
-            .db
-            .execute(
-                &format!("ALTER TABLE daemon_settings DROP COLUMN {column}"),
-                [],
-            )
-            .expect("drop the column");
-    }
-    store
-        .db
-        .execute("DELETE FROM schema_migrations WHERE version > 1", [])
-        .expect("forget the migration");
+    let (_file, store) = store_at_schema(1);
 
     store.migrate().expect("migrate");
 
@@ -266,4 +240,162 @@ fn recovery_can_read_an_older_schema_without_migrating_it() {
         )
         .unwrap();
     assert_eq!(tables, 2);
+}
+
+/// A name used to say itself that it was inferred, which stored one host under two names.
+#[test]
+fn a_database_that_marked_inferred_names_in_the_text_gains_the_column() {
+    let (_file, store) = store_at_schema(9);
+    for domain in ["a.example (inferred)", "a.example", ""] {
+        store
+            .db
+            .execute(
+                "INSERT INTO connection_logs (timestamp, last_seen, dst_domain) VALUES (0, 0, ?1)",
+                [domain],
+            )
+            .expect("older row");
+    }
+
+    store.migrate().expect("migrate");
+
+    let host = |host: Option<&str>| {
+        store
+            .query_connection_logs(&ConnectionLogQuery {
+                host: host.map(str::to_owned),
+                order_by: Some("timestamp".to_owned()),
+                sort_descending: false,
+                ..ConnectionLogQuery::default()
+            })
+            .expect("query")
+            .logs
+            .into_iter()
+            .map(|log| log.dst_domain)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        host(None),
+        [
+            RemoteName::inferred("a.example"),
+            RemoteName::confirmed("a.example"),
+            RemoteName::default(),
+        ]
+    );
+    assert_eq!(
+        host(Some("a.example")).len(),
+        2,
+        "one host, however its name is known"
+    );
+}
+
+/// What each row stands for was only to be read from its path. Version 0.1.0 also ended
+/// every name in `.exe`, on Linux and macOS too, where the names are put right.
+#[test]
+fn a_database_that_named_the_kind_of_an_application_in_its_path_gains_the_column() {
+    let rows = [
+        (r"C:\apps\app.exe", "app.exe", "program", "app.exe"),
+        ("system", "system", "system", "system"),
+        ("Path unavailable", "dig.exe", "name_only", "dig.exe"),
+        (
+            "System / Elevated Process",
+            "old.exe",
+            "name_only",
+            "old.exe",
+        ),
+        ("Unknown (Exited)", "unknown.exe", "unidentified", "unknown"),
+        (
+            "Unknown (Access Denied)",
+            "unknown.exe",
+            "unidentified",
+            "unknown",
+        ),
+        ("Unknown (No Owner)", "unknown.exe", "no_owner", "unknown"),
+        (
+            "Unknown (No Owner): mDNS",
+            "mDNS (no owner)",
+            "no_owner",
+            "mDNS (no owner)",
+        ),
+        (
+            "/opt/Unknown (Exited)",
+            "Unknown (Exited)",
+            "program",
+            "Unknown (Exited)",
+        ),
+        ("/usr/bin/curl", "curl.exe", "program", "curl"),
+        ("/usr/bin/mycurl", "curl.exe", "program", "curl.exe"),
+        // Its own name ends in `.exe`, as its path shows.
+        ("/home/me/.wine/tool.exe", "tool.exe", "program", "tool.exe"),
+    ];
+    let kinds_and_names = |rows: &[(&str, &str, &str, &str)]| {
+        let (_file, store) = store_at_schema(10);
+        for (path, name, ..) in rows {
+            store
+                .db
+                .execute(
+                    "INSERT INTO applications (app_path, app_name, first_seen, identity_key)
+                     VALUES (?1, ?2, ?3, ?1 || ?2)",
+                    rusqlite::params![path, name, format_timestamp(OffsetDateTime::UNIX_EPOCH)],
+                )
+                .expect("insert");
+        }
+        store.migrate().expect("migrate");
+        let mut apps = store.list_applications().expect("applications");
+        apps.sort_by_key(|app| app.id);
+        apps.into_iter()
+            .map(|app| (app.kind.as_str(), app.app_name))
+            .collect::<Vec<_>>()
+    };
+    let expected = rows.map(|(_, _, kind, name)| (kind, name.to_owned()));
+    assert_eq!(kinds_and_names(&rows), expected);
+
+    // On Windows, where no path starts with a slash, the suffix belongs.
+    let windows = [
+        (r"C:\apps\app.exe", "app.exe", "", ""),
+        ("Unknown (Exited)", "unknown.exe", "", ""),
+    ];
+    assert_eq!(
+        kinds_and_names(&windows),
+        [
+            ("program", "app.exe".to_owned()),
+            ("unidentified", "unknown.exe".to_owned())
+        ]
+    );
+}
+
+/// Each category was three columns of the settings row, and the sync times were in it too.
+#[test]
+fn a_database_with_one_wide_settings_row_keeps_what_was_in_it() {
+    let (_file, store) = store_at_schema(12);
+    store
+        .db
+        .execute(
+            "UPDATE daemon_settings
+                SET ai_malicious_action = 'block', ai_confidence_malicious = 95,
+                    ai_tunnel_enabled = 0, siem_url = 'https://siem.example',
+                    hosts_blocklist_last_updated = '2026-01-02T03:04:05.000000000Z'",
+            [],
+        )
+        .expect("older settings");
+
+    store.migrate().expect("migrate");
+
+    let mut expected = DaemonSetting {
+        siem_url: "https://siem.example".to_owned(),
+        ..DaemonSetting::default()
+    };
+    expected.ai_categories[AiCategory::Malicious].action = AiAction::Block;
+    expected.ai_categories[AiCategory::Malicious].confidence = AiConfidence::from_percent(95);
+    expected.ai_categories[AiCategory::Tunnel].enabled = false;
+    assert_eq!(store.get_settings().expect("settings"), expected);
+    assert_eq!(
+        store
+            .last_synced(SyncedData::HostsBlocklists)
+            .expect("read"),
+        Some(datetime!(2026-01-02 03:04:05 UTC))
+    );
+    assert_eq!(
+        store.last_synced(SyncedData::GeoIpDatabase).expect("read"),
+        None,
+        "the time that stood for never is not one"
+    );
 }

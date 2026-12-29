@@ -28,7 +28,11 @@ import { PreviewNotice } from '#lib/preview/PreviewNotice.tsx';
 import { browserPreviewMode } from '#lib/preview/runtime.ts';
 import { useSelector } from '#lib/state/reactive.ts';
 import { client } from '#lib/stores/client.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { alertFeed } from '#lib/stores/alert-feed.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { firewallRules } from '#lib/stores/firewall-rules.ts';
+import { toasts } from '#lib/stores/toasts.ts';
+import { traffic } from '#lib/stores/traffic.ts';
 import { windowActivity } from '#lib/stores/window-activity.ts';
 import type { NotificationEvent } from '#lib/types/index.ts';
 import { debugError, debugLog, isDebugEnabled } from '#lib/utils/debug.ts';
@@ -137,24 +141,10 @@ export function AppShell() {
   // Background mode: an unfocused window pauses decorative motion and slows live data.
   useEffect(() => windowActivity.start(), []);
 
-  useEffect(() => {
-    if (!isNative()) return;
-    const syncVisibility = () => daemon.setWindowVisible(document.visibilityState === 'visible');
-    document.addEventListener('visibilitychange', syncVisibility);
-    syncVisibility();
-    const stopVisibility = listen('window://visibility', (visible) => {
-      daemon.setWindowVisible(Boolean(visible));
-    });
-    return () => {
-      document.removeEventListener('visibilitychange', syncVisibility);
-      stopVisibility();
-    };
-  }, []);
-
   // The notification stream is the connection's heartbeat; main says when it ends.
   useEffect(() => {
     if (!isNative()) return;
-    return listen('daemon://stream-closed', () => daemon.connectionLost());
+    return listen('daemon://stream-closed', connection.lost);
   }, []);
 
   useEffect(() => {
@@ -162,9 +152,9 @@ export function AppShell() {
     return listen('daemon-notification', (batch) => {
       // One toast per batch, for the newest alert: a burst of blocked connections would
       // otherwise replace toasts faster than anyone can read them. The Alerts page lists all.
-      const newest = daemon.addNotifications(batch as NotificationEvent[]).at(-1);
+      const newest = alertFeed.add(batch as NotificationEvent[]).at(-1);
       if (!newest || !windowActivity.visible) return;
-      daemon.addToast(
+      toasts.add(
         newest.title,
         newest.body,
         newest.severity === 'warn' || newest.severity === 'bad' ? 'var(--warn)' : 'var(--ok)',
@@ -175,7 +165,7 @@ export function AppShell() {
   useEffect(() => {
     let cancelled = false;
     // The connection does not depend on the client settings, so it starts while they load.
-    void daemon.connect();
+    void connection.connect();
     void (async () => {
       try {
         await client.init();
@@ -195,17 +185,17 @@ export function AppShell() {
       publishDebugBridge(
         debugWindow as unknown as Record<string, unknown>,
         buildDebugBridge(
-          // Read lazily so every `daemon()` call reports current store state
+          // Read lazily so every `daemon()` call reports the current state
           // instead of the mount-time values.
           () => ({
-            connected: daemon.state.connected,
-            connecting: daemon.state.connecting,
-            error: daemon.state.error,
-            rulesCount: daemon.state.rules.length,
-            countryRulesCount: daemon.state.countryRules.length,
-            notificationsCount: daemon.state.notifications.length,
-            toastsCount: daemon.state.toasts.length,
-            socketCount: daemon.state.socketCount,
+            connected: connection.connected,
+            connecting: connection.connecting,
+            error: connection.error,
+            rulesCount: firewallRules.rules.length,
+            countryRulesCount: firewallRules.countryRules.length,
+            notificationsCount: alertFeed.alerts.length,
+            toastsCount: toasts.shown.length,
+            socketCount: traffic.stats.activeConnections,
           }),
           { openDevtools: () => invoke<void>('open_devtools') },
           { dev: import.meta.env.DEV, debugEnabled: isDebugEnabled() },

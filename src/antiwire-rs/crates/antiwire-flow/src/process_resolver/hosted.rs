@@ -4,7 +4,7 @@
 //! `svchost.exe` and every DLL run through `rundll32.exe` would otherwise land
 //! in one opaque application row. Each [`Host`] names such a binary and how to
 //! ask an instance what it hosts. This module owns the rest: which identities
-//! qualify, the per-PID caches, and the stored `exe::label` identity shape.
+//! qualify, the per-process caches, and the stored `exe::label` identity shape.
 
 mod rundll32;
 mod svchost;
@@ -15,11 +15,9 @@ use antiwire_tuning::{HOST_LABEL_CACHE_CAP, HOST_LABEL_CACHE_TTL_MS};
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 
-use super::ResolvedIdentity;
-use super::path::{
-    has_path_separators, is_synthetic_path, is_system_host_binary, path_ends_with_ignore_ascii_case,
-};
-use netmetrics_core::PROCESS_CLOCK_SKEW;
+use super::path::{is_system_host_binary, path_ends_with_ignore_ascii_case};
+use antiwire_policy::AppIdentity;
+use netmetrics::Owner;
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,31 +37,33 @@ impl HostedIdentities {
         }
     }
 
-    /// Gives a host process the identity of what it hosts. Any other identity
-    /// is returned unchanged.
-    pub(super) fn disambiguate(&self, pid: u32, identity: ResolvedIdentity) -> ResolvedIdentity {
+    /// Gives a host process, which `owner` names and is known as `identity`, the
+    /// identity of what it hosts. Any other identity is returned unchanged.
+    pub(super) fn disambiguate(&self, owner: &Owner, identity: AppIdentity) -> AppIdentity {
         match self.hosts.iter().find(|host| host.names(&identity)) {
-            Some(host) => host.disambiguate(pid, identity),
+            Some(host) => host.disambiguate(owner, identity),
             None => identity,
         }
     }
 
-    /// Whether [`Self::disambiguate`] would ask Windows about process `pid`,
-    /// known as `identity`: it is a host whose label is not remembered.
-    pub(super) fn must_ask(&self, pid: u32, identity: &ResolvedIdentity) -> bool {
+    /// Whether [`Self::disambiguate`] would ask Windows about the process `owner`
+    /// names, known as `identity`: it is a host whose label is not remembered.
+    pub(super) fn must_ask(&self, owner: &Owner, identity: &AppIdentity) -> bool {
         self.hosts.iter().any(|host| {
             host.names(identity)
                 && is_system_host_binary(&identity.path, host.file)
-                && host.cached(pid, identity.start_ts).is_none()
+                && host.cached(owner).is_none()
         })
     }
+}
 
-    /// Drops every cached host identity for a PID that stopped or was reused.
-    pub(super) fn forget(&self, pid: u32) {
-        for host in &self.hosts {
-            host.cache.invalidate(&pid);
-        }
-    }
+/// One process: its PID and its creation time, which no later process with the PID has.
+type ProcessKey = (u32, u64);
+
+/// The key of the process `owner` names, or `None` when its creation time is unknown: a
+/// label remembered for its PID alone could be given to a later process.
+fn process_key(owner: &Owner) -> Option<ProcessKey> {
+    Some((owner.pid()?, owner.start_ts()?))
 }
 
 /// A Windows binary that runs other code on its behalf.
@@ -73,9 +73,8 @@ struct Host {
     /// Names what the instance with this PID hosts, or `None` when that cannot
     /// be read or the instance hosts nothing identifiable.
     label: fn(u32) -> Option<String>,
-    /// Labelled identities by PID. Each host keeps its own, so a recycled PID
-    /// whose creation time is unknown cannot take another host's label.
-    cache: Cache<u32, ResolvedIdentity>,
+    /// Labelled identities of the processes asked.
+    cache: Cache<ProcessKey, AppIdentity>,
     /// How many times `label` ran, so tests can prove a query was skipped.
     #[cfg(test)]
     queries: AtomicU64,
@@ -97,39 +96,33 @@ impl Host {
     }
 
     /// Whether `identity` is this host, by process name or by image path.
-    fn names(&self, identity: &ResolvedIdentity) -> bool {
+    fn names(&self, identity: &AppIdentity) -> bool {
         let stem = self.file.strip_suffix(".exe").unwrap_or(self.file);
         identity.name.eq_ignore_ascii_case(self.file)
             || identity.name.eq_ignore_ascii_case(stem)
             || path_ends_with_ignore_ascii_case(&identity.path, self.file)
     }
 
-    fn disambiguate(&self, pid: u32, identity: ResolvedIdentity) -> ResolvedIdentity {
-        // Only a real image path can be checked against the Windows directory. A
-        // placeholder keeps its identity.
-        if !has_path_separators(&identity.path) || is_synthetic_path(&identity.path) {
+    fn disambiguate(&self, owner: &Owner, identity: AppIdentity) -> AppIdentity {
+        // Only a program's path can be checked against the Windows directory.
+        let (Some(pid), Some(_)) = (owner.pid(), identity.executable()) else {
             return identity;
-        }
-        if let Some(cached) = self.cached(pid, identity.start_ts) {
+        };
+        if let Some(cached) = self.cached(owner) {
             return cached;
         }
-        let resolved = self.labelled(pid, identity);
-        self.cache.insert(pid, resolved.clone());
-        resolved
-    }
-
-    fn cached(&self, pid: u32, start_ts: u64) -> Option<ResolvedIdentity> {
-        let cached = self.cache.get(&pid)?;
-        if same_process(cached.start_ts, start_ts) {
-            return Some(cached);
+        let labelled = self.labelled(pid, &identity);
+        if let Some(process) = process_key(owner) {
+            self.cache.insert(process, labelled.clone());
         }
-        // The PID was recycled onto a new process; the label belongs to the
-        // previous one.
-        self.cache.invalidate(&pid);
-        None
+        labelled
     }
 
-    fn labelled(&self, pid: u32, identity: ResolvedIdentity) -> ResolvedIdentity {
+    fn cached(&self, owner: &Owner) -> Option<AppIdentity> {
+        self.cache.get(&process_key(owner)?)
+    }
+
+    fn labelled(&self, pid: u32, identity: &AppIdentity) -> AppIdentity {
         // Only the copy installed under the Windows directory is asked what it
         // hosts. Asking every self-named binary would let any process make the
         // daemon walk the service database or read its command line.
@@ -141,13 +134,10 @@ impl Host {
             None
         };
         match label {
-            Some(label) => hosted_identity(&identity, self.file, &label),
+            Some(label) => hosted_identity(&identity.path, self.file, &label),
             // A failed disambiguation must never be worse than none, so the
             // host keeps its plain name.
-            None => ResolvedIdentity {
-                name: self.file.to_owned(),
-                ..identity
-            },
+            None => AppIdentity::program(identity.path.clone(), self.file),
         }
     }
 
@@ -157,44 +147,21 @@ impl Host {
     }
 }
 
-/// Whether creation times `held` and `asked` can be one process's. Times from different
-/// sources may differ by the skew netmet allows, and zero means unknown, which is never a
-/// mismatch.
-fn same_process(held: u64, asked: u64) -> bool {
-    held == 0 || asked == 0 || Duration::from_millis(held.abs_diff(asked)) < PROCESS_CLOCK_SKEW
-}
-
-/// The identity of one workload inside a host. The `exe::label` path keeps the
+/// The identity of one workload inside the host at `path`. The `exe::label` path keeps the
 /// executable recoverable for icon lookup, and `label (host.exe)` names the
 /// row. Both are stored, so changing either renames existing applications.
-fn hosted_identity(plain: &ResolvedIdentity, file: &str, label: &str) -> ResolvedIdentity {
+fn hosted_identity(path: &str, file: &str, label: &str) -> AppIdentity {
     let label = label.trim();
-    ResolvedIdentity {
-        path: format!("{}::{label}", plain.path),
-        name: format!("{label} ({file})"),
-        start_ts: plain.start_ts,
-    }
+    AppIdentity::program(format!("{path}::{label}"), format!("{label} ({file})"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::program;
 
-    #[test]
-    fn creation_times_a_second_apart_are_two_processes() {
-        assert!(same_process(1_000, 1_500));
-        assert!(!same_process(1_000, 2_000));
-        assert!(same_process(0, 2_000), "unknown is no mismatch");
-        assert!(same_process(1_000, 0), "unknown is no mismatch");
-    }
-
-    fn identity(path: &str, name: &str) -> ResolvedIdentity {
-        ResolvedIdentity {
-            path: path.to_owned(),
-            name: name.to_owned(),
-            start_ts: 0,
-        }
-    }
+    /// A process no test asks Windows about: it can never be opened.
+    const UNREADABLE: u32 = crate::test_support::NO_SUCH_PID;
 
     impl HostedIdentities {
         fn host(&self, file: &str) -> &Host {
@@ -210,40 +177,49 @@ mod tests {
         format!(r"{root}\System32\{file}")
     }
 
+    /// The process `pid` that runs `path`, created at `start_ts`, and what it is known as.
+    fn running(pid: u32, path: &str, name: &str, start_ts: u64) -> (Owner, AppIdentity) {
+        (
+            program(pid, path, name, start_ts),
+            AppIdentity::program(path, name),
+        )
+    }
+
     #[test]
     fn hosted_identities_keep_their_stored_shape() {
-        let (svchost, rundll32) = (
+        assert_eq!(
             hosted_identity(
-                &identity(r"C:\Windows\System32\svchost.exe", "svchost.exe"),
+                r"C:\Windows\System32\svchost.exe",
                 "svchost.exe",
                 " BITS,Dnscache ",
             ),
+            AppIdentity::program(
+                r"C:\Windows\System32\svchost.exe::BITS,Dnscache",
+                "BITS,Dnscache (svchost.exe)"
+            )
+        );
+        assert_eq!(
             hosted_identity(
-                &identity(r"C:\Windows\System32\rundll32.exe", "rundll32.exe"),
+                r"C:\Windows\System32\rundll32.exe",
                 "rundll32.exe",
                 "shell32.dll,Control_RunDLL",
             ),
+            AppIdentity::program(
+                r"C:\Windows\System32\rundll32.exe::shell32.dll,Control_RunDLL",
+                "shell32.dll,Control_RunDLL (rundll32.exe)"
+            )
         );
-        assert_eq!(
-            svchost.path,
-            r"C:\Windows\System32\svchost.exe::BITS,Dnscache"
-        );
-        assert_eq!(svchost.name, "BITS,Dnscache (svchost.exe)");
-        assert_eq!(
-            rundll32.path,
-            r"C:\Windows\System32\rundll32.exe::shell32.dll,Control_RunDLL"
-        );
-        assert_eq!(rundll32.name, "shell32.dll,Control_RunDLL (rundll32.exe)");
     }
 
     #[test]
     fn hosts_are_named_by_process_name_or_image_path() {
         for host in &HostedIdentities::new().hosts {
+            let names = |path: &str, name: &str| host.names(&AppIdentity::program(path, name));
             let stem = host.file.trim_end_matches(".exe");
-            assert!(host.names(&identity("", host.file)));
-            assert!(host.names(&identity("", &stem.to_ascii_uppercase())));
-            assert!(host.names(&identity(&system_path(host.file), "renamed.exe")));
-            assert!(!host.names(&identity(r"C:\Tools\tool.exe", "tool.exe")));
+            assert!(names("", host.file));
+            assert!(names("", &stem.to_ascii_uppercase()));
+            assert!(names(&system_path(host.file), "renamed.exe"));
+            assert!(!names(r"C:\Tools\tool.exe", "tool.exe"));
         }
     }
 
@@ -251,18 +227,17 @@ mod tests {
     fn other_processes_pass_through_even_with_multibyte_paths() {
         // Five three-byte characters: 15 bytes, so a host-name suffix window
         // starting at byte 3 or 4 lands inside a character.
-        let path = "€€€€€";
-        let result = HostedIdentities::new().disambiguate(0, identity(path, "tool.exe"));
-        assert_eq!(result, identity(path, "tool.exe"));
+        let (owner, identity) = running(UNREADABLE, "€€€€€", "tool.exe", 1);
+        let result = HostedIdentities::new().disambiguate(&owner, identity.clone());
+        assert_eq!(result, identity);
     }
 
     #[test]
     fn self_named_hosts_outside_the_windows_directory_are_not_queried() {
-        let pid = 51_500;
         for host in &HostedIdentities::new().hosts {
             let path = format!(r"C:\Users\me\AppData\Local\Temp\{}", host.file);
-            let result = host.disambiguate(pid, identity(&path, host.file));
-            assert_eq!(result, identity(&path, host.file));
+            let (owner, identity) = running(51_500, &path, host.file, 1);
+            assert_eq!(host.disambiguate(&owner, identity.clone()), identity);
             assert_eq!(
                 host.query_count(),
                 0,
@@ -273,14 +248,14 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_paths_are_not_looked_up_again_by_pid() {
+    fn a_process_known_by_name_only_is_not_looked_up_again_by_pid() {
         // A live PID whose image is not a host: querying it would label this
         // test binary under the host's name.
         let pid = std::process::id();
-        let placeholder = super::super::placeholder_path();
         for host in &HostedIdentities::new().hosts {
-            let result = host.disambiguate(pid, identity(placeholder, host.file));
-            assert_eq!(result, identity(placeholder, host.file));
+            let owner = program(pid, "", host.file, 1);
+            let named = AppIdentity::name_only(host.file);
+            assert_eq!(host.disambiguate(&owner, named.clone()), named);
             assert_eq!(host.query_count(), 0);
         }
     }
@@ -289,10 +264,12 @@ mod tests {
     fn an_unreadable_label_keeps_the_plain_identity() {
         let hosted = HostedIdentities::new();
         let rundll32 = hosted.host("rundll32.exe");
-        // PID 0 can never be opened, so its command line cannot be read.
         let path = system_path(rundll32.file);
-        let result = rundll32.disambiguate(0, identity(&path, "RUNDLL32"));
-        assert_eq!(result, identity(&path, "rundll32.exe"));
+        let (owner, identity) = running(UNREADABLE, &path, "RUNDLL32", 1);
+        assert_eq!(
+            rundll32.disambiguate(&owner, identity),
+            AppIdentity::program(path, "rundll32.exe")
+        );
         assert_eq!(
             rundll32.query_count(),
             1,
@@ -303,36 +280,26 @@ mod tests {
     #[test]
     fn only_a_system_host_with_no_remembered_label_is_asked_about() {
         let hosted = HostedIdentities::new();
-        let host = identity(&system_path("rundll32.exe"), "rundll32.exe");
-        // PID 0 can never be opened, so asking about it learns nothing.
-        assert!(hosted.must_ask(0, &host));
-        hosted.disambiguate(0, host.clone());
-        assert!(!hosted.must_ask(0, &host), "the answer is remembered");
-        hosted.forget(0);
-        assert!(hosted.must_ask(0, &host));
+        let path = system_path("rundll32.exe");
+        let must_ask = |(owner, identity): &(Owner, AppIdentity)| hosted.must_ask(owner, identity);
+        let host = running(UNREADABLE, &path, "rundll32.exe", 1_000);
+        assert!(must_ask(&host));
+        hosted.disambiguate(&host.0, host.1.clone());
+        assert!(!must_ask(&host), "the answer is remembered");
+        let next = running(UNREADABLE, &path, "rundll32.exe", 1_001);
+        assert!(must_ask(&next), "the next process with the PID is another");
 
-        assert!(!hosted.must_ask(0, &identity(r"C:\Tools\tool.exe", "tool.exe")));
+        // Nothing would tell the next process with the PID from this one.
+        let undated = running(UNREADABLE, &path, "rundll32.exe", 0);
+        hosted.disambiguate(&undated.0, undated.1.clone());
+        assert!(must_ask(&undated));
+
         let impostor = r"C:\Users\me\AppData\Local\Temp\rundll32.exe";
-        assert!(!hosted.must_ask(0, &identity(impostor, "rundll32.exe")));
-    }
-
-    #[test]
-    fn a_cached_label_is_dropped_when_the_pid_is_recycled() {
-        let hosted = HostedIdentities::new();
-        let rundll32 = hosted.host("rundll32.exe");
-        let pid = 51_501;
-        let path = system_path(rundll32.file);
-        let previous = hosted_identity(
-            &ResolvedIdentity {
-                start_ts: 10_000,
-                ..identity(&path, "rundll32.exe")
-            },
-            rundll32.file,
-            "old.dll,Entry",
-        );
-        rundll32.cache.insert(pid, previous.clone());
-        assert_eq!(rundll32.cached(pid, 10_000), Some(previous));
-        assert_eq!(rundll32.cached(pid, 90_000), None);
-        assert_eq!(rundll32.cache.get(&pid), None);
+        for (path, name) in [
+            (r"C:\Tools\tool.exe", "tool.exe"),
+            (impostor, "rundll32.exe"),
+        ] {
+            assert!(!must_ask(&running(UNREADABLE, path, name, 1)), "{path}");
+        }
     }
 }

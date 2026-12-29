@@ -7,23 +7,25 @@ use antiwire_services::SettingsError;
 use tonic::Status;
 
 use crate::proto_bridge::{settings_merge_request, settings_to_proto};
-use crate::reply::action;
+use crate::reply::{action, query};
 
 impl ServiceParts {
-    pub(super) fn get_settings(
+    pub(super) async fn get_settings(
         &self,
         _request: antiwire_proto::Empty,
-    ) -> antiwire_proto::SettingsResponse {
-        settings_to_proto(Arc::unwrap_or_clone(self.services.settings.current()))
+    ) -> Result<antiwire_proto::SettingsResponse, Status> {
+        let hosts_blocklist = Arc::clone(&self.services.hosts_blocklist);
+        let synced = query("blocklist sync time", move || hosts_blocklist.last_synced()).await?;
+        Ok(settings_to_proto(
+            Arc::unwrap_or_clone(self.services.settings.current()),
+            synced,
+        ))
     }
 
     pub(super) async fn update_settings(
         &self,
         request: antiwire_proto::SettingsRequest,
     ) -> Result<antiwire_proto::UpdateSettingsResponse, Status> {
-        // Merged onto the saved row, not built from a default: daemon-owned
-        // columns such as `geoip_database_last_updated` have no field in the
-        // request.
         let outcome = self
             .services
             .settings

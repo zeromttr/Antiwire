@@ -34,7 +34,9 @@ import {
 import { playMotion, stepIn } from '#lib/motion.ts';
 import { useReactive, useSelector } from '#lib/state/reactive.ts';
 import { alertReads } from '#lib/stores/alert-reads.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { alertFeed } from '#lib/stores/alert-feed.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import type { NotificationEvent } from '#lib/types/index.ts';
 import { displayText } from '#lib/utils/index.ts';
 import styles from './AlertsPage.module.css';
@@ -88,8 +90,8 @@ const AlertItem = memo(function AlertItem({ alert, selected, read, now, onSelect
 });
 
 export default function AlertsPage() {
-  const connected = useSelector(daemon, (d) => d.state.connected);
-  const alerts = useSelector(daemon, (d) => d.state.notifications);
+  const connected = useSelector(connection, (c) => c.connected);
+  const alerts = useSelector(alertFeed, (feed) => feed.alerts);
   useReactive(alertReads);
   const [tab, setTab] = useState<AlertTab>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -181,10 +183,10 @@ export default function AlertsPage() {
     const index = visible.findIndex((alert) => alert.id === id);
     const neighbour = visible[index + 1] ?? visible[index - 1] ?? null;
     try {
-      await daemon.dismissNotification(id);
+      await alertFeed.dismiss(id);
       setSelectedId(neighbour?.id ?? null);
     } catch (error) {
-      daemon.addToast(
+      toasts.add(
         m.alerts_toast_dismiss_failed_title(),
         error instanceof Error ? error.message : String(error),
         'var(--bad)',
@@ -198,11 +200,11 @@ export default function AlertsPage() {
     if (clearing || alerts.length === 0) return;
     setClearing(true);
     try {
-      await daemon.clearAlerts();
+      await alertFeed.clear();
       setTab('all');
       setSelectedId(null);
     } catch (error) {
-      daemon.addToast(
+      toasts.add(
         m.alerts_toast_clear_failed_title(),
         error instanceof Error ? error.message : String(error),
         'var(--bad)',

@@ -2,7 +2,8 @@
 //! follow.
 //!
 //! No log is written for a connection after the one that closes it, so a name
-//! judged afterwards reaches the row from here. Two things can change it.
+//! judged afterwards reaches the row from here, through the
+//! [`HistoryWriter`](crate::HistoryWriter). Two things can change it.
 //!
 //! A hint recorded before the connection opened can arrive after it closed.
 //! Until every such hint has had time to arrive the name is provisional, and
@@ -17,14 +18,10 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use antiwire_events::TrafficEvent;
-use antiwire_store::{ConnectionDomainUpgrade, DomainEvidence, NewConnectionLog};
-use netmetrics_core::canonicalize_ip;
-use time::OffsetDateTime;
-use tracing::warn;
+use antiwire_policy::{AppIdentity, AppKind};
+use antiwire_store::{DomainEvidence, NewConnectionLog, RemoteName};
 
-use super::hint_scopes::Opening;
-use super::hint_scopes::executable_key;
-use super::{FlowProcessor, Naming, NewlyNamed};
+use super::{FlowProcessor, Naming, NewlyNamed, Opening};
 
 /// How long a closed connection whose name is not final is held.
 const LATE_NAME_WINDOW: Duration = Duration::from_secs(10);
@@ -32,20 +29,16 @@ const LATE_NAME_WINDOW: Duration = Duration::from_secs(10);
 /// Bound on the closed connections held, however many addresses they went to.
 pub(super) const CLOSED_NAMES_CAP: usize = 4_096;
 
-/// Flush ticks a name waits for its connection's row to be written.
-const NAME_WRITE_ATTEMPTS: u8 = 30;
-
 impl FlowProcessor {
     /// Holds a closed connection whose name could still change, so that what
     /// arrives for `remote` afterwards still reaches its row. `naming` is what
     /// the lookup made as it closed said of the name in `log`, or `None` when
-    /// the name was final already. `app_name` is the connection's
+    /// the name was final already. `app` is the connection's
     /// application, for the record republished when the name changes.
     pub(crate) fn await_final_name(
         &self,
-        pid: u32,
         remote: IpAddr,
-        app_name: &str,
+        app: &AppIdentity,
         opening: Opening,
         naming: Option<Naming>,
         log: &NewConnectionLog,
@@ -54,9 +47,8 @@ impl FlowProcessor {
         let Some(naming) = naming.filter(|naming| naming.open_at(now)) else {
             return;
         };
-        // Without a process no hint is the connection's own, and without a
-        // session id its row cannot be found again.
-        if pid == 0 || log.conn_id == 0 {
+        // Without a process no hint is the connection's own.
+        if app.kind == AppKind::NoOwner {
             return;
         }
         let mut closed = self.closed_names.lock();
@@ -66,24 +58,20 @@ impl FlowProcessor {
             return;
         }
         closed.hold(
-            canonicalize_ip(remote),
+            remote.to_canonical(),
             ClosedName {
-                pid,
-                executable: executable_key(&log.app_path),
                 opening,
-                conn_id: log.conn_id,
-                conn_pid: log.conn_pid,
-                conn_start: log.timestamp,
+                id: log.id,
                 written: log.dst_domain.clone(),
                 naming,
                 deadline: now + LATE_NAME_WINDOW,
-                record: super::traffic_event_from_log(app_name, &log.app_path, log),
+                record: super::traffic_event_from_log(app, log),
             },
         );
     }
 
     /// Judges again the closed connections to the addresses in `named`, and
-    /// writes the names that changed. Called on the flush tick with the
+    /// has the names that changed written. Called on the flush tick with the
     /// addresses evidence arrived for since the last one.
     ///
     /// Each row that takes a name is published again with it. Subscribers
@@ -94,124 +82,66 @@ impl FlowProcessor {
         let due = self.closed_names.lock().take_due(named, now);
         // The lookups read the hints and the store, so the held connections
         // are judged with nothing locked.
-        let mut ready = Vec::new();
         for (remote, arrived, rows) in due {
             let still_open: Vec<ClosedName> = rows
                 .into_iter()
-                .filter_map(|row| self.judge_closed(remote, row, arrived, &mut ready))
+                .filter_map(|row| self.judge_closed(remote, row, arrived))
                 .filter(|row| row.awaited_at(now))
                 .collect();
             self.closed_names.lock().put_back(remote, still_open);
         }
-        if !ready.is_empty() {
-            self.ready_domain_upgrades.lock().extend(ready);
-        }
-        self.write_name_upgrades();
     }
 
     /// Looks up the closed connection `row`, to `remote`, again for evidence
     /// that arrived at `arrived`. A name that differs from the one written
-    /// is queued in `ready`. Returns the row unless its name was already
+    /// takes its place. Returns the row unless its name was already
     /// past changing when the evidence arrived.
     fn judge_closed(
         &self,
         remote: IpAddr,
         mut row: ClosedName,
         arrived: Instant,
-        ready: &mut Vec<ReadyUpgrade>,
     ) -> Option<ClosedName> {
         if !row.naming.open_at(arrived) {
             return None;
         }
         let replaces = row.naming.provisional_at(arrived);
-        let judged = self.name_connection(row.pid, row.executable, &remote, row.opening);
-        let confirmed =
-            antiwire_store::domain_evidence(&judged.domain) == DomainEvidence::Confirmed;
+        let judged = self.name_connection(&remote, row.opening);
+        let confirmed = judged.domain.evidence() == DomainEvidence::Confirmed;
         // Evidence from after a connection closed says little about it, so
         // once the name is complete only a confirmation changes it.
         if replaces || confirmed {
             let chosen = judged.over(&row.written, replaces);
             if chosen != row.written {
-                let replace = chosen != antiwire_store::prefer_dst_domain(&row.written, &chosen);
-                ready.push(ReadyUpgrade {
-                    upgrade: ConnectionDomainUpgrade {
-                        conn_id: row.conn_id,
-                        conn_pid: row.conn_pid,
-                        conn_start: row.conn_start,
-                        dst_domain: chosen.clone(),
-                        replace,
-                    },
-                    attempts: NAME_WRITE_ATTEMPTS,
-                    record: row.record.clone(),
-                });
+                self.domain_stats.record_late_upgrade();
+                let record = TrafficEvent {
+                    dst_domain: chosen.as_str().to_owned(),
+                    dst_domain_inferred: chosen.is_inferred(),
+                    ..row.record.clone()
+                };
+                let traffic_hub = self.traffic_hub.clone();
+                self.history.rename(
+                    row.id,
+                    chosen.clone(),
+                    Box::new(move || traffic_hub.publish(record)),
+                );
                 row.written = chosen;
             }
         }
         row.naming = judged.naming;
         Some(row)
     }
-
-    /// Writes the names queued for closed connections. A name whose row is
-    /// not written yet waits for a later tick.
-    pub(crate) fn write_name_upgrades(&self) {
-        let ready = std::mem::take(&mut *self.ready_domain_upgrades.lock());
-        if ready.is_empty() {
-            return;
-        }
-        let upgrades: Vec<ConnectionDomainUpgrade> =
-            ready.iter().map(|ready| ready.upgrade.clone()).collect();
-        let found = match self.store.upgrade_connection_domains(&upgrades) {
-            Ok(found) => {
-                if found.len() != upgrades.len() {
-                    warn!(
-                        upgrades = upgrades.len(),
-                        answered = found.len(),
-                        "late domain upgrade answered a different number of rows; retrying the rest"
-                    );
-                }
-                found
-            }
-            Err(error) => {
-                // A failed write says nothing about the rows, so every upgrade
-                // spends one attempt and waits for the next tick.
-                warn!(error = %error, upgrades = upgrades.len(), "late domain upgrade failed");
-                Vec::new()
-            }
-        };
-        let mut retry = Vec::new();
-        for (index, mut ready) in ready.into_iter().enumerate() {
-            if found.get(index).copied().unwrap_or(false) {
-                self.domain_stats.record_late_upgrade();
-                ready.record.dst_domain = ready.upgrade.dst_domain;
-                self.traffic_hub.publish(ready.record);
-            } else if ready.attempts > 1 {
-                ready.attempts -= 1;
-                retry.push(ready);
-            }
-        }
-        if !retry.is_empty() {
-            // Names queued since the take are newer, and are written after.
-            let mut queued = self.ready_domain_upgrades.lock();
-            retry.append(&mut queued);
-            *queued = retry;
-        }
-    }
 }
 
 /// A closed connection whose name could still change.
 #[derive(Debug)]
 struct ClosedName {
-    /// The connection's process.
-    pid: u32,
-    /// [`executable_key`] of the connection's application.
-    executable: u64,
-    /// When the connection opened, which is when its name is judged.
+    /// Who opened the connection, and when, which is when its name is judged.
     opening: Opening,
-    conn_id: i64,
-    conn_pid: i32,
-    conn_start: OffsetDateTime,
+    /// The connection's row ([`NewConnectionLog::id`]).
+    id: i64,
     /// The name its row was last given.
-    written: String,
+    written: RemoteName,
     /// What the last lookup said of that name.
     naming: Naming,
     deadline: Instant,
@@ -226,16 +156,6 @@ impl ClosedName {
     fn awaited_at(&self, now: Instant) -> bool {
         self.deadline > now && self.naming.open_at(now)
     }
-}
-
-/// A name waiting to be written to its closed connection's row.
-#[derive(Debug)]
-pub(super) struct ReadyUpgrade {
-    pub(super) upgrade: ConnectionDomainUpgrade,
-    /// Flush ticks left to find the row.
-    pub(super) attempts: u8,
-    /// The connection's record, published again once the row has its name.
-    pub(super) record: TrafficEvent,
 }
 
 /// Closed connections whose name could still change, by canonical remote
@@ -338,13 +258,9 @@ mod tests {
     /// `complete_at`.
     fn confirmed_until(complete_at: Instant, closed_at: Instant) -> ClosedName {
         ClosedName {
-            pid: 1234,
-            executable: 0,
-            opening: Opening::at(Instant::now()),
-            conn_id: 7,
-            conn_pid: 1234,
-            conn_start: OffsetDateTime::UNIX_EPOCH,
-            written: "earlier.example".to_owned(),
+            opening: crate::test_support::opening(1234, None, Instant::now()),
+            id: 7,
+            written: RemoteName::confirmed("earlier.example"),
             naming: Naming {
                 complete_at,
                 lasting: true,

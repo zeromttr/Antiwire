@@ -1,6 +1,6 @@
 [package]
 name = "antiwire-policy"
-description = "Pure policy evaluation: firewall rules, blocklists, hosts parsing, and enforcement intents"
+description = "Pure policy evaluation: firewall rules, blocklists, and hosts parsing"
 version.workspace = true
 publish.workspace = true
 edition.workspace = true

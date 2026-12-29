@@ -4,8 +4,7 @@ use super::{FlowEntry, FlowTable};
 use crate::attribution_stats::AttributionCounters;
 use crate::process::{ProcessTable, StartKeyMatch, WINDOWS_SYSTEM_PID, start_keys_agree};
 use crate::{
-    CookieSource, FlowKey, FlowRecord, Owner, ProcessIdentity, ProcessInfo, SocketCookie,
-    UnknownCause,
+    CookieSource, FlowKey, Owner, ProcessIdentity, ProcessInfo, SocketCookie, UnknownCause,
 };
 use std::time::Instant;
 
@@ -210,7 +209,7 @@ fn learnt_identity(held: &ProcessIdentity, process: &ProcessIdentity) -> Process
         },
         replaced: held.replaced || process.replaced,
         // Not learnt: a flow's own start key names its owner (`FlowTable::name_by_start_key`),
-        // and a key learnt alone would republish the flow for nothing.
+        // and a key learnt alone would report a change of owner for nothing.
         start_key: held.start_key,
     }
 }
@@ -234,15 +233,6 @@ impl From<ProcessInfo> for Owner {
     }
 }
 
-/// The creation time of the process `owner` names, zero when it names none or not its time.
-fn named_start(owner: &Owner) -> u64 {
-    match owner {
-        Owner::Process(info) => info.identity.start_ts,
-        Owner::Partial { start_ts, .. } => *start_ts,
-        Owner::Kernel | Owner::Unknown(_) => 0,
-    }
-}
-
 /// The start key of the process `owner` names, zero when it names none or not its key.
 fn named_start_key(owner: &Owner) -> u64 {
     match owner {
@@ -251,7 +241,7 @@ fn named_start_key(owner: &Owner) -> u64 {
     }
 }
 
-/// Whether two known start times are of different processes.
+/// Whether two start times, zero when unknown, are of different processes.
 fn other_process(held: u64, named: u64) -> bool {
     held != 0 && named != 0 && held != named
 }
@@ -362,7 +352,7 @@ impl FlowTable {
             let named = Named::of(pid, process, UnknownCause::NoSource);
             return Self::take_owner(&mut entry.meta.owner, named, counters);
         }
-        let held = named_start(&entry.meta.owner);
+        let held = entry.meta.owner.start_ts().unwrap_or(0);
         let key_held = matches!(matched, StartKeyMatch::Held(_));
         if !key_held && named_start_key(&entry.meta.owner) == entry.start_key {
             return false;
@@ -377,14 +367,14 @@ impl FlowTable {
         }
         let owner = Named::of(pid, process, UnknownCause::NoSource).owner();
         let changed = owner != entry.meta.owner;
-        let other = other_process(held, named_start(&owner));
+        let other = other_process(held, owner.start_ts().unwrap_or(0));
         entry.meta.owner = owner;
         changed && (!other || corrected(counters))
     }
 
     /// Names again the active flows `pid` owns, each for the process `processes` now says
     /// opened it ([`Self::name_for_key`]), and returns those whose owner changed.
-    pub fn update_process(&mut self, pid: u32, processes: &ProcessTable) -> Vec<FlowRecord> {
+    pub fn update_process(&mut self, pid: u32, processes: &ProcessTable) -> Vec<FlowKey> {
         let mut updated = Vec::new();
         for (key, entry) in &mut self.entries {
             if entry.meta.owner.pid() != Some(pid) {
@@ -392,7 +382,7 @@ impl FlowTable {
             }
             let changed = Self::name_for_key(entry, pid, processes, self.counters);
             if changed {
-                updated.push(entry.record(*key));
+                updated.push(*key);
             }
         }
         updated

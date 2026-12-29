@@ -642,7 +642,8 @@ impl WorkerState {
                 "src_port": log.src_port,
                 "dst_ip": display_text(&log.dst_ip, MAX_DISPLAY_NETWORK_FIELD_CHARS),
                 "dst_port": log.dst_port,
-                "dst_domain": display_text(&log.dst_domain, MAX_DISPLAY_DOMAIN_CHARS),
+                "dst_domain": display_text(log.dst_domain.as_str(), MAX_DISPLAY_DOMAIN_CHARS),
+                "dst_domain_inferred": log.dst_domain.is_inferred(),
                 "bytes_sent": log.bytes_sent,
                 "bytes_received": log.bytes_received,
                 "blocklist_names": antiwire_store::decode_blocklist_names(&log.blocklist_names)
@@ -1829,11 +1830,9 @@ mod tests {
         ready_rx.recv().expect("worker blocked");
 
         let log = antiwire_store::NewConnectionLog {
+            id: 1,
             is_close: false,
-            replace_domain: false,
             updates: 1,
-            conn_pid: 0,
-            conn_id: 0,
             timestamp: OffsetDateTime::now_utc(),
             app_id: 1,
             app_path: String::new(),
@@ -1842,7 +1841,7 @@ mod tests {
             src_port: 1000,
             dst_ip: "192.0.2.1".to_owned(),
             dst_port: 443,
-            dst_domain: String::new(),
+            dst_domain: antiwire_store::RemoteName::default(),
             bytes_sent: 0,
             bytes_received: 0,
             action_taken: "BLOCKED".to_owned(),

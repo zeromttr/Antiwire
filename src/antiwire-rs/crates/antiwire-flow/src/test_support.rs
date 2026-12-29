@@ -5,36 +5,46 @@ use std::sync::Arc;
 
 use antiwire_events::{AlertPublisher, NotificationHub, TrafficStreamingHub};
 use antiwire_platform::{SiemConfig, SiemExporter};
-use antiwire_policy::RuleEngine;
+use antiwire_policy::{AppIdentity, RuleEngine};
 mod fixtures;
 use antiwire_store::NewConnectionLog;
 use antiwire_store::Store;
-pub use fixtures::{build_processor, fixture, open_store};
-use netmetrics_core::{
-    DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, FlowKey, FlowMeta, Protocol, Timestamp,
+pub use fixtures::{build_processor, fixture, history_writer, open_store};
+use netmetrics::{
+    FlowKey, FlowMeta, Owner, Ownership, ProcessIdentity, ProcessInfo, Protocol, Timestamp,
 };
-use netmetrics_core::{Owner, ProcessIdentity, ProcessInfo, UnknownCause};
 use parking_lot::RwLock;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
-use crate::{AppIdResolver, DnsQueryCorrelator, FlowProcessor};
+use crate::{AppIdResolver, FlowProcessor, HistoryWriter};
 
-/// The owner netmet names for a flow its events give `pid` and `process`: none for PID
-/// zero, the kernel for the System process on Windows, and otherwise the process, by its
-/// path when it has one.
+/// The owner netmet names for a flow its events give `pid` and `process`.
 pub fn owner(pid: u32, process: Option<ProcessIdentity>) -> Owner {
-    match process {
-        _ if pid == 0 => Owner::Unknown(UnknownCause::NoSource),
-        _ if crate::process_resolver::is_windows_system(pid) => Owner::Kernel,
-        Some(identity) => Owner::from(ProcessInfo { pid, identity }),
-        None => Owner::Partial {
-            pid,
-            name: None,
-            start_ts: 0,
+    process.map_or_else(
+        || netmetrics::Owners::new().at(Ownership::Resolved(pid), Instant::now()),
+        |identity| Owner::from(ProcessInfo { pid, identity }),
+    )
+}
+
+/// A process that runs `executable` and started at `start_ts`, zero when that is not known.
+pub fn process(pid: u32, executable: &str, name: &str, start_ts: u64) -> ProcessInfo {
+    ProcessInfo {
+        pid,
+        identity: ProcessIdentity {
+            executable: executable.to_owned(),
+            name: name.to_owned(),
+            start_ts,
+            replaced: false,
+            start_key: 0,
         },
     }
+}
+
+/// The owner netmet names for a flow of that [`process`].
+pub fn program(pid: u32, executable: &str, name: &str, start_ts: u64) -> Owner {
+    Owner::from(process(pid, executable, name, start_ts))
 }
 
 /// The instant `unix_ms`, in Unix epoch milliseconds, is by the system clock. For a time
@@ -65,6 +75,17 @@ pub fn timestamp_of(unix_ms: u64) -> Timestamp {
     Timestamp {
         at: instant_of(unix_ms),
         unix_ms,
+    }
+}
+
+/// The opening at `at`, heard of at once, of a connection of `pid`, which runs `program`
+/// and whose start time is unknown.
+#[cfg(test)]
+pub(crate) fn opening(pid: u32, program: Option<&str>, at: Instant) -> crate::processor::Opening {
+    let opened = Timestamp { at, unix_ms: 0 };
+    crate::processor::Opening {
+        opener: netmetrics::Owners::new().opener(&owner(pid, None), program, opened),
+        heard_at: at,
     }
 }
 
@@ -100,6 +121,24 @@ pub fn app_path(stem: &str) -> String {
     } else {
         format!("/apps/{stem}.exe")
     }
+}
+
+/// A history writer over `store`, for a test with no resolver of its own.
+pub fn history(store: &Arc<Store>) -> HistoryWriter {
+    let resolver = AppIdResolver::new(
+        Arc::clone(store),
+        AlertPublisher::unsaved(NotificationHub::new(), None),
+        SiemExporter::new(SiemConfig::default()),
+    );
+    history_writer(store, &Arc::new(resolver))
+}
+
+/// The row of connections no process was seen to own.
+pub fn no_owner_app_id(store: &Store) -> i32 {
+    store
+        .record_application_sighting(&AppIdentity::no_owner(), OffsetDateTime::now_utc())
+        .expect("sighting")
+        .app_id
 }
 
 /// Tells `resolver` of this test process, as netmet reports every running process.
@@ -145,23 +184,15 @@ pub fn saved_fixture() -> Fixture {
 }
 
 pub fn processor(f: &Fixture, traffic: TrafficStreamingHub) -> Arc<FlowProcessor> {
-    processor_with_correlator(f, traffic, Arc::default())
-}
-
-pub fn processor_with_correlator(
-    f: &Fixture,
-    traffic: TrafficStreamingHub,
-    correlator: Arc<DnsQueryCorrelator>,
-) -> Arc<FlowProcessor> {
-    Arc::new(FlowProcessor::with_correlator(
+    Arc::new(FlowProcessor::new(
         f.resolver.clone(),
         None,
         Arc::new(RwLock::new(RuleEngine::new())),
         f.store.clone(),
+        history_writer(&f.store, &f.resolver),
         traffic,
         f.publisher.clone(),
         f.siem.clone(),
-        correlator,
     ))
 }
 
@@ -243,7 +274,6 @@ pub fn ownerless_meta() -> FlowMeta {
     FlowMeta {
         owner: owner(0, None),
         opened: Timestamp::now(),
-        cookie: None,
     }
 }
 
@@ -286,11 +316,9 @@ pub fn user_app() -> (&'static str, &'static str) {
 
 pub fn test_log(key: &FlowKey) -> NewConnectionLog {
     NewConnectionLog {
-        replace_domain: false,
+        id: 1,
         updates: 1,
         is_close: true,
-        conn_pid: 0,
-        conn_id: 0,
         timestamp: OffsetDateTime::now_utc(),
         app_id: 1,
         app_path: String::new(),
@@ -299,7 +327,7 @@ pub fn test_log(key: &FlowKey) -> NewConnectionLog {
         src_port: i32::from(key.local_port),
         dst_ip: key.remote_addr.to_string(),
         dst_port: i32::from(key.remote_port),
-        dst_domain: "example.com".to_owned(),
+        dst_domain: antiwire_store::RemoteName::confirmed("example.com"),
         bytes_sent: 128,
         bytes_received: 64,
         action_taken: "ALLOWED".to_owned(),
@@ -307,26 +335,5 @@ pub fn test_log(key: &FlowKey) -> NewConnectionLog {
         country_code: String::new(),
         isp: String::new(),
         blocklist_names: String::new(),
-    }
-}
-
-pub fn query_event(
-    name: &str,
-    logging_pid: Option<u32>,
-    requesting_pid: Option<u32>,
-    resolver_pid: Option<u32>,
-    correlation: DnsCorrelationId,
-    at: Instant,
-) -> DnsQueryEvent {
-    DnsQueryEvent {
-        name: name.to_owned(),
-        caller: DnsCallerIdentity {
-            logging_pid,
-            requesting_pid,
-            resolver_pid,
-        },
-        correlation,
-        at,
-        requester: crate::test_support::owner(requesting_pid.unwrap_or(0), None),
     }
 }

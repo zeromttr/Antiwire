@@ -2,6 +2,7 @@ import type { AiVerdictFilter, api } from '#lib/api/daemon.ts';
 import { m } from '#lib/i18n/messages.ts';
 import type { AiDecision } from '#lib/types/index.ts';
 import { formatErrorMessage } from '#lib/utils/error.ts';
+import { Epoch } from '#lib/state/epoch.ts';
 import { TrackedReactive } from '#lib/state/tracked.ts';
 
 export type AiDecisionsApiClient = Pick<
@@ -39,7 +40,7 @@ export class AiDecisionsWorkspace extends TrackedReactive {
   checkingDomain: string | null = null;
 
   private mounted = false;
-  private generation = 0;
+  private readonly loads = new Epoch();
   private searchTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -85,7 +86,7 @@ export class AiDecisionsWorkspace extends TrackedReactive {
   unmount = () => {
     this.mounted = false;
     // The request under way is dropped, so nothing else would end its busy state.
-    this.generation++;
+    this.loads.end();
     this.loading = false;
     this.clearSearchTimer();
   };
@@ -97,7 +98,7 @@ export class AiDecisionsWorkspace extends TrackedReactive {
 
   onConnectionChange = () => {
     if (!this.connected) {
-      this.generation++;
+      this.loads.end();
       this.loading = false;
       return;
     }
@@ -152,7 +153,7 @@ export class AiDecisionsWorkspace extends TrackedReactive {
     try {
       const updated = await this.client.refreshAiDecision(domain);
       if (!this.mounted) return false;
-      this.generation++;
+      this.loads.end();
       this.loading = false;
       this.replace(domain, updated);
       return true;
@@ -184,7 +185,7 @@ export class AiDecisionsWorkspace extends TrackedReactive {
     try {
       const updated = await this.client.advancedAiDecision(domain);
       if (!this.mounted) return false;
-      this.generation++;
+      this.loads.end();
       this.loading = false;
       this.replace(domain, updated);
       return true;
@@ -216,7 +217,7 @@ export class AiDecisionsWorkspace extends TrackedReactive {
     try {
       await this.client.deleteAiDecision(domain);
       if (!this.mounted) return false;
-      this.generation++;
+      this.loads.end();
       this.loading = false;
       this.forget(domain);
       return true;
@@ -254,9 +255,9 @@ export class AiDecisionsWorkspace extends TrackedReactive {
   /** Keep one page, including across reconnects and kept-tab remounts. */
   private async loadPage(offset: number, quiet = false): Promise<void> {
     if (!this.mounted || !this.connected) return;
-    const generation = ++this.generation;
+    const newest = this.loads.begin();
     this.loading = !quiet;
-    const current = () => this.mounted && this.connected && generation === this.generation;
+    const current = () => this.mounted && this.connected && newest();
     try {
       const page = await this.client.getAiDecisions({
         limit: AI_DECISIONS_PAGE_SIZE,
@@ -284,9 +285,7 @@ export class AiDecisionsWorkspace extends TrackedReactive {
       this.ready = true;
       this.host.toast(m.ai_decisions_load_failed_title(), formatErrorMessage(error), 'var(--bad)');
     } finally {
-      if (generation === this.generation) {
-        this.loading = false;
-      }
+      if (newest()) this.loading = false;
     }
   }
 

@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 use antiwire_capture::{FlowTuple, Transport};
 use antiwire_events::{ActiveApplicationSample, ActiveConnectionCounter, ActiveConnectionSample};
-use netmetrics_core::Protocol;
+use netmetrics::Protocol;
 use parking_lot::Mutex;
 
-use crate::store::FlowStore;
+use crate::history::FlowStore;
 use crate::tracker::FlowTracker;
 
 /// Reports live socket counts by querying the host OS at read time.

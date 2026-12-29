@@ -6,7 +6,6 @@ import {
   useEffect,
   useId,
   useMemo,
-  useRef,
   useState,
   type ComponentType,
   type ReactNode,
@@ -49,7 +48,9 @@ import {
 } from '#lib/models/top-apps.ts';
 import { getLocale } from '#lib/paraglide/runtime.js';
 import { shallowEqual, useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { activity } from '#lib/stores/activity.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { traffic } from '#lib/stores/traffic.ts';
 import { dashboardStatHistory } from '#lib/stores/dashboard-stat-history.ts';
 import { throughputChart } from '#lib/stores/throughput-chart.ts';
 import { windowActivity } from '#lib/stores/window-activity.ts';
@@ -125,8 +126,8 @@ function useSparkBars(samples: readonly number[]): number[] {
 /** Download or upload tile: the live rate, its sparkline, and the 24h average delta. */
 const RateCell = memo(function RateCell({ direction }: { direction: 'download' | 'upload' }) {
   const isDown = direction === 'download';
-  const rate = useSelector(daemon, (d) => (isDown ? d.state.downloadRate : d.state.uploadRate));
-  const activityBuckets = useSelector(daemon, (d) => d.state.activityBuckets);
+  const rate = useSelector(traffic, (t) => (isDown ? t.downloadRate : t.uploadRate));
+  const activityBuckets = useSelector(activity, (a) => a.buckets);
   const samples = useSelector(throughputChart, (store) => store.samples);
   const series = useMemo(
     () => samples.map((sample) => (isDown ? sample.download : sample.upload)),
@@ -159,12 +160,12 @@ const RateCell = memo(function RateCell({ direction }: { direction: 'download' |
 
 const ConnectionsCell = memo(function ConnectionsCell() {
   const { available, stale, activeConnections, activeApplications } = useSelector(
-    daemon,
-    (d) => ({
-      available: d.state.stats.activeConnectionsAvailable,
-      stale: d.state.stats.activeConnectionsStale,
-      activeConnections: d.state.stats.activeConnections,
-      activeApplications: d.state.stats.activeApplications,
+    traffic,
+    ({ stats }) => ({
+      available: stats.activeConnectionsAvailable,
+      stale: stats.activeConnectionsStale,
+      activeConnections: stats.activeConnections,
+      activeApplications: stats.activeApplications,
     }),
     shallowEqual,
   );
@@ -201,10 +202,10 @@ const ConnectionsCell = memo(function ConnectionsCell() {
 });
 
 const BlockedCell = memo(function BlockedCell() {
-  const blocked = useSelector(daemon, (d) => d.state.stats.blockedConnections ?? 0);
+  const blocked = useSelector(traffic, (t) => t.stats.blockedConnections);
   // The recent blocked tally comes from the daemon's half-hour activity
   // buckets, which the store keeps for four weeks.
-  const activityBuckets = useSelector(daemon, (d) => d.state.activityBuckets);
+  const activityBuckets = useSelector(activity, (a) => a.buckets);
   const { recent, bars } = useMemo(() => {
     const now = nowMs();
     return {
@@ -241,8 +242,8 @@ const ThroughputPanel = memo(function ThroughputPanel({
   Chart: ThroughputChartComponent | null;
 }) {
   const { downloadRate, uploadRate } = useSelector(
-    daemon,
-    (d) => ({ downloadRate: d.state.downloadRate, uploadRate: d.state.uploadRate }),
+    traffic,
+    (t) => ({ downloadRate: t.downloadRate, uploadRate: t.uploadRate }),
     shallowEqual,
   );
   const downloadLabel = formatThroughput(downloadRate).label;
@@ -272,24 +273,15 @@ const ThroughputPanel = memo(function ThroughputPanel({
 });
 
 const HeatmapSection = memo(function HeatmapSection() {
-  const week = useSelector(
-    daemon,
-    (d) => ({
-      buckets: d.state.activityWeekBuckets,
-      weekStartSec: d.state.activityWeekStartSec,
-      loading: d.state.activityWeekLoading,
-      offset: d.state.activityWeekOffset,
-    }),
-    shallowEqual,
-  );
+  const week = useSelector(activity, (a) => a.week);
   const weekOffset = week.offset;
-  const onPrev = useCallback(() => void daemon.loadActivityWeek(weekOffset - 1), [weekOffset]);
-  const onNext = useCallback(() => void daemon.loadActivityWeek(weekOffset + 1), [weekOffset]);
+  const onPrev = useCallback(() => void activity.showWeek(weekOffset - 1), [weekOffset]);
+  const onNext = useCallback(() => void activity.showWeek(weekOffset + 1), [weekOffset]);
   const onSelectDate = useCallback(
     (dateKey: string) => {
       const offset = activityWeekOffsetForDateKey(dateKey);
       if (offset === null || offset === weekOffset) return;
-      void daemon.loadActivityWeek(offset);
+      void activity.showWeek(offset);
     },
     [weekOffset],
   );
@@ -298,7 +290,7 @@ const HeatmapSection = memo(function HeatmapSection() {
       <ErrorBoundary kind="chart">
         <ActivityHeatmap
           buckets={week.buckets}
-          weekStartSec={week.weekStartSec}
+          weekStartSec={week.startSec}
           loading={week.loading}
           canGoPrev={weekOffset > -MAX_ACTIVITY_HISTORY_WEEKS}
           canGoNext={weekOffset < 0}
@@ -487,23 +479,12 @@ const TopApplications = memo(function TopApplications({
 });
 
 export default function DashboardPage() {
-  const connected = useSelector(daemon, (d) => d.state.connected);
+  const connected = useSelector(connection, (c) => c.connected);
   const navigate = useNavigate();
   const openAppRecords = useCallback(
     (name: string) => navigate(recordsApplicationUrl(name)),
     [navigate],
   );
-
-  const refreshedWhileConnected = useRef(false);
-  useEffect(() => {
-    if (!connected) {
-      refreshedWhileConnected.current = false;
-      return;
-    }
-    if (refreshedWhileConnected.current) return;
-    refreshedWhileConnected.current = true;
-    void daemon.refreshAll();
-  }, [connected]);
 
   // Lazy: the dashboard is the default route, so the chart stays out of the
   // first-paint chunk. A remount (dashboard revisit) retries a failed fetch.

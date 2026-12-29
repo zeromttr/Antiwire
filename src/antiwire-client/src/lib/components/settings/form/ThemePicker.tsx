@@ -5,7 +5,7 @@ import { m } from '#lib/i18n/messages.ts';
 import { THEME_PREFERENCES, type ThemePreference } from '#lib/models/theme.ts';
 import { useSelector } from '#lib/state/reactive.ts';
 import { client } from '#lib/stores/client.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import { ThemeThumbnail } from './ThemeThumbnail.tsx';
 import styles from './ThemePicker.module.css';
 
@@ -26,7 +26,7 @@ async function choose(value: ThemePreference) {
   try {
     await client.setTheme(value);
   } catch (error) {
-    daemon.addToast(
+    toasts.add(
       m.settings_toast_save_failed_title(),
       error instanceof Error ? error.message : String(error),
       'var(--bad)',

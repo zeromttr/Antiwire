@@ -63,7 +63,6 @@ function dto(overrides: Partial<SettingsDto> = {}): SettingsDto {
     dohCustomUrl: '',
     dnsResolverEnabled: true,
     dnsProtocol: 'doh',
-    wazuhTransport: '',
     wazuhFilePath: '',
     wazuhManagerHost: '',
     wazuhManagerPort: 1514,

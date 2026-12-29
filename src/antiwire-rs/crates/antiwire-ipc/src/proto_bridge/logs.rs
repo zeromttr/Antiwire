@@ -122,7 +122,8 @@ pub(super) fn connection_log_to_traffic_event<S: BuildHasher>(
         src_port: i32_to_u32(log.src_port),
         dst_ip: log.dst_ip,
         dst_port: i32_to_u32(log.dst_port),
-        dst_domain: log.dst_domain,
+        dst_domain_inferred: log.dst_domain.is_inferred(),
+        dst_domain: log.dst_domain.into_string(),
         bytes_sent: i64_to_u64(log.bytes_sent),
         bytes_received: i64_to_u64(log.bytes_received),
         action: log.action_taken,
@@ -132,8 +133,7 @@ pub(super) fn connection_log_to_traffic_event<S: BuildHasher>(
         blocklist_names: antiwire_store::decode_blocklist_names(&log.blocklist_names),
         id: log.id,
         closed_at: log.closed_at.map_or(0, datetime_to_unix_secs),
-        // A closed row is never active, even if its triple is still tracked
-        // for a reopened successor. Legacy rows stay inactive.
+        // A closed row is never active, whatever its flag still says.
         is_active: log.is_active && log.closed_at.is_none(),
     }
 }

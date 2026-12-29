@@ -8,6 +8,7 @@ import {
 } from '#lib/models/domain-records.ts';
 import { daemonErrorMessage, debugError, formatErrorMessage } from '#lib/utils/index.ts';
 import { Reactive } from '#lib/state/reactive.ts';
+import { savedHistory } from './saved-history.ts';
 
 export type LookupEntry<T> =
   | { state: 'loading' }
@@ -110,6 +111,7 @@ export const dnsLookups = new LookupCache<DnsRecords & { address: string }>(
 );
 /** Local history grows as the machine connects. Keyed by hostname. */
 export const seenSubdomainLookups = new LookupCache<SeenSubdomains>('seen-subdomains', MINUTE);
+savedHistory.onDeleted(seenSubdomainLookups.clear);
 /** crt.sh is slow and rate limited; keep its answer for the session. Keyed by hostname. */
 export const certificateSearches = new LookupCache<CertificateSearch>('ct-search', 60 * MINUTE);
 

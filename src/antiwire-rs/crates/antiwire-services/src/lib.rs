@@ -10,7 +10,6 @@ mod ai_decisions;
 mod assemble;
 mod background;
 mod context;
-mod doh;
 mod domain_lookup;
 mod geo_database;
 mod hosts_blocklist;
@@ -19,14 +18,12 @@ mod lookup_clients;
 mod lookup_fakes;
 mod network_mapping;
 mod rule_service;
-mod settings_feed;
 mod settings_service;
 mod sync_runner;
 
 pub use ai_decisions::{AiDecisionError, AiDecisionService, Scan};
 pub use assemble::{DomainServices, DomainServicesParts};
 pub use context::ServiceContext;
-pub use doh::{DohBlockError, DohBlocker};
 pub use domain_lookup::{
     CertificateLookup, DomainLookupError, DomainLookupService, RegistrationLookup,
     SEEN_SUBDOMAIN_LIMIT, SeenSubdomains,
@@ -42,7 +39,6 @@ pub use rule_service::{
     CountryRuleSummary, CountrySelector, DomainBlock, NewCountryBlock, NewRule, RetargetOutcome,
     RuleListing, RuleSelector, RuleService, RuleServiceError,
 };
-pub use settings_feed::SettingsFeed;
 pub use settings_service::{SettingsError, SettingsService, SettingsServiceParts, SettingsUpdate};
 
 /// Run synchronous store work outside the async runtime.

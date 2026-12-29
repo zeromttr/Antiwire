@@ -27,7 +27,7 @@ pub struct DomainDecision {
     pub verdict: String,
     pub top_category: String,
     pub top_score: f64,
-    /// `basic` or `advanced`; advanced scans are not implemented yet.
+    /// `basic` or `advanced`.
     pub scan_tier: String,
     pub first_seen: OffsetDateTime,
     pub updated_at: OffsetDateTime,

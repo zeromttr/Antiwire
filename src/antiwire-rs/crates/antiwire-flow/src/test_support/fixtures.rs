@@ -1,6 +1,6 @@
 //! Store and processor setup shared with the live pipeline integration test.
-use crate::{AppIdResolver, DnsQueryCorrelator, FlowProcessor};
-use antiwire_events::{AlertPublisher, NotificationHub, TrafficStreamingHub};
+use crate::{AppIdResolver, FlowProcessor, HistoryWriter};
+use antiwire_events::{AlertPublisher, CollectorHealth, NotificationHub, TrafficStreamingHub};
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_secrets::UnixSecureFileKeyProvider;
@@ -19,28 +19,40 @@ pub fn fixture() -> (tempfile::TempDir, Arc<Store>) {
     (dir, store)
 }
 
+/// A history writer over `store`, which names applications by `resolver`.
+pub fn history_writer(store: &Arc<Store>, resolver: &Arc<AppIdResolver>) -> HistoryWriter {
+    HistoryWriter::start(
+        Arc::clone(store),
+        Arc::clone(resolver),
+        Arc::new(CollectorHealth::default()),
+    )
+    .expect("history writer")
+}
+
 pub fn build_processor(
     store: Arc<Store>,
     traffic_hub: TrafficStreamingHub,
     engine: RuleEngine,
     capacity: usize,
-) -> (FlowProcessor, AlertPublisher) {
+) -> (FlowProcessor, AlertPublisher, HistoryWriter) {
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(capacity), None);
     let rule_engine = Arc::new(RwLock::new(engine));
     let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::with_correlator(
-        Arc::new(AppIdResolver::new(
-            Arc::clone(&store),
-            alerts.clone(),
-            SiemExporter::new(SiemConfig::default()),
-        )),
+    let resolver = Arc::new(AppIdResolver::new(
+        Arc::clone(&store),
+        alerts.clone(),
+        SiemExporter::new(SiemConfig::default()),
+    ));
+    let history = history_writer(&store, &resolver);
+    let processor = FlowProcessor::new(
+        resolver,
         None,
         rule_engine,
         store,
+        history.clone(),
         traffic_hub,
         alerts.clone(),
         siem,
-        Arc::new(DnsQueryCorrelator::default()),
     );
-    (processor, alerts)
+    (processor, alerts, history)
 }

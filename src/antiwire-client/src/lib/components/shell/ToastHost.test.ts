@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { MAX_VISIBLE_TOASTS } from '#lib/stores/daemon.ts';
+import { MAX_VISIBLE_TOASTS } from '#lib/stores/toasts.ts';
 import { mergeEntries } from './ToastHost';
 
 test('stalled toast animations give way to the newest exits', () => {

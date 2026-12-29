@@ -2,8 +2,10 @@ import type { AppSummary, ConnectionLog } from '#lib/types/index.ts';
 import type { ActivityBucket } from '#lib/models/activity-heatmap.ts';
 import { m } from '#lib/i18n/messages.ts';
 import type { RecordsSortKey } from '#lib/models/records-sort.ts';
-import { debugError, debugLog, debugWarn, formatCompactCount } from '#lib/utils/index.ts';
+import { debugError, debugLog, formatCompactCount } from '#lib/utils/index.ts';
+import type { RecordsRefresh } from '#lib/stores/records.ts';
 import { windowActivity } from '#lib/stores/window-activity.ts';
+import { Epoch } from '#lib/state/epoch.ts';
 import { TrackedReactive } from '#lib/state/tracked.ts';
 import {
   RECORDS_PAGE_SIZE,
@@ -44,17 +46,14 @@ const REALTIME_SUMMARIES_MS = 10_000;
 /** Keep the arrival highlight on a row for a beat after its entrance animation. */
 const NEW_RECORD_HIGHLIGHT_MS = 900;
 
-export type RecordsRefreshCall = ReturnType<typeof recordsRefreshOptions> & {
-  refreshSummaries: boolean;
-};
-
 export type RecordsHost = {
   readonly connected: boolean;
   readonly logs: readonly ConnectionLog[];
   readonly summaries: readonly AppSummary[];
   readonly logsTotalCount: number;
   readonly activityBuckets: readonly ActivityBucket[];
-  refreshRecords(opts: RecordsRefreshCall): Promise<void>;
+  /** Loads a page of rows; resolves to false when a newer call replaced this one. */
+  refreshRecords(opts: RecordsRefresh): Promise<boolean>;
   /** Opens the daemon's live traffic stream and resolves with its unsubscribe. */
   subscribeTraffic(handler: () => void): Promise<() => void>;
   toast(title: string, body: string, color: string): void;
@@ -100,11 +99,10 @@ export class RecordsWorkspace extends TrackedReactive {
   /** Keys of rows that arrived from the live stream, for the arrival animation. */
   newRecordKeys: ReadonlySet<string> = new Set();
 
-  private loadRequestId = 0;
   private lastUrlLoadKey = '';
   private filterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private clockTimer: ReturnType<typeof setInterval> | null = null;
-  private realtimeToken = 0;
+  private readonly realtimeSubscriptions = new Epoch();
   private realtimeUnlisten: (() => void) | null = null;
   private realtimeRefreshing = false;
   private realtimePending = false;
@@ -442,17 +440,17 @@ export class RecordsWorkspace extends TrackedReactive {
   };
 
   private async subscribeRealtime() {
-    const token = ++this.realtimeToken;
+    const current = this.realtimeSubscriptions.begin();
     try {
       const unlisten = await this.host.subscribeTraffic(this.onTrafficEvent);
-      if (!this.realtime || token !== this.realtimeToken) {
+      if (!current()) {
         unlisten();
         return;
       }
       this.realtimeUnlisten = unlisten;
     } catch (e) {
       debugError('records', 'realtime-subscribe-failed', e);
-      if (!this.realtime || token !== this.realtimeToken) return;
+      if (!current()) return;
       // No stream: the control must not stay lit as if rows were arriving.
       this.toggleRealtime();
       this.host.toast(
@@ -464,7 +462,7 @@ export class RecordsWorkspace extends TrackedReactive {
   }
 
   private unsubscribeRealtime() {
-    this.realtimeToken += 1;
+    this.realtimeSubscriptions.end();
     this.realtimePending = false;
     this.cancelDeferredRefresh();
     this.realtimeUnlisten?.();
@@ -662,7 +660,6 @@ export class RecordsWorkspace extends TrackedReactive {
     }
 
     const silent = options.silent === true;
-    const requestId = ++this.loadRequestId;
     const refreshOptions = recordsRefreshOptions({
       verdict: this.verdict,
       pageOffset: this.pageOffset,
@@ -679,7 +676,6 @@ export class RecordsWorkspace extends TrackedReactive {
     });
     if (!silent) this.recordsLoading = true;
     debugLog('records', `load start (${reason})`, {
-      requestId,
       silent,
       verdict: this.verdict,
       actionFilter: refreshOptions.actionFilter,
@@ -692,25 +688,21 @@ export class RecordsWorkspace extends TrackedReactive {
     if (realtimeSummaries) this.realtimeSummariesAt = Date.now();
 
     try {
-      await this.host.refreshRecords({
+      const newest = await this.host.refreshRecords({
         ...refreshOptions,
         refreshSummaries: shouldRefreshSummaries(reason) || realtimeSummaries,
       });
-      if (requestId !== this.loadRequestId) {
-        debugWarn('records', `load stale (${reason})`, {
-          requestId,
-          current: this.loadRequestId,
-        });
+      if (!newest) {
+        // The load that replaced this one ends the loading state.
+        debugLog('records', `load replaced (${reason})`);
         return;
       }
       debugLog('records', `load done (${reason})`, {
-        requestId,
         logs: this.host.logs.length,
         apps: this.host.summaries.length,
       });
       this.trackRecordArrivals(reason);
     } catch (e) {
-      if (requestId !== this.loadRequestId) return;
       debugError('records', `load failed (${reason})`, e);
       if (!silent) {
         this.host.toast(
@@ -719,10 +711,7 @@ export class RecordsWorkspace extends TrackedReactive {
           'var(--bad)',
         );
       }
-    } finally {
-      if (requestId === this.loadRequestId && !silent) {
-        this.recordsLoading = false;
-      }
     }
+    if (!silent) this.recordsLoading = false;
   };
 }

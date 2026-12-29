@@ -51,7 +51,6 @@ export const SETTINGS_FIELDS = {
   dohCustomUrl: 'string',
   dnsResolverEnabled: 'bool',
   dnsProtocol: 'string',
-  wazuhTransport: 'string',
   wazuhFilePath: 'string',
   wazuhManagerHost: 'string',
   wazuhManagerPort: 'u32',
@@ -70,7 +69,6 @@ export const SETTINGS_FIELDS = {
   hostsBlocklistEnabled: 'bool',
   hostsBlocklistSelectedLists: 'string',
   hostsBlocklistUpdateFrequency: 'string',
-  hostsBlocklistLastUpdated: 'string',
   hostsBlocklistCustomUrls: 'string',
   notifyEveryConnection: 'bool',
   notifyNewConnection: 'bool',
@@ -116,8 +114,8 @@ export const settingsSchema = z.object({
   ) as {
     [K in SettingsField]: ReturnType<(typeof kindSchema)[(typeof SETTINGS_FIELDS)[K]]>;
   }),
-  /** Daemon-owned; surfaced read-only so the GeoIP row can show its age. */
-  geoipDatabaseLastUpdated: z.string().max(256).default(''),
+  /** Read-only: when the daemon last downloaded a hosts blocklist. */
+  hostsBlocklistLastUpdated: z.string().max(256).default(''),
   /** Read-only: whether the daemon holds an AI API key. */
   aiApiKeySet: z.boolean().default(false),
   /** Read-only: whether the daemon holds a SIEM auth token. */
@@ -135,7 +133,7 @@ export type SettingsDto = z.infer<typeof settingsSchema>;
 export function settingsToDto(s: SettingsResponse): SettingsDto {
   const dto: Record<string, unknown> = {};
   for (const name of FIELD_NAMES) dto[name] = s[name];
-  dto.geoipDatabaseLastUpdated = s.geoipDatabaseLastUpdated ?? '';
+  dto.hostsBlocklistLastUpdated = s.hostsBlocklistLastUpdated ?? '';
   dto.aiApiKeySet = s.aiApiKeySet ?? false;
   dto.siemAuthTokenSet = s.siemAuthTokenSet ?? false;
   dto.windivertSupported = s.windivertSupported ?? false;
@@ -144,15 +142,9 @@ export function settingsToDto(s: SettingsResponse): SettingsDto {
   return dto as SettingsDto;
 }
 
-/**
- * `geoipDatabaseLastUpdated` is daemon-owned: deliberately absent from the request.
- * So is `hostsBlocklistLastUpdated`, which the daemon keeps when the request leaves it
- * empty: the form's copy may be older than a sync that ran since it loaded.
- */
 export function settingsToRequest(s: SettingsDto): SettingsRequest {
   const request: SettingsRequest = {};
   for (const name of FIELD_NAMES) request[name] = s[name];
-  request.hostsBlocklistLastUpdated = '';
   request.clearAiApiKey = s.clearAiApiKey;
   request.clearSiemAuthToken = s.clearSiemAuthToken;
   return request;

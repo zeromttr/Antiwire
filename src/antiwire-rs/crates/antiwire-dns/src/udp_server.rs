@@ -10,8 +10,8 @@
 //! while upstream work is saturated.
 //!
 //! A local answer whose client must be looked up in the socket tables first is
-//! the exception: it waits on a task of its own while the lookup scans, so the
-//! scan stalls no other query (see [`send_after_lookups`]).
+//! the exception: it waits on a task of its own while they are read, so the
+//! read stalls no other query (see [`send_after_lookups`]).
 
 use std::future::Future;
 use std::io;

@@ -4,45 +4,50 @@
 use std::net::IpAddr;
 use std::time::Instant;
 
+use antiwire_policy::{AppIdentity, AppKind};
+use netmetrics::{Owner, Ownership};
+
 use super::FlowProcessor;
-use super::hint_scopes::executable_key;
 use crate::domain_stats::{HintOwner, HintSource};
 use crate::sanitize;
 #[cfg(windows)]
 use crate::system_services::hosts_dns_client;
 
 impl FlowProcessor {
-    /// Records a stub answer against the querying process.
-    ///
-    /// Records `answers` as addresses of `query` for naming connections,
-    /// without attributing them to any process.
-    pub fn record_stub_resolution(&self, query: &str, answers: &[IpAddr]) {
-        self.record_dns_resolution(query, answers);
-    }
-
-    /// Records a stub answer served to `pid` at `answered_at` and valid for
-    /// `ttl_ms` from then. Pid zero is a shared hint, the same shape as an
-    /// answer whose client socket had no owner.
+    /// Records a stub answer served to the owner of the socket `client` at
+    /// `answered_at`, valid for `ttl_ms` from then. One whose client socket
+    /// has no single owner is a hint no process is known for.
     ///
     /// The time is when the client was given the address, not when this is
     /// called: the client's owner is found afterwards, and a connection the
     /// client opened in between must still find the hint valid at its opening.
     pub fn record_stub_hint(
         &self,
-        pid: u32,
+        client: Ownership,
         query: &str,
         answers: &[IpAddr],
         ttl_ms: u64,
         answered_at: Instant,
     ) {
-        self.record_hint(HintSource::Stub, pid, query, answers, ttl_ms, answered_at);
+        // The hint can arrive after a short-lived client has exited, when another
+        // process may have the PID.
+        let client = self.owners().at(client, answered_at);
+        self.record_hint(
+            HintSource::Stub,
+            &client,
+            query,
+            answers,
+            ttl_ms,
+            answered_at,
+        );
     }
 
-    /// Records an answer for naming connections, and as a hint for `pid`.
+    /// Records an answer for naming connections, and as a hint for `client`, the process
+    /// it was given to.
     pub(super) fn record_hint(
         &self,
         source: HintSource,
-        pid: u32,
+        client: &Owner,
         query: &str,
         addresses: &[IpAddr],
         ttl_ms: u64,
@@ -54,97 +59,41 @@ impl FlowProcessor {
         // What this newly names is noted below with every other address, once
         // the hint is in place too.
         self.dns_answers.record(&query, addresses);
-        let process = self.hint_process(pid, observed_at);
+        let identity = self.app_resolver.processes().identity_of(client);
+        let owner = hint_owner(client, &identity);
         // The stub saw the DNS Client service ask on an application's behalf.
         // Only that service's own events name the application, and they wait
         // on a one-second timer unless asked for.
-        if source == HintSource::Stub && process.owner == HintOwner::DnsClient {
+        if source == HintSource::Stub && owner == HintOwner::DnsClient {
             netmetrics::request_dns_event_flush();
         }
-        self.domain_stats.record_hint(source, process.owner);
+        self.domain_stats.record_hint(source, owner);
         // A hint from a process that asks on others' behalf, such as the DNS
         // Client service, is not evidence about that process's application.
-        let shared_with = if process.owner == HintOwner::Application {
-            process.executable
-        } else {
-            0
-        };
-        self.dns_hints.write().insert(
-            pid,
-            shared_with,
-            &query,
-            addresses,
-            netmetrics::counting_sleep(observed_at),
-            ttl_ms,
-        );
+        let program = identity
+            .executable()
+            .filter(|_| owner == HintOwner::Application);
+        self.dns_hints
+            .write()
+            .record(client, program, &query, addresses, observed_at, ttl_ms);
         // The hint is now where a lookup reads it. The connections it may
         // name, open or closed, are looked up on the tracker's next flush.
         self.note_named(addresses.iter().copied());
     }
-
-    /// The kind of process `pid` was at `at`, when it was given an answer,
-    /// and which executable it ran.
-    pub(super) fn hint_process(&self, pid: u32, at: Instant) -> HintProcess {
-        let (owner, executable) = if pid == 0 {
-            (HintOwner::Unowned, 0)
-        } else if crate::process_resolver::is_windows_system(pid) {
-            (HintOwner::System, 0)
-        } else if pid == std::process::id() {
-            (HintOwner::Daemon, 0)
-        } else {
-            let image = self.hint_image(pid, at);
-            let owner = if image.hosts_dns_client {
-                HintOwner::DnsClient
-            } else {
-                HintOwner::Application
-            };
-            (owner, image.executable)
-        };
-        HintProcess {
-            owner,
-            pid,
-            executable,
-        }
-    }
-
-    /// What the image `pid` ran at `at` says about it.
-    ///
-    /// The process is identified as of the answer, not as of now. A hint can
-    /// arrive after a short-lived process has exited, when another process
-    /// may have the PID.
-    pub(super) fn hint_image(&self, pid: u32, at: Instant) -> HintImage {
-        let Some(identity) = self.app_resolver.processes().identity_at(pid, at) else {
-            return HintImage::default();
-        };
-        // Only Windows has a DNS Client that asks on applications' behalf.
-        #[cfg(windows)]
-        let dns_client = hosts_dns_client(&identity);
-        #[cfg(not(windows))]
-        let dns_client = false;
-        HintImage {
-            hosts_dns_client: dns_client,
-            executable: executable_key(&identity.path),
-        }
-    }
 }
 
-/// The process a DNS hint is recorded under.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct HintProcess {
-    /// What kind of process it is.
-    pub(super) owner: HintOwner,
-    /// Its PID, zero for a shared hint.
-    pub(super) pid: u32,
-    /// [`executable_key`] of its image, zero when unknown.
-    pub(super) executable: u64,
-}
-
-/// What a hinting process's image path says about it.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct HintImage {
-    /// Whether it is the service host running the Windows DNS Client
-    /// (`Dnscache`), which resolves names on applications' behalf.
-    hosts_dns_client: bool,
-    /// [`executable_key`] of the image, zero when it names no real executable.
-    pub(super) executable: u64,
+/// The kind of process `client` is, which runs `identity`.
+pub(super) fn hint_owner(client: &Owner, identity: &AppIdentity) -> HintOwner {
+    // Only Windows has a DNS Client that asks on applications' behalf.
+    #[cfg(windows)]
+    let dns_client = hosts_dns_client(identity);
+    #[cfg(not(windows))]
+    let dns_client = false;
+    match identity.kind {
+        AppKind::NoOwner => HintOwner::Unowned,
+        AppKind::System => HintOwner::System,
+        _ if client.pid() == Some(std::process::id()) => HintOwner::Daemon,
+        _ if dns_client => HintOwner::DnsClient,
+        _ => HintOwner::Application,
+    }
 }

@@ -1,14 +1,6 @@
 //! Path normalization helpers for process identity resolution.
 
-use antiwire_policy::BASENAME_FALLBACK_PATH;
-
 use crate::sanitize;
-
-/// Returns true when `path` contains directory separators (DOS or NT).
-#[cfg(windows)]
-pub fn has_path_separators(path: &str) -> bool {
-    path.contains('\\') || path.contains('/')
-}
 
 /// Returns true when `path` ends with `suffix`, compared case-insensitively for ASCII.
 ///
@@ -73,37 +65,15 @@ fn normalize_system_root(raw: &str) -> String {
     raw.trim_end_matches(['\\', '/']).replace('/', "\\")
 }
 
-/// The name a saved application should have, when an earlier build saved it with an `.exe`
-/// suffix this platform's programs do not carry. `None` when the name is right as it is.
-///
-/// Version 0.1.0 added the suffix on every platform, so its Linux and macOS databases hold
-/// `curl.exe` for `/usr/bin/curl` and `unknown.exe` for a process that could not be
-/// identified. Those two shapes are the ones recognised: a name that is the path's file name
-/// plus the suffix, and the unknown placeholder. A program whose own name ends in `.exe`, as
-/// one run under Wine does, has that in its path too and is left alone, and so is a name
-/// saved without a path, which nothing here can check. On Windows the suffix belongs.
-pub fn name_without_stray_suffix<'a>(app_name: &'a str, app_path: &str) -> Option<&'a str> {
-    if cfg!(windows) {
-        return None;
-    }
-    let stem = app_name.strip_suffix(".exe")?;
-    let stray = if is_unknown_placeholder(app_path) {
-        stem == antiwire_policy::UNKNOWN_APP_NAME
-    } else {
-        !is_synthetic_path(app_path) && executable_name(app_path) == stem
-    };
-    stray.then_some(stem)
-}
-
 /// Extracts the file name component from an executable path.
 pub fn executable_name(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_owned()
 }
 
 /// Returns true when `path` is an absolute executable location acceptable from
-/// untrusted metadata (`FlowMeta`), rather than a path-shaped display string.
+/// untrusted metadata (`ProcessIdentity`), rather than a path-shaped display string.
 ///
-/// The producer today is netmet, but `FlowMeta` is a plain struct with public
+/// The producer today is netmet, but `ProcessIdentity` is a plain struct with public
 /// fields, which any code can build. Anything that later feeds metadata from
 /// an IPC or plugin boundary must not be able to claim a relative name, a
 /// synthetic identity, or a string carrying control characters. A path that
@@ -159,49 +129,10 @@ pub fn normalize_process_name(name: &str) -> String {
     name.to_owned()
 }
 
-/// Placeholder path used when a process name is known but the executable path is inaccessible.
-pub fn placeholder_path() -> &'static str {
-    BASENAME_FALLBACK_PATH
-}
-
-/// Returns true when `path` is the basename fallback for a process whose name
-/// is known but whose executable path was unreachable.
-///
-/// Unlike the unknown placeholders (each its own identity) and `System` (a
-/// genuine identity), this placeholder is recoverable: a later sighting of the
-/// same process instance carrying a real path may upgrade it.
-pub fn is_recoverable_placeholder(path: &str) -> bool {
-    let path = path.trim();
-    BASENAME_FALLBACK_PATH.eq_ignore_ascii_case(path)
-        // The label older daemons stored before `Path unavailable`.
-        || "System / Elevated Process".eq_ignore_ascii_case(path)
-}
-
-/// Returns true when `path` is a stand-in rather than a real executable location.
-///
-/// These say only that resolution failed, so they must not displace a real path
-/// already on record for the application — that would read as a relocation.
-pub fn is_synthetic_path(path: &str) -> bool {
-    antiwire_policy::is_synthetic_placeholder(path)
-}
-
-/// Returns true when `path` stands in for an unattributable process.
-///
-/// Unlike the basename fallback (`Path unavailable`, which carries a
-/// real name and must keep joining that application's row), each unknown reason
-/// is its own identity: no-owner, exited, and access-denied rows must not merge.
-pub fn is_unknown_placeholder(path: &str) -> bool {
-    antiwire_policy::is_unknown_placeholder(path)
-}
-
-/// Returns true when `path` stands in for a flow with no owner, whether or not it names
-/// the protocol the flow speaks.
-pub fn is_no_owner_placeholder(path: &str) -> bool {
-    antiwire_policy::is_no_owner_placeholder(path)
-}
-
 #[cfg(test)]
 mod tests {
+    use antiwire_policy::AppIdentity;
+
     use super::*;
 
     #[test]
@@ -236,19 +167,6 @@ mod tests {
     }
 
     #[test]
-    fn recoverable_placeholder_is_only_the_basename_fallback() {
-        assert!(is_recoverable_placeholder("Path unavailable"));
-        assert!(is_recoverable_placeholder("  PATH UNAVAILABLE  "));
-        assert!(is_recoverable_placeholder("System / Elevated Process"));
-        assert!(is_recoverable_placeholder("  system / elevated process  "));
-        assert!(!is_recoverable_placeholder("System"));
-        assert!(!is_recoverable_placeholder("Unknown (Exited)"));
-        assert!(!is_recoverable_placeholder("Unknown (No Owner)"));
-        assert!(!is_recoverable_placeholder("Unknown (Access Denied)"));
-        assert!(!is_recoverable_placeholder(r"C:\apps\real.exe"));
-    }
-
-    #[test]
     fn executable_name_handles_both_path_separator_styles() {
         assert_eq!(
             executable_name(r"C:\Windows\System32\svchost.exe"),
@@ -258,33 +176,23 @@ mod tests {
     }
 
     #[test]
-    fn trusted_process_paths_reject_synthetics_and_control_characters() {
+    fn trusted_process_paths_reject_labels_and_control_characters() {
         assert!(!is_trusted_process_path(""));
         assert!(!is_trusted_process_path("chrome.exe"));
-        assert!(!is_trusted_process_path("System / Elevated Process"));
-        assert!(!is_trusted_process_path("Unknown (No Owner)"));
-        assert!(!is_trusted_process_path("Unknown (Exited)"));
-        assert!(!is_trusted_process_path("Unknown (Access Denied)"));
+        for label in [
+            AppIdentity::system(),
+            AppIdentity::name_only("curl"),
+            AppIdentity::unidentified(),
+            AppIdentity::no_owner(),
+            AppIdentity::unowned_protocol("mDNS"),
+        ] {
+            assert!(!is_trusted_process_path(&label.path), "{label:?}");
+        }
         assert!(!is_trusted_process_path("evil\u{0}.exe"));
         assert!(!is_trusted_process_path("evil\npath\\tool.exe"));
         assert!(!is_trusted_process_path(
             &"a".repeat(sanitize::MAX_PATH_CHARS + 1)
         ));
-    }
-
-    #[test]
-    fn unknown_placeholders_are_distinct_from_other_synthetics() {
-        for path in [
-            "Unknown (No Owner)",
-            "Unknown (Exited)",
-            "Unknown (Access Denied)",
-        ] {
-            assert!(is_synthetic_path(path));
-            assert!(is_unknown_placeholder(path));
-        }
-        assert!(!is_unknown_placeholder("System / Elevated Process"));
-        assert!(!is_unknown_placeholder("System"));
-        assert!(!is_unknown_placeholder(r"C:\apps\real.exe"));
     }
 
     #[cfg(windows)]

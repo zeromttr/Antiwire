@@ -4,7 +4,6 @@ use antiwire_policy::{DomainBlockSource, RuleTargetKind, TargetType, Verdict};
 use antiwire_store::FirewallRule;
 use time::OffsetDateTime;
 
-use super::change::RuleChange;
 use super::classify::{normalize_target, rule_snapshot};
 use super::country::country_summaries;
 use super::error::{Result, RuleServiceError};
@@ -37,21 +36,21 @@ impl RuleService {
         let mut stored = FirewallRule {
             id: 0,
             target_type: RuleTargetKind::from(rule.target_type),
-            target_value: normalize_target(rule.target_type, &rule.target)?,
+            target_value: rule.target.clone(),
             action: rule.verdict,
             direction: rule.direction,
             created_at: OffsetDateTime::now_utc(),
         };
-        let saved = RuleChange::run(&guard, |change| {
-            stored.id = change.insert_row(&stored)?;
-            change.upsert_rule(rule_snapshot(&stored)?)?;
-            Ok(stored)
-        });
+        let mut snapshot = rule_snapshot(&stored)?;
+        stored.target_value.clone_from(&snapshot.target);
+        stored.id = self.store.insert_rule(&stored)?;
+        snapshot.id = stored.id;
+        guard.put_saved_in_effect(snapshot)?;
         drop(guard);
-        if saved.is_ok() && rule.target_type == TargetType::Dns {
+        if rule.target_type == TargetType::Dns {
             self.domain_rule_changed();
         }
-        saved
+        Ok(stored)
     }
 
     /// Removes the rule `selector` names. Returns `false` when there is none.
@@ -72,18 +71,12 @@ impl RuleService {
                 stored.id
             )));
         }
-        // The engine may not hold a row that failed to load; deleting it
-        // still works, so the user can always remove a bad rule.
-        let removed = RuleChange::run(&guard, |change| {
-            change.remove_rule(stored.id)?;
-            change.delete_row(stored.id)?;
-            Ok(true)
-        });
+        guard.remove(stored.id)?;
         drop(guard);
-        if removed.is_ok() && stored.target_type == RuleTargetKind::Dns {
+        if stored.target_type == RuleTargetKind::Dns {
             self.domain_rule_changed();
         }
-        removed
+        Ok(true)
     }
 
     fn find_rule(&self, selector: &RuleSelector) -> Result<Option<FirewallRule>> {

@@ -1,6 +1,7 @@
 import clsx from 'clsx';
 import { shallowEqual, useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { traffic } from '#lib/stores/traffic.ts';
 import { m } from '#lib/i18n/messages.ts';
 import styles from './CollectorNotice.module.css';
 
@@ -11,15 +12,16 @@ import styles from './CollectorNotice.module.css';
  * indistinguishable from an idle network.
  */
 export function CollectorNotice() {
-  const { show, statusDetail } = useSelector(
-    daemon,
-    (d) => ({
-      show: d.state.connected && d.state.stats.byteAccountingAvailable === false,
-      statusDetail: d.state.stats.collectorStatusDetail,
+  const connected = useSelector(connection, (c) => c.connected);
+  const { degraded, statusDetail } = useSelector(
+    traffic,
+    ({ stats }) => ({
+      degraded: !stats.byteAccountingAvailable,
+      statusDetail: stats.collectorStatusDetail,
     }),
     shallowEqual,
   );
-  if (!show) return null;
+  if (!connected || !degraded) return null;
   const detail = statusDetail || m.dashboard_collector_fallback();
   return (
     <div className={styles.notice} role="status" data-testid="collector-notice">

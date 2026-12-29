@@ -7,7 +7,7 @@ import { useAnchoredPopover } from '#lib/components/ui/anchored-popover.ts';
 import Button from '#lib/components/ui/Button.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import { REPUTATION_SERVICES, type ReputationService } from '#lib/models/reputation.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import { displayText } from '#lib/utils/index.ts';
 import styles from './RecordReputationMenu.module.css';
 
@@ -55,7 +55,7 @@ export function RecordReputationMenu({ domain }: Props) {
     try {
       await api.openDomainReputation(service.id, domain);
     } catch (error) {
-      daemon.addToast(
+      toasts.add(
         m.records_reputation_failed({ service: service.name }),
         error instanceof Error ? error.message : String(error),
         'var(--bad)',

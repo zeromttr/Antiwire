@@ -1,6 +1,6 @@
 //! How the collector released what it held, for the attribution harness
 //! (`tests/attribution.rs`): each held flow's release, to show beside a flow it scored badly,
-//! and the releases of flows and DNS events counted apart by why. It records nothing until
+//! and the releases of flows and DNS answers counted apart by why. It records nothing until
 //! a test starts it.
 
 use super::hold::HeldFlow;
@@ -38,7 +38,7 @@ pub struct HoldRelease {
 pub struct HoldCounts {
     /// Held flows released.
     pub flows: [u64; Release::ALL.len()],
-    /// Held DNS events released.
+    /// Held DNS answers released.
     pub dns: [u64; Release::ALL.len()],
 }
 
@@ -119,7 +119,7 @@ pub(super) fn record_flow(
     });
 }
 
-/// Counts the release of a held DNS event while the journal runs.
+/// Counts the release of a held DNS answer while the journal runs.
 pub(super) fn record_dns(why: Release) {
     with_journal(|journal| journal.counts.dns[why as usize] += 1);
 }

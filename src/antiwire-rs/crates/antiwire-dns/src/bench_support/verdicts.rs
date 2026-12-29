@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use antiwire_store::{DaemonSetting, Store};
+use antiwire_store::{AiAction, AiCategory, DaemonSetting, Store};
 use time::OffsetDateTime;
 
 use crate::ai::decision::{
@@ -35,11 +35,11 @@ pub(super) fn run() {
 
 /// AI on or off, blocking malicious domains when on.
 fn policy(enabled: bool) -> AiPolicySnapshot {
-    let settings = DaemonSetting {
+    let mut settings = DaemonSetting {
         ai_enabled: enabled,
-        ai_malicious_action: "block".to_owned(),
         ..DaemonSetting::default()
     };
+    settings.ai_categories[AiCategory::Malicious].action = AiAction::Block;
     AiPolicySnapshot::from_settings(&settings, 1)
 }
 

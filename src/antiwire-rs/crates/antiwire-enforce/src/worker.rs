@@ -5,9 +5,9 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use antiwire_policy::EnforcementOp;
+use antiwire_policy::UserRule;
 
-use crate::filter::FirewallFilter;
+use crate::filter::{DohBlock, FirewallFilter};
 use crate::firew::FirewFilter;
 use crate::{EnforceError, Result, packet_filter};
 
@@ -37,8 +37,10 @@ enum Command {
         keep_rules: bool,
         reply: SyncSender<Result<()>>,
     },
-    Apply(EnforcementOp, SyncSender<Result<()>>),
-    ApplyMany(Vec<EnforcementOp>, SyncSender<Result<Vec<FailedOp>>>),
+    SetRule(UserRule, SyncSender<Result<()>>),
+    SetRules(Vec<UserRule>, SyncSender<Result<Vec<RejectedRule>>>),
+    ClearRule(i32, SyncSender<Result<()>>),
+    SetDohBlock(Option<DohBlock>, SyncSender<Result<()>>),
     RemoveAllManaged(SyncSender<Result<()>>),
     IsEnforcing(SyncSender<Result<bool>>),
     CheckRules(SyncSender<Result<usize>>),
@@ -88,10 +90,10 @@ impl Drop for Worker {
     }
 }
 
-/// An operation the backend rejected during [`EnforcementClient::apply_many`].
+/// A rule the backend rejected during [`EnforcementClient::set_rules`].
 #[derive(Debug)]
-pub struct FailedOp {
-    pub op: EnforcementOp,
+pub struct RejectedRule {
+    pub id: i32,
     pub error: EnforceError,
 }
 
@@ -191,26 +193,37 @@ impl EnforcementClient {
         self.request(|reply| Command::Close { keep_rules, reply })
     }
 
-    /// Applies one enforcement operation.
-    pub fn apply(&self, op: EnforcementOp) -> Result<()> {
-        self.request(|reply| Command::Apply(op, reply))
+    /// Makes `rule` what the firewall enforces for its id. See
+    /// [`FirewallFilter::set_rule`].
+    pub fn set_rule(&self, rule: UserRule) -> Result<()> {
+        self.request(|reply| Command::SetRule(rule, reply))
     }
 
-    /// Applies every operation in order, continuing past ones the backend rejects.
+    /// Sets every rule in order, continuing past ones the backend rejects.
     ///
     /// One bad rule must not leave the others unenforced, so a rejection is
-    /// collected rather than aborting the batch. Each operation is atomic on its
-    /// own: a rejected one leaves nothing of itself installed.
+    /// collected rather than aborting the batch.
     ///
     /// # Errors
     ///
     /// Returns an error only when the worker itself is unavailable. Rejected
-    /// operations are returned in the `Ok` value, in their supplied order.
-    pub fn apply_many(&self, ops: Vec<EnforcementOp>) -> Result<Vec<FailedOp>> {
-        if ops.is_empty() {
+    /// rules are returned in the `Ok` value, in their supplied order.
+    pub fn set_rules(&self, rules: Vec<UserRule>) -> Result<Vec<RejectedRule>> {
+        if rules.is_empty() {
             return Ok(Vec::new());
         }
-        self.request(|reply| Command::ApplyMany(ops, reply))
+        self.request(|reply| Command::SetRules(rules, reply))
+    }
+
+    /// Stops enforcing the rule with `id`. See [`FirewallFilter::clear_rule`].
+    pub fn clear_rule(&self, id: i32) -> Result<()> {
+        self.request(|reply| Command::ClearRule(id, reply))
+    }
+
+    /// Makes `block` the `DoH` block, or takes it out. See
+    /// [`FirewallFilter::set_doh_block`].
+    pub fn set_doh_block(&self, block: Option<DohBlock>) -> Result<()> {
+        self.request(|reply| Command::SetDohBlock(block, reply))
     }
 
     /// Removes every rule this manager owns, leaving the backend started.
@@ -294,7 +307,10 @@ fn refuse_once_closed(closed: bool, command: Command) -> Option<Command> {
         return Some(command);
     }
     match command {
-        Command::Start { reply, .. } | Command::Apply(_, reply) => {
+        Command::Start { reply, .. }
+        | Command::SetRule(_, reply)
+        | Command::ClearRule(_, reply)
+        | Command::SetDohBlock(_, reply) => {
             let _ = reply.send(Err(EnforceError::Closed));
             None
         }
@@ -302,7 +318,7 @@ fn refuse_once_closed(closed: bool, command: Command) -> Option<Command> {
             let _ = reply.send(Err(EnforceError::Closed));
             None
         }
-        Command::ApplyMany(_, reply) => {
+        Command::SetRules(_, reply) => {
             let _ = reply.send(Err(EnforceError::Closed));
             None
         }
@@ -327,15 +343,25 @@ fn handle(filter: &mut impl FirewallFilter, command: Command) -> bool {
             };
             let _ = reply.send(stopped);
         }
-        Command::Apply(op, reply) => {
-            let _ = reply.send(filter.apply(&op));
+        Command::SetRule(rule, reply) => {
+            let _ = reply.send(filter.set_rule(&rule));
         }
-        Command::ApplyMany(ops, reply) => {
-            let failed = ops
-                .into_iter()
-                .filter_map(|op| filter.apply(&op).err().map(|error| FailedOp { op, error }))
+        Command::SetRules(rules, reply) => {
+            let rejected = rules
+                .iter()
+                .filter_map(|rule| {
+                    let error = filter.set_rule(rule).err()?;
+                    let id = rule.id();
+                    Some(RejectedRule { id, error })
+                })
                 .collect();
-            let _ = reply.send(Ok(failed));
+            let _ = reply.send(Ok(rejected));
+        }
+        Command::ClearRule(id, reply) => {
+            let _ = reply.send(filter.clear_rule(id));
+        }
+        Command::SetDohBlock(block, reply) => {
+            let _ = reply.send(filter.set_doh_block(block.as_ref()));
         }
         Command::RemoveAllManaged(reply) => {
             let _ = reply.send(filter.remove_all_managed());
@@ -367,44 +393,34 @@ fn handle(filter: &mut impl FirewallFilter, command: Command) -> bool {
 mod tests {
     use super::*;
 
-    use crate::test_support::FakeFirewall;
+    use crate::test_support::{FakeFirewall, blocked_ip};
+
     #[test]
     fn serializes_commands_through_owned_filter() {
-        let client = EnforcementClient::with_filter(FakeFirewall::requiring_start(|_| true))
-            .expect("worker");
+        let client = EnforcementClient::with_filter(FakeFirewall::default()).expect("worker");
 
         client.start().expect("start");
-        client.apply(EnforcementOp::RemoveDohBlocks).expect("apply");
+        client.set_doh_block(None).expect("no block");
 
         assert!(client.is_enforcing().expect("state"));
         client.stop().expect("stop");
     }
 
     #[test]
-    fn apply_many_continues_past_a_rejected_operation() {
+    fn set_rules_continues_past_a_rejected_rule() {
         let firewall = FakeFirewall::default();
-        firewall.fail(1, |op| *op == EnforcementOp::RemoveDohBlocks);
+        firewall.fail(1, "set rule 2");
         let client = EnforcementClient::with_filter(firewall.clone()).expect("worker");
-        let first = EnforcementOp::RemoveIpRule {
-            rule_id: 1,
-            ip: "192.0.2.1".to_owned(),
-        };
-        let last = EnforcementOp::RemoveIpRule {
-            rule_id: 2,
-            ip: "192.0.2.2".to_owned(),
-        };
+        client.start().expect("start");
+        let rule = |id| UserRule::from(blocked_ip(id, "192.0.2.1/32"));
 
-        let failed = client
-            .apply_many(vec![
-                first.clone(),
-                EnforcementOp::RemoveDohBlocks,
-                last.clone(),
-            ])
+        let rejected = client
+            .set_rules(vec![rule(1), rule(2), rule(3)])
             .expect("worker available");
 
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].op, EnforcementOp::RemoveDohBlocks);
-        assert_eq!(firewall.applied(), vec![first, last]);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, 2);
+        assert_eq!(firewall.rules(), [rule(1), rule(3)]);
     }
 
     #[test]
@@ -419,29 +435,22 @@ mod tests {
         assert_eq!(firewall.events(), ["start keeping rules", "keep"]);
     }
 
-    fn remove_rule() -> EnforcementOp {
-        EnforcementOp::RemoveIpRule {
-            rule_id: 1,
-            ip: "192.0.2.1".to_owned(),
-        }
-    }
-
     #[test]
-    fn a_closed_worker_starts_nothing_and_installs_nothing() {
-        let client = EnforcementClient::with_filter(FakeFirewall::requiring_start(|_| true))
-            .expect("worker");
+    fn a_closed_worker_starts_nothing_and_changes_nothing() {
+        let client = EnforcementClient::with_filter(FakeFirewall::default()).expect("worker");
         client.start().expect("start");
         client.close(false).expect("close");
 
-        assert!(matches!(client.start(), Err(EnforceError::Closed)));
-        assert!(matches!(
-            client.apply(remove_rule()),
-            Err(EnforceError::Closed)
-        ));
-        assert!(matches!(
-            client.apply_many(vec![remove_rule()]),
-            Err(EnforceError::Closed)
-        ));
+        let rule = UserRule::from(blocked_ip(1, "192.0.2.1/32"));
+        for refused in [
+            client.start(),
+            client.set_rule(rule.clone()),
+            client.clear_rule(1),
+            client.set_doh_block(None),
+            client.set_rules(vec![rule]).map(|_| ()),
+        ] {
+            assert!(matches!(refused, Err(EnforceError::Closed)));
+        }
         assert!(
             !client.is_enforcing().expect("state"),
             "nothing restarted it"
@@ -463,10 +472,7 @@ mod tests {
             client.is_enforcing().expect("state"),
             "the backend is still open"
         );
-        assert!(matches!(
-            client.apply(remove_rule()),
-            Err(EnforceError::Closed)
-        ));
+        assert!(matches!(client.clear_rule(1), Err(EnforceError::Closed)));
     }
 
     #[test]
@@ -508,22 +514,16 @@ mod tests {
     /// thread, and every later request failed until the daemon restarted.
     #[test]
     fn a_panicking_command_fails_alone() {
-        let firewall = FakeFirewall::default();
-        firewall.fail(1, |op| {
-            assert!(*op != EnforcementOp::RemoveDohBlocks, "backend bug");
-            false
-        });
+        let firewall = FakeFirewall::on_stop(|| panic!("backend bug"));
         let client = EnforcementClient::with_filter(firewall).expect("worker");
+        client.start().expect("start");
 
         assert!(matches!(
-            client.apply(EnforcementOp::RemoveDohBlocks),
+            client.stop(),
             Err(EnforceError::WorkerUnavailable(_))
         ));
         client
-            .apply(EnforcementOp::RemoveIpRule {
-                rule_id: 1,
-                ip: "192.0.2.1".to_owned(),
-            })
+            .set_rule(blocked_ip(1, "192.0.2.1/32").into())
             .expect("the worker still serves commands");
     }
 }

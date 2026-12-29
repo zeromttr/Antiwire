@@ -794,6 +794,7 @@
   "records_lookup_failed": "Проверката не завърши: {message}",
   "records_lookup_invalid_domain": "Този запис не съдържа домейн, който може да се провери.",
   "records_lookup_not_public": "{domain} не е публично име на домейн, затова никой регистър не го поддържа.",
+  "records_domain_inferred": "{domain} (предположено)",
   "records_lookup_inferred": "Това име е изведено от DNS трафика, а не е видяно в заявка, така че връзката може да е била към друг сайт.",
   "records_lookup_group_domain": "Домейн",
   "records_lookup_group_dns": "DNS",

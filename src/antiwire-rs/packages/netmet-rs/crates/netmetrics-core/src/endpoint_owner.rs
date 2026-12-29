@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::socket::wildcards_covering;
-use crate::{EndpointOwner, LocalEndpoint, Protocol, canonicalize_ip, start_keys_agree};
+use crate::{EndpointOwner, LocalEndpoint, Protocol, start_keys_agree};
 
 #[cfg(test)]
 mod tests;
@@ -51,7 +51,7 @@ impl EndpointKey {
     fn new(protocol: Protocol, endpoint: LocalEndpoint) -> Self {
         Self {
             protocol,
-            address: canonicalize_ip(endpoint.address),
+            address: endpoint.address.to_canonical(),
             port: endpoint.port,
         }
     }
@@ -859,7 +859,7 @@ fn reported(caught_up: bool, owner: Option<ClaimOwner>) -> EndpointOwner {
 
 fn endpoint_of(addr: SocketAddr) -> LocalEndpoint {
     LocalEndpoint {
-        address: canonicalize_ip(addr.ip()),
+        address: addr.ip().to_canonical(),
         port: addr.port(),
     }
 }

@@ -10,7 +10,7 @@ fn a_finishing_flow_keeps_taking_bytes_until_it_closes() {
         42,
         |_| None,
         UnknownCause::NoSource,
-        Some(cookie(7)),
+        None,
         moment(1),
     );
     assert!(!table.is_finishing(&key(1)));
@@ -25,8 +25,7 @@ fn a_finishing_flow_keeps_taking_bytes_until_it_closes() {
         moment(1)
     );
 
-    let closed = table.close(&key(1)).expect("closed flow");
-    assert_eq!(closed.meta.cookie, Some(cookie(7)));
+    table.close(&key(1)).expect("closed flow");
     assert!(!table.is_finishing(&key(1)));
     assert!(table.entries.is_empty());
 }

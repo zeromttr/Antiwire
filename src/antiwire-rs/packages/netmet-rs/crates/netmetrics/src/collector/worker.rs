@@ -5,8 +5,12 @@ use super::engine::Engine;
 use super::supervisor::{BackendRun, Next, Observation, Schedule};
 use super::{FlowConsumer, StopOnDrop, next_deadline};
 use crate::config::CollectorConfig;
-use netmetrics_core::{DegradeReason, FlowEvent};
-use netmetrics_sys::{Backend, BackendConfig, BackendError, EventSink, OrderedIngress, StopFlag};
+use crate::owner_cache::{CachedSnapshot, SocketOwnerCache};
+use crate::owners::Owners;
+use netmetrics_core::{DegradeReason, FlowEvent, Protocol};
+use netmetrics_sys::{
+    Backend, BackendConfig, BackendError, BackgroundRead, EventSink, OrderedIngress, StopFlag,
+};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +32,10 @@ const INGRESS_QUEUED: usize =
     INGRESS_CAPACITY + INGRESS_CONTROL_CAPACITY + 2 * INGRESS_SPILL_CAPACITY;
 /// Most events delivered in one consumer call.
 const BATCH_SIZE: usize = 256;
+/// How often the flows are looked through for those nothing has been heard of.
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// How long an idle sweep's read of the TCP table waits for one another caller has under way.
+const SOCKET_TABLE_WAIT: Duration = Duration::from_secs(1);
 
 /// The native ingress, the accounting built from it, the backend run that feeds it, and
 /// the consumer it publishes to.
@@ -47,6 +55,10 @@ pub(super) struct Worker<M> {
     backend: Option<BackendRun>,
     schedule: Schedule,
     engine: Engine,
+    next_idle_sweep: Instant,
+    /// The TCP table an idle sweep asked for, while it is read on a thread of its own: on
+    /// Linux and macOS that walks every process's descriptors, and the ingress cannot wait.
+    tcp_table: Option<BackgroundRead<Option<Arc<CachedSnapshot>>>>,
     /// What the worker publishes, in order, until the chunker hands it to the consumer.
     staged: Vec<FlowEvent>,
     chunker: Chunker,
@@ -58,6 +70,7 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
     /// ingress, so every event emitted into it wakes that thread.
     pub(super) fn new(
         config: CollectorConfig,
+        owners: Owners,
         stop: StopFlag,
         backend_restarts: Arc<AtomicU64>,
         consumer: Box<dyn FlowConsumer>,
@@ -72,7 +85,9 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
         );
         Self {
             stop: StopOnDrop(stop),
-            engine: Engine::new(&config),
+            engine: Engine::new(&config, owners),
+            next_idle_sweep: Instant::now() + IDLE_SWEEP_INTERVAL,
+            tcp_table: None,
             schedule: Schedule::new(config.watchdog_backoff_ms),
             backend_config: BackendConfig {
                 poll_interval_ms: config.poll_interval_ms,
@@ -122,6 +137,7 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
             let now = Instant::now();
             if now >= next_maintenance {
                 self.maintain(now);
+                self.sweep_idle(now);
                 next_maintenance = next_deadline(now, maintenance_interval);
             }
 
@@ -163,6 +179,37 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
             .on_maintenance(now, || dropped.load(Ordering::Relaxed), &mut self.staged);
     }
 
+    /// Closes the flows nothing has been heard of for long, and that are over. Whether a quiet
+    /// TCP connection is, the socket table says: a sweep that finds one has the table read,
+    /// and a later call closes those that are not in it. When it cannot be read they stay
+    /// open, for the next sweep to ask of.
+    pub(super) fn sweep_idle(&mut self, now: Instant) {
+        if let Some(reading) = self.tcp_table.as_mut() {
+            let read = reading.take();
+            if read.is_none() && !reading.has_stopped() {
+                return;
+            }
+            self.tcp_table = None;
+            if let Some(table) = read.flatten() {
+                self.engine.close_idle_tcp(
+                    now,
+                    |key| table.owners().contains_established_tcp(key),
+                    &mut self.staged,
+                );
+            }
+        }
+        if now < self.next_idle_sweep {
+            return;
+        }
+        self.next_idle_sweep = now + IDLE_SWEEP_INTERVAL;
+        if self.engine.close_idle_udp(now, &mut self.staged)
+            && let Ok(mut reading) = BackgroundRead::start("netmetrics-idle-tcp", read_tcp_table)
+        {
+            reading.request();
+            self.tcp_table = Some(reading);
+        }
+    }
+
     /// Ends the backend run that has finished, or starts one when none runs and its restart
     /// is due. Once a stop is requested it does nothing: shutting down retires the run.
     pub(super) fn supervise(&mut self) {
@@ -178,7 +225,7 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
                 return;
             }
             let name = backend.name();
-            self.engine.set_hold(backend.owner_hold());
+            self.engine.begin_generation(backend.owner_hold());
             match BackendRun::spawn(
                 backend,
                 name,
@@ -248,6 +295,14 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
         self.maintain(Instant::now());
         self.chunker.send_all(&mut self.staged, &mut *self.consumer);
     }
+}
+
+/// The host's TCP table, read from now on, or `None` when it could not be.
+fn read_tcp_table() -> Option<Arc<CachedSnapshot>> {
+    let now = Instant::now();
+    SocketOwnerCache::shared()
+        .snapshot_since(Protocol::Tcp, now, now + SOCKET_TABLE_WAIT)
+        .ok()
 }
 
 /// When the worker last had applied every native event queued by then. The hold's limits
@@ -344,6 +399,74 @@ impl Chunker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netmetrics_core::{FlowKey, Timestamp};
+    use netmetrics_sys::BackendEvent;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::thread;
+
+    struct Unheard;
+
+    impl FlowConsumer for Unheard {
+        fn on_batch(&mut self, _events: &mut Vec<FlowEvent>) {}
+    }
+
+    /// The worker asks the host's own socket table: a connection this process holds stays
+    /// open however long nothing is heard of it, and one the host does not have is closed.
+    #[test]
+    fn an_idle_connection_the_host_still_has_stays_open() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listen");
+        let server = listener.local_addr().expect("server address");
+        let client = TcpStream::connect(server).expect("connect");
+        let local = client.local_addr().expect("client address");
+        let held = FlowKey {
+            protocol: Protocol::Tcp,
+            local_addr: local.ip(),
+            local_port: local.port(),
+            remote_addr: server.ip(),
+            remote_port: server.port(),
+            sharer: 0,
+        };
+        let gone = FlowKey {
+            remote_addr: Ipv4Addr::new(192, 0, 2, 1).into(),
+            ..held
+        };
+        let config = CollectorConfig {
+            ignore_loopback: false,
+            ..CollectorConfig::default()
+        };
+        let mut worker = Worker::new(
+            config,
+            Owners::new(),
+            StopFlag::new(),
+            Arc::default(),
+            Box::new(Unheard),
+            || crate::platform::NativeBackend,
+        );
+        for key in [held, gone] {
+            let opened = BackendEvent::Opened {
+                key,
+                pid: std::process::id(),
+                unknown: None,
+                cookie: None,
+                timestamp: Timestamp::now(),
+                start_key: 0,
+            };
+            worker
+                .engine
+                .apply(opened, Instant::now(), &mut worker.staged);
+        }
+        worker.staged.clear();
+
+        let later = Instant::now() + Duration::from_secs(60 * 60);
+        worker.sweep_idle(later);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while worker.tcp_table.is_some() {
+            assert!(Instant::now() < deadline, "the table is read");
+            thread::sleep(Duration::from_millis(1));
+            worker.sweep_idle(later);
+        }
+        assert_eq!(worker.staged, [FlowEvent::Closed(gone)]);
+    }
 
     /// A drain that empties the queue has applied what was queued before it began. Behind a
     /// backlog, a drain's start is applied once the drains since have taken a full queue.

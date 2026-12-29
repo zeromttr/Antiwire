@@ -10,9 +10,9 @@
 //! tracker in queue order and waits for channel room, so one queue holds
 //! everything the tracker has not taken yet.
 //!
-//! Evidence does not wait in that queue. What is told of a process, a DNS
-//! query or its answer helps to name other events, and a blocked lookup waits
-//! only a moment for it, less than the tracker can fall behind during a burst.
+//! Evidence does not wait in that queue. A DNS answer names the connections
+//! opened to its addresses, and one of them can be looked up before the
+//! tracker, which falls behind during a burst, would have got to the answer.
 //! The collector hands each event to the forwarder's `take_evidence` first,
 //! and queues only what that leaves.
 //!
@@ -24,8 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use netmetrics::FlowConsumer;
-use netmetrics_core::{ByteDelta, FlowEvent, FlowKey};
+use netmetrics::{ByteDelta, FlowConsumer, FlowEvent, FlowKey};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use tokio::sync::mpsc;
 
@@ -83,7 +82,8 @@ impl Queue {
                     return None;
                 }
             }
-            FlowEvent::Opened(key, _) | FlowEvent::Closed(key, _) => {
+            // Bytes that follow are of the next flow on the key.
+            FlowEvent::Closed(key) => {
                 self.merge.remove(key);
             }
             _ => {}
@@ -190,10 +190,11 @@ impl<E: Fn(&FlowEvent) -> bool> CollectorForwarder<E> {
         tx: mpsc::Sender<FlowEvent>,
         take_evidence: E,
     ) -> std::io::Result<(Self, QueueLimit)> {
-        let capacity = antiwire_tuning::FLOW_ACTIVE_FLOWS_HARD_CAP
-            .saturating_mul(2)
-            .max(1024);
-        Self::with_capacity(tx, capacity, take_evidence)
+        Self::with_capacity(
+            tx,
+            antiwire_tuning::FLOW_FORWARD_QUEUE_CAPACITY,
+            take_evidence,
+        )
     }
 
     fn with_capacity(
@@ -272,7 +273,7 @@ impl<E> Drop for CollectorForwarder<E> {
 mod tests {
     use super::*;
     use crate::test_support::owner;
-    use netmetrics_core::{FlowMeta, Protocol, Timestamp};
+    use netmetrics::{FlowMeta, Protocol, Timestamp};
     use std::time::{Duration, Instant};
 
     fn key() -> FlowKey {
@@ -290,7 +291,6 @@ mod tests {
         FlowMeta {
             owner: owner(42, None),
             opened: Timestamp::now(),
-            cookie: None,
         }
     }
 
@@ -299,19 +299,21 @@ mod tests {
         false
     }
 
-    /// Bytes counted before a flow's open or close reach the tracker ahead of
-    /// it, and bytes counted after it never merge backwards across it.
+    /// Bytes counted before a flow's close reach the tracker ahead of it, and
+    /// those of the next flow on the key never merge backwards across it.
     #[test]
     fn a_batch_reaches_the_tracker_in_collector_order() {
         let (tx, mut rx) = mpsc::channel(1);
         let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 16, queue_all).unwrap();
         let bytes = |sent| FlowEvent::Bytes(key(), ByteDelta { sent, received: 0 });
         let mut events = vec![
-            bytes(1),
             FlowEvent::Opened(key(), meta()),
+            bytes(1),
             bytes(2),
+            FlowEvent::Closed(key()),
+            FlowEvent::Opened(key(), meta()),
             bytes(3),
-            FlowEvent::Closed(key(), meta()),
+            bytes(4),
         ];
         forwarder.on_batch(&mut events);
         assert_eq!(events, []);
@@ -325,10 +327,11 @@ mod tests {
             matches!(
                 seen[..],
                 [
-                    FlowEvent::Bytes(_, ByteDelta { sent: 1, .. }),
                     FlowEvent::Opened(..),
-                    FlowEvent::Bytes(_, ByteDelta { sent: 5, .. }),
+                    FlowEvent::Bytes(_, ByteDelta { sent: 3, .. }),
                     FlowEvent::Closed(..),
+                    FlowEvent::Opened(..),
+                    FlowEvent::Bytes(_, ByteDelta { sent: 7, .. }),
                 ]
             ),
             "got {seen:?}"
@@ -349,7 +352,7 @@ mod tests {
                 },
             )]);
         }
-        forwarder.on_batch(&mut vec![FlowEvent::Closed(key(), meta())]);
+        forwarder.on_batch(&mut vec![FlowEvent::Closed(key())]);
         drop(forwarder);
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -382,21 +385,24 @@ mod tests {
         });
     }
 
+    /// An event that is of no flow, told apart by `number`.
+    fn restored(number: u32) -> FlowEvent {
+        FlowEvent::Restored {
+            source: number.to_string(),
+        }
+    }
+
     #[test]
     fn a_full_queue_hands_events_back_but_still_merges_queued_bytes() {
         let bytes = |sent| FlowEvent::Bytes(key(), ByteDelta { sent, received: 0 });
         let mut queue = Queue::new(2);
         assert!(queue.push(bytes(1)).is_none());
-        let closed = meta();
-        assert!(queue.push(FlowEvent::Closed(key(), closed)).is_none());
+        assert!(queue.push(FlowEvent::Closed(key())).is_none());
         // The flow's close ends merging into its bytes, so these need a slot.
         assert!(matches!(queue.push(bytes(2)), Some(FlowEvent::Bytes(..))));
         assert!(matches!(
-            queue.push(FlowEvent::ProcessStopped {
-                pid: 43,
-                stopped: Timestamp::now(),
-            }),
-            Some(FlowEvent::ProcessStopped { pid: 43, .. })
+            queue.push(restored(43)),
+            Some(event) if event == restored(43)
         ));
 
         let mut queue = Queue::new(1);
@@ -489,21 +495,23 @@ mod tests {
     fn evidence_does_not_wait_for_the_tracker() {
         let (tx, mut rx) = mpsc::channel(1);
         let (evidence_tx, evidence_rx) = std::sync::mpsc::channel();
-        let at = Timestamp::now();
-        let stopped = move |pid| FlowEvent::ProcessStopped { pid, stopped: at };
-        let take_even = move |event: &FlowEvent| match event {
-            FlowEvent::ProcessStopped { pid, .. } if pid % 2 == 0 => {
-                evidence_tx.send(*pid).unwrap();
-                true
+        let take_even = move |event: &FlowEvent| {
+            let FlowEvent::Restored { source } = event else {
+                return false;
+            };
+            let number: u32 = source.parse().unwrap();
+            let even = number.is_multiple_of(2);
+            if even {
+                evidence_tx.send(number).unwrap();
             }
-            _ => false,
+            even
         };
         let (mut forwarder, limit) = CollectorForwarder::with_capacity(tx, 1, take_even).unwrap();
         let shared = Arc::clone(&forwarder.shared);
         // The tracker reads nothing, so the collector ends up waiting for room
         // in the middle of this batch.
         let collector = std::thread::spawn(move || {
-            forwarder.on_batch(&mut (0..16).map(stopped).collect());
+            forwarder.on_batch(&mut (0..16).map(restored).collect());
         });
         while shared.queue.lock().full_waits == 0 {
             std::thread::yield_now();
@@ -522,7 +530,7 @@ mod tests {
         }
         assert_eq!(
             queued,
-            (1..16).step_by(2).map(stopped).collect::<Vec<_>>(),
+            (1..16).step_by(2).map(restored).collect::<Vec<_>>(),
             "the rest reaches the tracker in order, without the evidence"
         );
     }

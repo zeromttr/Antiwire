@@ -105,10 +105,7 @@ fn delayed_local_close_does_not_drain_a_newer_bind_cookie() {
         Some(cookie(1)),
     );
     assert!(closed.is_empty());
-    assert_eq!(
-        table.get(&udp).expect("newer bind").meta.cookie,
-        Some(cookie(2))
-    );
+    assert_eq!(table.entries[&udp].cookie, Some(cookie(2)));
 }
 
 /// A closed UDP socket ends the flows on its endpoint of its own process that no event came

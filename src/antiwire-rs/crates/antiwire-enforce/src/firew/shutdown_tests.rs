@@ -1,9 +1,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use antiwire_policy::{EnforcementOp, RuleDirection, Verdict};
-
 use super::*;
 use crate::EnforcementClient;
+use crate::test_support::blocked_ip;
 use firew_rs::RuleFilter;
 
 /// Uses its own native namespace and removes it even if an assertion panics.
@@ -45,12 +44,7 @@ impl NativeRules {
             .remove_all_managed()
             .expect("initialize isolated namespace");
         filter
-            .apply(&EnforcementOp::AddIpRule {
-                rule_id: 1,
-                ip: "192.0.2.1".to_owned(),
-                verdict: Verdict::Block,
-                direction: RuleDirection::Outbound,
-            })
+            .set_rule(&blocked_ip(1, "192.0.2.1").into())
             .expect("install persistent IP block");
         // Windows keeps new DoH blocks in dynamic WFP sessions. Seed the
         // persistent rules an older installation could have left behind.
@@ -70,10 +64,10 @@ impl NativeRules {
         }
         #[cfg(not(windows))]
         filter
-            .apply(&EnforcementOp::AddDohBlock {
-                doh_ips: vec!["192.0.2.2".to_owned()],
+            .set_doh_block(Some(&DohBlock {
+                addresses: vec!["192.0.2.2".to_owned()],
                 port: 443,
-            })
+            }))
             .expect("install resolver-dependent blocks");
         assert!(rules.keys().len() >= 3);
         (rules, filter)
@@ -151,7 +145,7 @@ fn live_failed_cleanup_preserves_rules_on_drop() {
         });
         assert_cleanup_failure(result);
         let detached = !filter.is_enforcing();
-        let tracking_cleared = filter.installed.is_empty() && filter.country_rule_keys.is_empty();
+        let tracking_cleared = filter.installed.is_empty() && filter.rule_keys.is_empty();
         drop(filter);
 
         assert_eq!(rules.keys(), expected, "drop must preserve remaining rules");
@@ -184,8 +178,16 @@ impl FirewallFilter for FailingCleanupFilter {
         self.0.is_enforcing()
     }
 
-    fn apply(&mut self, op: &EnforcementOp) -> Result<()> {
-        self.0.apply(op)
+    fn set_rule(&mut self, rule: &UserRule) -> Result<()> {
+        self.0.set_rule(rule)
+    }
+
+    fn clear_rule(&mut self, id: i32) -> Result<()> {
+        self.0.clear_rule(id)
+    }
+
+    fn set_doh_block(&mut self, block: Option<&DohBlock>) -> Result<()> {
+        self.0.set_doh_block(block)
     }
 }
 
@@ -283,24 +285,70 @@ fn live_health_counts_every_rule_that_a_stopped_packet_filter_did_not_enforce() 
     assert_eq!(filter.check_rules().unwrap(), 0);
 }
 
+/// An application rule keeps its firewall rule when its executable moves, and an address
+/// rule gets another one, because its key names the address.
+#[test]
+#[ignore = "requires administrator and native firewall access"]
+fn live_a_rule_set_again_replaces_what_was_enforced_for_it() {
+    let (rules, mut filter) = NativeRules::seed();
+    let seeded = rules.keys();
+
+    filter
+        .set_rule(&blocked_ip(1, "192.0.2.9").into())
+        .expect("move the address rule");
+    let moved = rules.keys();
+    assert_eq!(moved.len(), seeded.len());
+    assert_ne!(moved, seeded);
+
+    #[cfg(windows)]
+    {
+        use crate::test_support::blocked_app;
+        for path in [
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Windows\System32\write.exe",
+        ] {
+            filter
+                .set_rule(&blocked_app(2, path).into())
+                .expect("application rule");
+            let enforced = rules
+                .observer
+                .list_rules(&RuleFilter::new())
+                .expect("read native rules")
+                .into_iter()
+                .filter_map(|(_, rule)| rule.application_path().map(Path::to_owned))
+                .collect::<Vec<_>>();
+            assert_eq!(enforced.len(), 1, "{enforced:?}");
+            assert!(
+                enforced[0].as_os_str().eq_ignore_ascii_case(path),
+                "{enforced:?}"
+            );
+        }
+        filter.clear_rule(2).expect("clear the application rule");
+    }
+
+    filter.clear_rule(1).expect("clear the address rule");
+    filter.clear_rule(1).expect("nothing left to clear");
+    assert_eq!(rules.keys().len(), seeded.len() - 1);
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "requires Administrator and the Windows Filtering Platform"]
 fn live_doh_session_follows_the_resolver_lifetime() {
     let (rules, mut filter) = NativeRules::seed();
     let before = rules.keys();
-    let op = EnforcementOp::AddDohBlock {
-        doh_ips: vec!["203.0.113.95".into(), "2001:db8::1".into()],
+    let block = DohBlock {
+        addresses: vec!["203.0.113.95".into(), "2001:db8::1".into()],
         port: 443,
     };
-    filter.apply(&op).unwrap();
-    filter.apply(&op).unwrap();
+    filter.set_doh_block(Some(&block)).unwrap();
+    filter.set_doh_block(Some(&block)).unwrap();
     assert!(filter.doh.is_some());
     assert_eq!(filter.check_rules().unwrap(), 0);
     assert_eq!(rules.keys(), before, "DoH never changes persistent policy");
-    filter.apply(&EnforcementOp::RemoveDohBlocks).unwrap();
+    filter.set_doh_block(None).unwrap();
     assert!(filter.doh.is_none());
-    filter.apply(&op).unwrap();
+    filter.set_doh_block(Some(&block)).unwrap();
     filter.stop_keeping_rules().unwrap();
     assert!(filter.doh.is_none());
     assert_eq!(rules.keys().len(), 1);

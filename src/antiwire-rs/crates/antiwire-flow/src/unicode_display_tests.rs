@@ -1,3 +1,4 @@
+use antiwire_policy::AppIdentity;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -58,7 +59,7 @@ async fn unicode_executable_identity_stays_raw_while_displays_are_neutralized() 
     let mut notifications = saved_fixture.publisher.subscribe();
     let app_id = saved_fixture
         .resolver
-        .get_or_create_app_id(&raw_path, &raw_name);
+        .get_or_create_app_id(&AppIdentity::program(raw_path.clone(), raw_name.clone()));
     assert!(app_id > 0);
 
     let application = saved_fixture

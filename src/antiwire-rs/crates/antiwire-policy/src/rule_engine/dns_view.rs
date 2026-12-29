@@ -99,7 +99,7 @@ mod tests {
     fn snapshots_share_unchanged_rules_and_keep_old_verdicts() {
         let mut engine = RuleEngine::new();
         for id in 1..=256 {
-            let _ = engine.upsert_rule(RuleSnapshot::new(
+            engine.upsert_rule(RuleSnapshot::new(
                 id,
                 TargetType::Dns,
                 format!("{id}.test"),
@@ -118,7 +118,7 @@ mod tests {
             Verdict::Allow,
             RuleDirection::Both,
         );
-        let _ = engine.upsert_rule(replacement.clone());
+        engine.upsert_rule(replacement);
         let updated = handle.load();
         assert!(Arc::ptr_eq(
             &unchanged,
@@ -137,7 +137,7 @@ mod tests {
                 .verdict,
             Verdict::Allow
         );
-        let _ = engine.remove_rule(&replacement);
+        engine.remove_rule(1);
         assert!(
             handle
                 .load()
@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn view_and_engine_agree_on_fully_qualified_and_mixed_case_names() {
         let mut engine = RuleEngine::new();
-        let _ = engine.upsert_rule(RuleSnapshot::new(
+        engine.upsert_rule(RuleSnapshot::new(
             1,
             TargetType::Dns,
             "example.com",

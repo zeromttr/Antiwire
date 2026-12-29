@@ -1,3 +1,4 @@
+import { recordDomainLabel } from '#lib/models/record-domain.ts';
 import type { ConnectionLog } from '#lib/types/index.ts';
 
 /** The Dashboard's Recent blocks panel lists blocked connections from this window. */
@@ -12,9 +13,10 @@ export const RECENT_BLOCKS_MAX_AGE_MS = 60_000;
 
 /** What the connection tried to reach: its host name, or its address and port without one. */
 export function blockedTarget(
-  log: Pick<ConnectionLog, 'domain' | 'destinationIp' | 'port'>,
+  log: Pick<ConnectionLog, 'domain' | 'domainInferred' | 'destinationIp' | 'port'>,
 ): string {
-  if (log.domain) return log.domain;
+  const domain = recordDomainLabel(log);
+  if (domain) return domain;
   if (!log.destinationIp) return '';
   if (log.port <= 0) return log.destinationIp;
   const host = log.destinationIp.includes(':') ? `[${log.destinationIp}]` : log.destinationIp;

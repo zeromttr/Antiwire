@@ -1,10 +1,9 @@
-//! Asynchronously persists blocked DNS queries into `connection_logs` and SIEM.
+//! Records blocked DNS queries: their history rows, SIEM events and notifications.
 //!
-//! Attribution prefers the ETW DNS-Client caller. When that evidence is
-//! exhausted, the query's socket owner becomes the record's identity — the
-//! requesting application for direct DNS and the system resolver (e.g.
-//! Dnscache) for mediated queries — so a block is labelled unattributed only
-//! when the platform offered no owner at all.
+//! netmet says who asked ([`Owners::asker`](netmetrics::Owners::asker)): the program when a
+//! query it heard of tells, and otherwise the process that sent the question, the program
+//! itself for direct DNS and the system resolver (e.g. Dnscache) for the rest. So a block is
+//! labelled unattributed only when the platform offered no owner at all.
 //!
 //! One lookup reaches the resolver as several queries, so history gets one row
 //! for a process's blocks of a name inside [`DNS_BLOCK_COLLAPSE_WINDOW`], not one
@@ -13,77 +12,30 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use antiwire_dns::DnsBlockSink;
-use antiwire_events::{AlertPublisher, CollectorHealth};
+use antiwire_events::AlertPublisher;
 use antiwire_platform::SiemExporter;
-use antiwire_store::Store;
-use antiwire_tuning::{Backoff, DNS_BLOCK_COLLAPSE_WINDOW, DNS_BLOCK_RECONCILIATION_DELAY};
-use arc_swap::ArcSwapOption;
-use netmetrics::Ownership;
-use netmetrics_core::Timestamp;
-use netmetrics_core::time_between;
+use antiwire_store::{SettingsFeed, Store};
+use antiwire_tuning::{DNS_BLOCK_COLLAPSE_WINDOW, DNS_BLOCK_RECONCILIATION_DELAY};
+use netmetrics::{Owner, Ownership, Timestamp, time_between};
 use parking_lot::Mutex;
-use time::OffsetDateTime;
 use tracing::warn;
 
 use crate::app_resolver::AppIdResolver;
-use crate::correlator::{DnsCorrelationResult, DnsQueryCorrelator};
+use crate::history::HistoryWriter;
 use crate::sanitize;
+use crate::sightings::DomainSightings;
 use crate::worker_join::join_stopped;
 
-mod attribution;
 mod worker;
 
-const WRITE_QUEUE_CAPACITY: usize = 8192;
-const WRITE_BATCH_SIZE: usize = 10;
-const WRITE_RETRY_BACKOFF: Backoff =
-    Backoff::new(Duration::from_millis(50), Duration::from_secs(1));
-const SHUTDOWN_WRITE_RETRY_ATTEMPTS: u32 = 4;
-/// How long the worker may block on the queue before re-checking its stop flag.
-const WORKER_STOP_POLL: Duration = Duration::from_millis(250);
-
-#[derive(Clone)]
-struct PreparedBlock {
-    app_id: i32,
-    app_path: String,
-    app_name: String,
-    domain: String,
-    blocklist_names: Vec<String>,
-    encoded_names: String,
-    timestamp: OffsetDateTime,
-    correlation: DnsCorrelationResult,
-    attributed: bool,
-    resolver_desc: Option<String>,
-    suppress_notification: bool,
-}
-
-type DnsWriteBatch = Vec<PreparedBlock>;
-
-enum ReceiveResult {
-    Item(PendingBlock),
-    Timeout,
-    Retry,
-    Stop,
-    Disconnected,
-}
-
-#[derive(Default)]
-struct RetryState {
-    at: Option<Instant>,
-    attempt: u32,
-}
-
-#[derive(Default)]
-struct ShutdownState {
-    records_shed: bool,
-    connection_logs_failed: bool,
-    application_retry_exhausted: bool,
-}
+/// Blocks that wait for the worker, and as many again for late evidence of who asked.
+const BLOCK_QUEUE_CAPACITY: usize = 8192;
 
 #[derive(Debug, Clone)]
 struct PendingBlock {
@@ -95,211 +47,125 @@ struct PendingBlock {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DnsBlockKey {
-    pid: u32,
+    asker: Owner,
     domain: String,
 }
 
-/// Records blocked DNS queries into `connection_logs`, with SIEM and notification fan-out.
+/// Records blocked DNS queries, off the DNS reply path.
 pub struct DnsBlockRecorder {
-    tx: Arc<Mutex<Option<SyncSender<PendingBlock>>>>,
-    settings: Arc<RuntimeSettings>,
-    worker_stop: Arc<AtomicBool>,
+    /// The worker's queue, `None` once the recorder has shut down.
+    blocks: Mutex<Option<SyncSender<PendingBlock>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    history: HistoryWriter,
     dropped: AtomicU64,
     #[cfg(test)]
     pending_reconciliations: Arc<AtomicU64>,
-    /// Shared with the worker so both the enqueue side and the persistence side can
-    /// report shed records and recovery to the same capability status.
-    shed: Arc<ShedReporter>,
-}
-
-/// Reports shed blocked-DNS records to the shared collector health, and clears the report
-/// only when this producer is the one that raised it.
-#[derive(Default)]
-struct ShedReporter {
-    health: ArcSwapOption<CollectorHealth>,
-    reported: AtomicBool,
-    gate: Mutex<()>,
-}
-
-impl ShedReporter {
-    fn set_health(&self, health: Arc<CollectorHealth>) {
-        let _gate = self.gate.lock();
-        if self.reported.load(Ordering::Relaxed) {
-            health.mark_records_shed(
-                "Some blocked DNS queries could not be recorded. Blocked-DNS history will be \
-                 incomplete until local persistence recovers.",
-            );
-        }
-        self.health.store(Some(health));
-    }
-
-    fn report(&self) {
-        let _gate = self.gate.lock();
-        self.reported.store(true, Ordering::Relaxed);
-        if let Some(health) = self.health.load_full() {
-            health.mark_records_shed(
-                "Some blocked DNS queries could not be recorded. Blocked-DNS history will be \
-                 incomplete until local persistence recovers.",
-            );
-        }
-    }
-
-    fn recovered(&self) {
-        let _gate = self.gate.lock();
-        if self.reported.swap(false, Ordering::Relaxed)
-            && let Some(health) = self.health.load_full()
-        {
-            health.clear_records_shed();
-        }
-    }
-}
-
-struct RuntimeSettings {
-    log_daemon_connections: AtomicBool,
-    notify_threat_detected: AtomicBool,
 }
 
 struct DnsBlockWorker {
     app_resolver: Arc<AppIdResolver>,
-    store: Arc<Store>,
+    history: HistoryWriter,
+    sightings: DomainSightings,
     alerts: AlertPublisher,
     siem: SiemExporter,
-    settings: Arc<RuntimeSettings>,
-    correlator: Arc<DnsQueryCorrelator>,
+    /// Says which blocks notify the user.
+    settings: SettingsFeed,
     reconciliation_delay: Duration,
+    #[cfg(test)]
     pending_reconciliations: Arc<AtomicU64>,
     /// Canonical path of the running daemon, so its own blocks are identified by
     /// where it is installed rather than by a file name any process can adopt.
     daemon_path: Option<PathBuf>,
-    shed: Arc<ShedReporter>,
-    /// Blocks written before their reconciliation delay ran out because the
-    /// pending queue was full, so late ETW evidence could not attribute them.
+    /// Blocks recorded before their reconciliation delay ran out because too
+    /// many were waiting, so a query heard of late could not tell who asked.
     early_reconciliations: AtomicU64,
 }
 
 impl DnsBlockRecorder {
     #[must_use]
-    pub fn with_correlator(
+    pub fn new(
         app_resolver: Arc<AppIdResolver>,
         store: Arc<Store>,
+        settings: SettingsFeed,
+        history: HistoryWriter,
         alerts: AlertPublisher,
         siem: SiemExporter,
-        correlator: Arc<DnsQueryCorrelator>,
     ) -> Arc<Self> {
-        Self::with_correlator_and_delay(
+        Self::with_delay(
             app_resolver,
             store,
+            settings,
+            history,
             alerts,
             siem,
-            correlator,
             DNS_BLOCK_RECONCILIATION_DELAY,
         )
     }
 
-    fn with_correlator_and_delay(
+    fn with_delay(
         app_resolver: Arc<AppIdResolver>,
         store: Arc<Store>,
+        settings: SettingsFeed,
+        history: HistoryWriter,
         alerts: AlertPublisher,
         siem: SiemExporter,
-        correlator: Arc<DnsQueryCorrelator>,
         reconciliation_delay: Duration,
     ) -> Arc<Self> {
-        let settings = Arc::new(RuntimeSettings {
-            log_daemon_connections: AtomicBool::new(false),
-            notify_threat_detected: AtomicBool::new(true),
-        });
-        let worker_stop = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
         let pending_reconciliations = Arc::new(AtomicU64::new(0));
-        let shed = Arc::new(ShedReporter::default());
-        let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
-        let worker_state = DnsBlockWorker {
+        let (blocks, queued) = mpsc::sync_channel(BLOCK_QUEUE_CAPACITY);
+        let state = DnsBlockWorker {
             app_resolver,
-            store,
+            history: history.clone(),
+            sightings: DomainSightings::new(store, siem.clone()),
             alerts,
             siem,
-            settings: Arc::clone(&settings),
-            correlator,
+            settings,
             reconciliation_delay,
+            #[cfg(test)]
             pending_reconciliations: Arc::clone(&pending_reconciliations),
             daemon_path: daemon_executable_path(),
-            shed: Arc::clone(&shed),
             early_reconciliations: AtomicU64::new(0),
         };
-        let thread_stop = Arc::clone(&worker_stop);
         let worker = std::thread::Builder::new()
             .name("antiwire-dns-block-recorder".to_owned())
-            .spawn(move || worker_state.run(&rx, &thread_stop));
-        let (tx, worker) = match worker {
-            Ok(worker) => (Some(tx), Some(worker)),
+            .spawn(move || state.run(&queued));
+        let (blocks, worker) = match worker {
+            Ok(worker) => (Some(blocks), Some(worker)),
             Err(error) => {
-                warn!(%error, "failed to start dns block persistence worker");
+                warn!(%error, "failed to start the dns block recorder");
                 (None, None)
             }
         };
 
         Arc::new(Self {
-            tx: Arc::new(Mutex::new(tx)),
-            settings,
-            worker_stop,
+            blocks: Mutex::new(blocks),
             worker: Mutex::new(worker),
+            history,
             dropped: AtomicU64::new(0),
             #[cfg(test)]
             pending_reconciliations,
-            shed,
         })
     }
 
-    /// Shares collector capability status so shed blocked-DNS records surface to the UI.
-    pub fn set_collector_health(&self, collector_health: Arc<CollectorHealth>) {
-        self.shed.set_health(collector_health);
-    }
-
-    /// Number of block events currently waiting for late correlation evidence.
+    /// Number of blocks that wait for late evidence of who asked.
     #[cfg(test)]
     #[must_use]
     pub fn pending_reconciliation_count(&self) -> u64 {
         self.pending_reconciliations.load(Ordering::Relaxed)
     }
 
-    pub fn update_settings(&self, log_daemon_connections: bool, notify_threat_detected: bool) {
-        self.settings
-            .log_daemon_connections
-            .store(log_daemon_connections, Ordering::Relaxed);
-        self.settings
-            .notify_threat_detected
-            .store(notify_threat_detected, Ordering::Relaxed);
-    }
-
-    /// Signals the persistence worker to finish and waits a bounded time for its
-    /// final flush.
+    /// Hands over the blocks still queued and waits a bounded time for that.
     ///
-    /// Idempotent. The worker re-checks its stop flag at least every
-    /// [`WORKER_STOP_POLL`], so this resolves promptly unless an in-flight `SQLite`
-    /// write is stuck; a timeout is logged rather than failing the caller, and the
-    /// worker is left to finish or die with the process.
+    /// Idempotent. A block that comes later is dropped and counted. Dropping the recorder
+    /// does the same without waiting.
     pub async fn shutdown(&self) {
-        // Close admission before asking the worker to stop. `enqueue` holds the
-        // same mutex through `try_send`, so an event is either queued before
-        // this point or explicitly shed after it; no producer can race a
-        // worker that has already decided the channel is empty.
-        self.tx.lock().take();
-        self.worker_stop.store(true, Ordering::Release);
-        let Some(worker) = self.worker.lock().take() else {
-            return;
-        };
-        join_stopped(worker, "dns block recorder").await;
-    }
-}
-
-/// Dropping the recorder stops its worker but never waits for it. The last
-/// reference can be released on an async runtime thread, which must not park
-/// behind a `SQLite` write; the worker drains what was queued and exits on its
-/// own. [`DnsBlockRecorder::shutdown`] is the path that waits for the flush.
-impl Drop for DnsBlockRecorder {
-    fn drop(&mut self) {
-        self.tx.lock().take();
-        self.worker_stop.store(true, Ordering::Release);
+        // The worker ends once the queue is closed and empty.
+        self.blocks.lock().take();
+        let worker = self.worker.lock().take();
+        if let Some(worker) = worker {
+            join_stopped(worker, "dns block recorder").await;
+        }
     }
 }
 
@@ -312,10 +178,6 @@ impl DnsBlockSink for DnsBlockRecorder {
         blocked_at: Timestamp,
     ) {
         self.enqueue(domain, ownership, blocklist_names, blocked_at);
-    }
-
-    fn update_runtime_settings(&self, log_daemon_connections: bool, notify_threat_detected: bool) {
-        self.update_settings(log_daemon_connections, notify_threat_detected);
     }
 }
 
@@ -340,35 +202,20 @@ impl DnsBlockRecorder {
             blocklist_names,
             blocked_at,
         };
-        let send_result = {
-            let tx = self.tx.lock();
-            match tx.as_ref() {
-                Some(tx) => tx.try_send(block),
-                None => Err(TrySendError::Disconnected(block)),
+        let queued = self
+            .blocks
+            .lock()
+            .as_ref()
+            .is_some_and(|blocks| blocks.try_send(block).is_ok());
+        if !queued {
+            let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped.is_power_of_two() {
+                warn!(
+                    dropped,
+                    "blocked dns queries come faster than they are recorded; dropping some"
+                );
             }
-        };
-        match send_result {
-            Ok(()) => {}
-            Err(TrySendError::Full(block)) => {
-                let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                if dropped.is_power_of_two() {
-                    warn!(
-                        domain = %block.domain,
-                        dropped, "dns block write queue full; dropping events"
-                    );
-                }
-                self.shed.report();
-            }
-            Err(TrySendError::Disconnected(block)) => {
-                let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                if dropped.is_power_of_two() {
-                    warn!(
-                        domain = %block.domain,
-                        dropped, "dns block persistence worker stopped; dropping events"
-                    );
-                }
-                self.shed.report();
-            }
+            self.history.note_shed();
         }
     }
 }
@@ -391,7 +238,7 @@ fn is_daemon_executable(daemon_path: Option<&Path>, app_path: &str) -> bool {
     let Some(daemon_path) = daemon_path else {
         return false;
     };
-    if app_path.is_empty() || app_path.contains("::") {
+    if app_path.contains("::") {
         return false;
     }
     let candidate = Path::new(app_path);
@@ -462,7 +309,7 @@ impl RecentLru {
     /// A repeat does not move the remembered time, so an application that asks
     /// without pause still gets a row for every window.
     fn repeats_recorded(&mut self, key: &DnsBlockKey, at: Instant) -> bool {
-        if key.pid == 0 {
+        if matches!(key.asker, Owner::Unknown(_)) {
             return false;
         }
         let recent = self.map.peek(key).copied().unwrap_or_default();

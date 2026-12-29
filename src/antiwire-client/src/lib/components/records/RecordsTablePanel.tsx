@@ -12,6 +12,7 @@ import RecordsSearchFilters from './search/RecordsSearchFilters';
 import RecordsTimeFilter from './search/RecordsTimeFilter';
 import RecordsPanelSkeleton from './list/RecordsPanelSkeleton';
 import type { RecordsSortKey } from '#lib/models/records-sort.ts';
+import { recordDomainLabel } from '#lib/models/record-domain.ts';
 import { recordProtocolColorVar } from '#lib/models/protocol-colors.ts';
 import { recordProtocolLabel } from '#lib/models/well-known-ports.ts';
 import { m } from '#lib/i18n/messages.ts';
@@ -147,8 +148,11 @@ const SocketRow = memo(function SocketRow({
       <div className={clsx(styles.td, styles.dest)}>
         <span className={clsx(styles.destHost, blocked && styles.blocked)}>
           {row.domain ? (
-            <Tooltip text={displayText(row.domain)} label={m.records_tooltip_remote_host()}>
-              {displayText(row.domain)}
+            <Tooltip
+              text={displayText(recordDomainLabel(row))}
+              label={m.records_tooltip_remote_host()}
+            >
+              {displayText(recordDomainLabel(row))}
             </Tooltip>
           ) : row.destinationIp ? (
             <Tooltip text={destinationIpTooltip(row)} label={m.records_tooltip_dst_ip()}>

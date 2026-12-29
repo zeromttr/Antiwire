@@ -111,7 +111,7 @@ impl Drop for RetentionScheduler {
 mod tests {
     use super::*;
     use antiwire_secrets::UnixSecureFileKeyProvider;
-    use antiwire_store::DnsBlock;
+    use antiwire_store::NewConnectionLog;
     use antiwire_store::test_support::tempdir;
     use std::time::Duration;
 
@@ -135,15 +135,18 @@ mod tests {
         let store = Arc::new(Store::open(dir.path().join("db.sqlite")).unwrap());
         let now = time::OffsetDateTime::now_utc();
         let blocks: Vec<_> = (0..2_000)
-            .map(|index| DnsBlock {
-                app_id: 0,
-                app_path: String::new(),
-                domain: format!("{index}.{}.example", "long".repeat(50)),
-                timestamp: now,
-                blocklist_names: String::new(),
+            .map(|index| {
+                NewConnectionLog::blocked_query(
+                    store.reserve_connection_row(),
+                    0,
+                    String::new(),
+                    format!("{index}.{}.example", "long".repeat(50)),
+                    now,
+                    String::new(),
+                )
             })
             .collect();
-        store.insert_dns_block_logs(&blocks).unwrap();
+        store.insert_connection_logs(&blocks).unwrap();
         let full = store.disk_size_bytes().unwrap();
         while store
             .purge_history_before(now + time::Duration::hours(1))

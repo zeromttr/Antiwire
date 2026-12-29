@@ -1,6 +1,14 @@
-use antiwire_policy::EnforcementOp;
+use antiwire_policy::UserRule;
 
 use crate::Result;
+
+/// A block on outbound TCP and UDP to public `DoH` resolvers, for every process but the
+/// daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DohBlock {
+    pub addresses: Vec<String>,
+    pub port: u16,
+}
 
 /// Platform firewall surface consumed by the policy layer.
 pub trait FirewallFilter: Send {
@@ -37,8 +45,23 @@ pub trait FirewallFilter: Send {
     /// True when kernel rules are actually being applied.
     fn is_enforcing(&self) -> bool;
 
-    /// Applies one enforcement intent.
-    fn apply(&mut self, op: &EnforcementOp) -> Result<()>;
+    /// Makes `rule` what the firewall enforces for its id, in place of whatever it
+    /// enforced for that id before.
+    ///
+    /// On an error the rule from before is still enforced, unless
+    /// [`EnforceError::is_inconsistent`](crate::EnforceError::is_inconsistent).
+    fn set_rule(&mut self, rule: &UserRule) -> Result<()>;
+
+    /// Stops enforcing the rule with `id`. Does nothing when there is none, or when the
+    /// firewall is not started.
+    ///
+    /// Errors leave the rule enforced, as for [`Self::set_rule`].
+    fn clear_rule(&mut self, id: i32) -> Result<()>;
+
+    /// Makes `block` the `DoH` block, or takes it out.
+    ///
+    /// Setting the block that is already installed writes nothing.
+    fn set_doh_block(&mut self, block: Option<&DohBlock>) -> Result<()>;
 
     /// Removes every rule in this manager's namespace, leaving the backend open.
     ///

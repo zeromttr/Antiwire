@@ -794,6 +794,7 @@
   "records_lookup_failed": "Перевірку не завершено: {message}",
   "records_lookup_invalid_domain": "Цей запис не містить домену, який можна перевірити.",
   "records_lookup_not_public": "{domain} не є публічним ім’ям домену, тож жоден реєстр його не веде.",
+  "records_domain_inferred": "{domain} (припущено)",
   "records_lookup_inferred": "Це ім’я виведено з DNS-трафіку, а не побачено в запиті, тож з’єднання могло бути з іншим сайтом.",
   "records_lookup_group_domain": "Домен",
   "records_lookup_group_dns": "DNS",

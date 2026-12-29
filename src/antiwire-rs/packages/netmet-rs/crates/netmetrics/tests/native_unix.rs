@@ -6,9 +6,10 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use netmetrics::{
-    Collector, CookieSource, DegradeReason, FlowEvent, FlowKey, Protocol, endpoint_owner,
+    Collector, DegradeReason, FlowEvent, FlowKey, Owner, Owners, Ownership, Protocol,
 };
-use netmetrics_core::test_support::{dns_message, dns_over_tcp};
+use netmetrics_core::endpoint_owner::endpoint_owners_available;
+use netmetrics_core::test_support::{dns_message, dns_over_tcp, names_owner};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::process::Command;
@@ -18,12 +19,6 @@ use std::time::{Duration, Instant};
 
 mod common;
 
-/// Where a flow's cookie comes from when the kernel supplies it.
-#[cfg(target_os = "linux")]
-const KERNEL_COOKIE: CookieSource = CookieSource::LinuxSockCookie;
-#[cfg(target_os = "macos")]
-const KERNEL_COOKIE: CookieSource = CookieSource::MacosFlowId;
-
 /// Names the address a child of this test binary sends one datagram to.
 const DATAGRAM_TARGET: &str = "NETMETRICS_TEST_DATAGRAM_TARGET";
 const WAIT: Duration = Duration::from_secs(8);
@@ -32,6 +27,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A running collector and every event it has reported.
 struct Session {
     collector: Collector,
+    owners: Owners,
     events: Arc<Mutex<Vec<FlowEvent>>>,
 }
 
@@ -39,15 +35,21 @@ impl Session {
     /// Starts the collector and waits for its native source, which is ready once it
     /// publishes endpoint ownership.
     fn start(dns_hints: bool) -> Self {
+        let owners = Owners::new();
         let (collector, events) = common::start(
             Collector::builder()
+                .owners(&owners)
                 .ignore_loopback(false)
                 .dns_hints(dns_hints),
         );
-        let session = Self { collector, events };
-        common::wait_until(IO_TIMEOUT, endpoint_owner::available);
+        let session = Self {
+            collector,
+            owners,
+            events,
+        };
+        common::wait_until(IO_TIMEOUT, endpoint_owners_available);
         assert!(
-            endpoint_owner::available(),
+            endpoint_owners_available(),
             "the native source did not start: {:#?}",
             session.degradations()
         );
@@ -122,11 +124,11 @@ fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
-/// The collector names who owns a TCP connection, and which socket it is, when the
-/// connection is made. Neither end ever sends a byte of data.
+/// The collector names who owns a TCP connection when the connection is made. Neither end
+/// ever sends a byte of data.
 #[test]
 #[ignore = "requires root with working eBPF on Linux or NETMETRICS_PKTAP_INTERFACE on macOS"]
-fn elevated_a_connection_is_owned_and_identified_before_it_carries_data() {
+fn elevated_a_connection_is_owned_before_it_carries_data() {
     let session = Session::start(false);
     let listener = TcpListener::bind(loopback(0)).expect("listen");
     let server = listener.local_addr().expect("server address");
@@ -135,35 +137,19 @@ fn elevated_a_connection_is_owned_and_identified_before_it_carries_data() {
     let client = client.local_addr().expect("client address");
     let pid = std::process::id();
 
-    // The flow as either end sees it: `(local port, remote port)`.
-    let owned = |local: u16, remote: u16, cookie: Option<CookieSource>| {
-        session.wait_for(|events| {
-            events.iter().find_map(|event| match event {
-                FlowEvent::Opened(key, meta)
-                    if key.protocol == Protocol::Tcp
-                        && key.local_port == local
-                        && key.remote_port == remote
-                        && meta.owner.pid() == Some(pid)
-                        && cookie.is_none_or(|source| {
-                            meta.cookie.is_some_and(|cookie| cookie.source == source)
-                        }) =>
-                {
-                    Some(())
-                }
-                _ => None,
-            })
-        })
-    };
-    assert!(
-        owned(client.port(), server.port(), Some(KERNEL_COOKIE)).is_some(),
-        "the connecting end was not attributed to this process with a kernel cookie: {:#?}",
-        session.account()
-    );
-    assert!(
-        owned(server.port(), client.port(), None).is_some(),
-        "the accepting end was not attributed to this process: {:#?}",
-        session.account()
-    );
+    for (end, local, remote) in [
+        ("connecting", client, server),
+        ("accepting", server, client),
+    ] {
+        let flow = tcp_flow(local, remote);
+        assert!(
+            session
+                .wait_for(|events| names_owner(events, flow, pid).then_some(()))
+                .is_some(),
+            "the {end} end was not attributed to this process: {:#?}",
+            session.account()
+        );
+    }
     session.assert_available("cookie");
     session.assert_available("owner");
 }
@@ -195,7 +181,7 @@ fn closed_positions(events: &[FlowEvent], key: FlowKey) -> Vec<usize> {
     events
         .iter()
         .enumerate()
-        .filter(|(_, event)| matches!(event, FlowEvent::Closed(closed, _) if *closed == key))
+        .filter(|(_, event)| matches!(event, FlowEvent::Closed(closed) if *closed == key))
         .map(|(position, _)| position)
         .collect()
 }
@@ -390,7 +376,7 @@ fn elevated_a_refused_connection_is_never_a_flow() {
         .iter()
         .filter(|event| match event {
             FlowEvent::Opened(key, _)
-            | FlowEvent::Closed(key, _)
+            | FlowEvent::Closed(key)
             | FlowEvent::Bytes(key, _)
             | FlowEvent::Finishing(key) => names_attempt(key),
             _ => false,
@@ -416,8 +402,8 @@ fn child_sends_one_datagram_and_exits() {
         .expect("send");
 }
 
-/// A process that sends one datagram and exits is reported with its name, and its exit is
-/// reported when it happens, not when a later poll finds it gone.
+/// A process that sends one datagram and exits is known by its name, and to have stopped
+/// from when it did, not from when a later poll finds it gone.
 #[test]
 #[ignore = "requires root with working eBPF on Linux or NETMETRICS_PKTAP_INTERFACE on macOS"]
 fn elevated_a_process_that_exits_at_once_is_reported_and_stopped() {
@@ -439,6 +425,8 @@ fn elevated_a_process_that_exits_at_once_is_reported_and_stopped() {
     receiver
         .recv_from(&mut [0; 32])
         .expect("the child's datagram");
+    // The child has sent its datagram, so it runs or has just exited.
+    let while_it_ran = Instant::now();
     assert!(child.wait().expect("child exit").success());
 
     let file_name = executable
@@ -446,76 +434,57 @@ fn elevated_a_process_that_exits_at_once_is_reported_and_stopped() {
         .expect("executable name")
         .to_string_lossy()
         .into_owned();
-    let started = session.wait_for(|events| {
-        events.iter().find_map(|event| match event {
-            FlowEvent::ProcessStarted { process, .. } if process.pid == child_pid => {
-                Some(process.identity.clone())
-            }
-            _ => None,
-        })
-    });
-    let identity = started.unwrap_or_else(|| {
-        panic!(
-            "process {child_pid} was not reported: {:#?}",
+    let owners = &session.owners;
+    let child = Ownership::Resolved(child_pid);
+    let started = || owners.at(child, while_it_ran);
+    common::wait_until(WAIT, || started().start_ts().is_some());
+    let name = match started() {
+        Owner::Process(process) => process.identity.name,
+        Owner::Partial { name, .. } => name.unwrap_or_default(),
+        other => panic!(
+            "process {child_pid} is known as {other:?}: {:#?}",
             session.account()
-        )
-    });
+        ),
+    };
     // The kernel keeps only the start of a long name.
     assert!(
-        !identity.name.is_empty() && file_name.starts_with(&identity.name),
-        "process {child_pid} was reported as {identity:?}, not as {file_name}"
+        !name.is_empty() && file_name.starts_with(&name),
+        "process {child_pid} was reported as {name}, not as {file_name}"
     );
-    let stopped = session.wait_for(|events| {
-        events
-            .iter()
-            .any(
-                |event| matches!(event, FlowEvent::ProcessStopped { pid, .. } if *pid == child_pid),
-            )
-            .then_some(())
-    });
+    // One whose exit was not reported goes on having its PID.
+    let stopped = || owners.at(child, Instant::now()) != started();
+    common::wait_until(WAIT, stopped);
     assert!(
-        stopped.is_some(),
+        stopped(),
         "the exit of process {child_pid} was not reported: {:#?}",
         session.account()
     );
     session.assert_available("process-exit");
 }
 
-/// Waits for the refusal of this process's lookup of `name` to be matched to its query,
-/// and checks that it resolved the name to nothing.
-///
-/// The lookup is reported when it is sent and again when it is answered, both times with
-/// one `query_blob`. A query seen again is not reported again, so the second event is the
-/// refusal, and it names the process that asked.
-fn refused_lookup_was_matched(session: &Session, name: &str) -> bool {
-    let pid = Some(std::process::id());
-    let matched = session.wait_for(|events| {
-        let mut lookups = events.iter().filter_map(|event| match event {
-            FlowEvent::DnsQuery(query) if query.name == name => Some(query),
-            _ => None,
-        });
-        let sent = lookups.next()?.correlation.query_blob?;
-        lookups
-            .any(|answered| {
-                answered.correlation.query_blob == Some(sent)
-                    && answered.caller.requesting_pid == pid
-            })
-            .then_some(())
-    });
+/// Waits for this process's lookup of `name` to be put down to it, and checks that it
+/// resolved the name to nothing.
+fn refused_lookup_was_put_down_to_its_asker(session: &Session, name: &str) -> bool {
+    let asked_at = Instant::now();
+    let put_down = || {
+        let asked = session.owners.asker(name, Ownership::NotFound, asked_at);
+        asked.owner.pid() == Some(std::process::id())
+    };
+    common::wait_until(WAIT, put_down);
     let resolved = session.events.lock().expect("events").iter().any(|event| {
         matches!(
             event,
             FlowEvent::DnsResolvedWithMetadata { query, .. } if query == name
         )
     });
-    matched.is_some() && !resolved
+    put_down() && !resolved
 }
 
-/// A lookup the resolver refuses is reported when it is sent and again when it is refused,
-/// with the process that asked, and resolves to nothing, over UDP and over TCP.
+/// A lookup the resolver refuses is put down to the process that asked, and resolves to
+/// nothing, over UDP and over TCP.
 #[test]
 #[ignore = "requires root with working eBPF on Linux or NETMETRICS_PKTAP_INTERFACE on macOS; binds 127.0.0.1:53"]
-fn elevated_a_refused_lookup_is_reported_with_who_asked() {
+fn elevated_a_refused_lookup_is_put_down_to_who_asked() {
     const NXDOMAIN: u8 = 3;
     let session = Session::start(true);
     session.assert_available("dns");
@@ -537,8 +506,8 @@ fn elevated_a_refused_lookup_is_reported_with_who_asked() {
         .expect("send refusal");
     client.recv_from(&mut [0; 512]).expect("the refusal");
     assert!(
-        refused_lookup_was_matched(&session, over_udp),
-        "the refused UDP lookup was not matched to this process's query, or resolved: {:#?}",
+        refused_lookup_was_put_down_to_its_asker(&session, over_udp),
+        "the refused UDP lookup was not put down to this process, or resolved: {:#?}",
         session.account()
     );
 
@@ -562,8 +531,8 @@ fn elevated_a_refused_lookup_is_reported_with_who_asked() {
         .read_exact(&mut vec![0; refusal.len()])
         .expect("the refusal");
     assert!(
-        refused_lookup_was_matched(&session, over_tcp),
-        "the refused TCP lookup was not matched to this process's query, or resolved: {:#?}",
+        refused_lookup_was_put_down_to_its_asker(&session, over_tcp),
+        "the refused TCP lookup was not put down to this process, or resolved: {:#?}",
         session.account()
     );
 }

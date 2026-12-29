@@ -1,6 +1,7 @@
-//! Fixtures shared by this workspace's tests: moments, and packets.
+//! Fixtures shared by this workspace's tests: moments, owners in the event stream, and
+//! packets.
 
-use crate::Timestamp;
+use crate::{FlowEvent, FlowKey, Owner, Timestamp};
 use std::net::SocketAddrV4;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -20,6 +21,26 @@ pub fn moment(ms: u64) -> Timestamp {
 #[must_use]
 pub fn at(ms: u64) -> Instant {
     moment(ms).at
+}
+
+/// The flow and the owner `event` names for it, when it opens the flow or changes its owner.
+#[must_use]
+pub fn owner_told(event: &FlowEvent) -> Option<(FlowKey, &Owner)> {
+    match event {
+        FlowEvent::Opened(key, meta) => Some((*key, &meta.owner)),
+        FlowEvent::OwnerChanged(key, owner) => Some((*key, owner)),
+        _ => None,
+    }
+}
+
+/// Whether `events` name the process `pid` as the owner of the flow at `key`, from its open
+/// or later.
+#[must_use]
+pub fn names_owner(events: &[FlowEvent], key: FlowKey, pid: u32) -> bool {
+    events
+        .iter()
+        .filter_map(owner_told)
+        .any(|(flow, owner)| flow == key && owner.pid() == Some(pid))
 }
 
 /// Overwrites bytes of a well-formed seed and cuts it short, so a parser sees input that

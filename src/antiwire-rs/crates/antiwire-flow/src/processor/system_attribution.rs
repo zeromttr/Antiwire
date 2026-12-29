@@ -3,10 +3,11 @@
 //! wire shape.
 
 use antiwire_events::{Alert, AlertKind, Severity};
+use antiwire_policy::{AppIdentity, AppKind};
 use antiwire_tuning::SYSTEM_ATTRIBUTION_ENABLED;
-use netmetrics_core::{FlowKey, FlowMeta};
+use netmetrics::{FlowKey, Owner};
 
-use super::{FlowProcessor, ReportedOwner};
+use super::FlowProcessor;
 use crate::app_resolver::ResolvedApplication;
 use crate::sanitize;
 use crate::system_services::{
@@ -35,19 +36,19 @@ impl FlowProcessor {
         self.system_attributor.stats()
     }
 
-    /// Resolves an application and its process creation time, folding recognized
+    /// Resolves the application of a flow's owner, folding recognized
     /// OS-originated traffic into the canonical `System` identity first.
     ///
     /// A flow nothing names an owner for is never folded: a wire shape alone names no
     /// application. It is filed under the no-owner row of the system protocol it speaks,
     /// when it speaks one. A named, non-allowlisted owner is never replaced; at most an
     /// impersonation signal is raised. The daemon's own PID is always resolved normally.
-    pub(crate) fn resolve_flow_app(&self, key: &FlowKey, meta: &FlowMeta) -> ResolvedApplication {
+    pub(crate) fn resolve_flow_app(&self, key: &FlowKey, owner: &Owner) -> ResolvedApplication {
         self.resolve_flow_app_identity_inner(
             SYSTEM_ATTRIBUTION_ENABLED,
             system_services::current(),
             key,
-            meta,
+            owner,
         )
     }
 
@@ -58,51 +59,46 @@ impl FlowProcessor {
         enabled: bool,
         profile: &system_services::SystemProfile,
         key: &FlowKey,
-        meta: &FlowMeta,
+        owner: &Owner,
     ) -> ResolvedApplication {
-        let pid = ReportedOwner::of(&meta.owner).pid;
-        let unowned = (enabled && pid == 0)
-            .then(|| profile.unowned_protocol(key))
-            .flatten();
+        let identity = self.app_resolver.processes().identity_of(owner);
+        let unowned = identity.kind == AppKind::NoOwner;
         // What a flow that is not classified resolves to: the no-owner row of its
         // protocol when nothing names its owner, and its owner otherwise.
-        let unclassified = || {
-            unowned.map_or_else(
-                || self.resolve_app(meta),
-                |service| self.app_resolver.unowned_protocol(service.label()),
-            )
+        let unclassified = |identity| {
+            let protocol = (enabled && unowned)
+                .then(|| profile.unowned_protocol(key))
+                .flatten();
+            self.app_resolver
+                .application_for(protocol.map_or(identity, |service| {
+                    AppIdentity::unowned_protocol(service.label())
+                }))
         };
         let Some(signature) = profile.match_signature(key) else {
-            return unclassified();
+            return unclassified(identity);
         };
         let note = |outcome| self.system_attributor.note(outcome);
         note(AttributionOutcome::Matched);
         if !enabled {
             // Audit mode: count the match, change nothing.
             note(AttributionOutcome::NoRule);
-            return self.resolve_app(meta);
+            return unclassified(identity);
         }
-        if pid == 0 || pid == std::process::id() {
+        if unowned || owner.pid() == Some(std::process::id()) {
             // No owner, so nothing to verify; and the daemon's own sockets keep
             // daemon attribution, always.
             note(AttributionOutcome::NoRule);
-            return unclassified();
+            return unclassified(identity);
         }
         // Classify before the application row is made: a verified fold must not
         // mint the service's row (or its NEW_APP alert) on the way to `System`.
-        let identity = self.app_resolver.processes().identity_of(&meta.owner);
-        let verdict = profile.verdict(
-            signature,
-            OwnerEvidence::from_identity(&identity.path, &identity.name),
-        );
+        let verdict = profile.verdict(signature, OwnerEvidence::from_identity(&identity));
         if matches!(verdict, system_services::SystemVerdict::FoldSystem { .. }) {
             note(AttributionOutcome::FoldedVerified);
-            return self
-                .app_resolver
-                .resolved_system_identity(identity.start_ts);
+            return self.app_resolver.application_for(AppIdentity::system());
         }
         let resolved = self.app_resolver.application_for(identity);
-        if system_services::is_system_identity(&resolved.app_path, &resolved.app_name) {
+        if resolved.app.kind == AppKind::System {
             // Already the System identity (e.g. PID 4): nothing to fold and no
             // rule to apply. Counted as matched above, nothing further.
             note(AttributionOutcome::NoRule);
@@ -132,10 +128,10 @@ impl FlowProcessor {
         enabled: bool,
         profile: &system_services::SystemProfile,
         key: &FlowKey,
-        meta: &FlowMeta,
+        owner: &Owner,
     ) -> (i32, String, String) {
-        self.resolve_flow_app_identity_inner(enabled, profile, key, meta)
-            .into_parts()
+        let resolved = self.resolve_flow_app_identity_inner(enabled, profile, key, owner);
+        (resolved.app_id, resolved.app.path, resolved.app.name)
     }
 
     /// Publishes one impersonation alert per application and service, returning
@@ -147,8 +143,11 @@ impl FlowProcessor {
         resolved: &ResolvedApplication,
         key: &FlowKey,
     ) -> bool {
-        let app_path = &resolved.app_path;
-        let app_name = &resolved.app_name;
+        let AppIdentity {
+            path: app_path,
+            name: app_name,
+            ..
+        } = &resolved.app;
         if !self
             .system_attributor
             .claim_impersonation_alert(app_path, app_name, service)

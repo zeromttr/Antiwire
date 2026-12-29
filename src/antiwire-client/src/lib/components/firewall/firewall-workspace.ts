@@ -47,11 +47,8 @@ export type FirewallHost = {
   readonly connected: boolean;
   readonly rules: readonly Rule[];
   readonly countryRules: readonly CountryRule[];
-  readonly appSummaries: readonly AppSummary[];
   /** Whether the daemon has answered for `rules` and `countryRules` yet. */
   readonly rulesLoaded: boolean;
-  /** Whether the daemon has answered for `appSummaries` yet. */
-  readonly appSummariesLoaded: boolean;
   /** Whether the daemon can enforce a rule on an application. */
   readonly applicationRulesSupported: boolean;
   /** Refetches the rules after one changed. */
@@ -85,7 +82,8 @@ export class FirewallWorkspace extends TrackedReactive {
   removeConfirmOpen = false;
   rulePendingRemoval: Rule | null = null;
   countryPendingRemoval: CountryRule | null = null;
-  fwAppSummaries: AppSummary[] | null = null;
+  /** Every application ever seen; null until the daemon has answered. */
+  appSummaries: AppSummary[] | null = null;
 
   get connected() {
     return this.host.connected;
@@ -109,14 +107,10 @@ export class FirewallWorkspace extends TrackedReactive {
     return this.listTypes.includes('Application');
   }
 
-  get summaries() {
-    return this.fwAppSummaries ?? this.host.appSummaries;
-  }
-
   get summariesWithPath() {
-    const summaries = this.summaries;
+    const summaries = this.appSummaries;
     return this.memo('summariesWithPath', [summaries], () =>
-      summaries.filter((summary) => hasApplicationPath(summary.applicationPath ?? '')),
+      (summaries ?? []).filter((summary) => hasApplicationPath(summary.applicationPath ?? '')),
     );
   }
 
@@ -186,11 +180,7 @@ export class FirewallWorkspace extends TrackedReactive {
   /** Whether the list shown still waits for the daemon's first answer, and shows placeholders. */
   get listLoading(): boolean {
     if (!this.host.rulesLoaded) return true;
-    return (
-      this.listType === 'Application' &&
-      this.fwAppSummaries === null &&
-      !this.host.appSummariesLoaded
-    );
+    return this.listType === 'Application' && this.appSummaries === null;
   }
 
   get listEmptyText() {
@@ -198,7 +188,7 @@ export class FirewallWorkspace extends TrackedReactive {
       listType: this.listType,
       query: this.debouncedQuery,
       filter: this.filter,
-      summaryCount: this.summaries.length,
+      summaryCount: this.appSummaries?.length ?? 0,
       summaryWithPathCount: this.summariesWithPath.length,
     });
   }
@@ -255,7 +245,7 @@ export class FirewallWorkspace extends TrackedReactive {
       'removeConfirmOpen',
       'rulePendingRemoval',
       'countryPendingRemoval',
-      'fwAppSummaries',
+      'appSummaries',
     );
   }
 
@@ -464,7 +454,7 @@ export class FirewallWorkspace extends TrackedReactive {
       // No time window: a rule can target any application ever seen, not just
       // the ones active recently, and this must match the Records app list.
       const page = await this.client.getAppSummaries();
-      this.fwAppSummaries = page.applications ?? [];
+      this.appSummaries = page.applications;
     } catch {
       // Keep the last loaded snapshot on transient failures.
     }

@@ -19,7 +19,7 @@ use antiwire_policy::{
     BlocklistBuilder, RuleEngine, SyncTarget, blocklist_sync_allow_hosts,
     blocklist_sync_interval_hours, is_builtin_list_id, resolve_sync_targets,
 };
-use antiwire_store::DaemonSetting;
+use antiwire_store::{DaemonSetting, SettingsFeed, StoreError, SyncedData};
 use parking_lot::RwLock;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
@@ -27,7 +27,6 @@ use tracing::{info, warn};
 
 use crate::background::BackgroundTasks;
 use crate::context::ServiceContext;
-use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
 
 use cache::{
@@ -95,14 +94,14 @@ impl HostsBlocklistService {
                 snapshot_key: context.store.blocklist_snapshot_key(),
                 rebuild_gate: Arc::new(Mutex::new(())),
                 syncs: SyncRunner::new(
+                    SyncedData::HostsBlocklists,
                     FailurePolicy {
                         kind: AlertKind::HostsSyncFailed,
                         title: "Hosts Sync Failed",
                         summary: "Failed to sync some blocklists",
                         backoff: antiwire_tuning::SYNC_BACKOFF,
                     },
-                    context.alerts.clone(),
-                    context.shutdown.clone(),
+                    context,
                 ),
                 tasks: BackgroundTasks::new(context.shutdown.clone()),
                 initial_load_done: AtomicBool::new(false),
@@ -162,6 +161,15 @@ impl HostsBlocklistService {
     /// not run.
     pub async fn sync_now(&self) -> Result<(), String> {
         Arc::clone(&self.inner).sync(Trigger::Manual, false).await
+    }
+
+    /// When a list was last downloaded, or `None` if none ever was. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// A store failure reading it.
+    pub fn last_synced(&self) -> Result<Option<OffsetDateTime>, StoreError> {
+        self.inner.syncs.last_synced()
     }
 }
 
@@ -229,8 +237,8 @@ impl Inner {
         }
     }
 
-    /// Which syncs are due for `settings` at `now`. Blocking: inspects the
-    /// cache files.
+    /// Which syncs are due for `settings` at `now`. Blocking: reads the store
+    /// and inspects the cache files.
     fn due(&self, settings: &DaemonSetting, now: OffsetDateTime, backed_off: bool) -> Due {
         let scheduled = !settings
             .hosts_blocklist_update_frequency
@@ -240,8 +248,9 @@ impl Inner {
                 .unwrap_or(24.0 * 7.0);
         let full_sync = scheduled
             && !backed_off
-            && now - settings.hosts_blocklist_last_updated
-                >= time::Duration::seconds_f64(interval_hours * 3600.0);
+            && self
+                .syncs
+                .is_stale(time::Duration::seconds_f64(interval_hours * 3600.0), now);
         let repair = !backed_off
             && targets(settings, false)
                 .iter()
@@ -354,13 +363,7 @@ impl Inner {
 
         self.reload_from_cache(reload).await?;
         if failures.len() < targets.len() {
-            let settings = self.settings.clone();
-            tokio::task::spawn_blocking(move || {
-                settings.record_hosts_blocklist_sync(OffsetDateTime::now_utc())
-            })
-            .await
-            .map_err(|error| format!("settings save did not finish: {error}"))?
-            .map_err(|error| error.to_string())?;
+            self.syncs.record().await?;
         }
         if !failures.is_empty() {
             return Err(failures.join("; "));

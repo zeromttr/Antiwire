@@ -53,13 +53,7 @@ impl DnsCapture {
                 .resolution
                 .filter(|resolution| resolution.ttl_ms > 0)
             {
-                sink.emit(BackendEvent::DnsResolved {
-                    pid: resolution.pid,
-                    query: resolution.query,
-                    answers: resolution.answers,
-                    ttl_ms: resolution.ttl_ms,
-                    at,
-                });
+                sink.emit(BackendEvent::DnsResolved(resolution));
             }
         }
     }
@@ -68,6 +62,7 @@ impl DnsCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netmetrics_core::DnsAnswer;
     use netmetrics_core::test_support::{
         at, dns_message, dns_over_tcp, ipv4_tcp, ipv4_udp, push_a_record,
     };
@@ -149,8 +144,10 @@ mod tests {
         assert_sent_and_answered(&events, "example.test", 42);
         assert!(matches!(
             events.last(),
-            Some(BackendEvent::DnsResolved { pid: 42, query, answers, ttl_ms: 30_000, at: answered })
-                if query == "example.test" && answers.len() == 1 && *answered == at(2)
+            Some(BackendEvent::DnsResolved(answer))
+                if (answer.pid, answer.query.as_str()) == (42, "example.test")
+                    && answer.answers.len() == 1
+                    && (answer.ttl_ms, answer.at) == (30_000, at(2))
         ));
     }
 
@@ -187,7 +184,7 @@ mod tests {
         assert_sent_and_answered(&events, "stream.test", 7);
         assert!(matches!(
             events.last(),
-            Some(BackendEvent::DnsResolved { pid: 7, .. })
+            Some(BackendEvent::DnsResolved(DnsAnswer { pid: 7, .. }))
         ));
     }
 }

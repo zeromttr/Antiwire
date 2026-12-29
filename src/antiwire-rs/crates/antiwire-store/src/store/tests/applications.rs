@@ -1,3 +1,4 @@
+use antiwire_policy::AppIdentity;
 use time::macros::datetime;
 
 use super::*;
@@ -8,9 +9,7 @@ fn relocating_an_application_forks_a_new_row_and_reports_the_move() {
     let (_file, store) = temp_store();
     let first = store
         .record_application_sighting(
-            "updater.exe",
-            r"C:\Program Files\Vendor\v1\updater.exe",
-            true,
+            &AppIdentity::program(r"C:\Program Files\Vendor\v1\updater.exe", "updater.exe"),
             datetime!(2026-01-01 00:00:00 UTC),
         )
         .expect("first sighting");
@@ -19,9 +18,7 @@ fn relocating_an_application_forks_a_new_row_and_reports_the_move() {
 
     let moved = store
         .record_application_sighting(
-            "updater.exe",
-            r"C:\Users\me\AppData\Local\Temp\updater.exe",
-            true,
+            &AppIdentity::program(r"C:\Users\me\AppData\Local\Temp\updater.exe", "updater.exe"),
             datetime!(2026-01-02 00:00:00 UTC),
         )
         .expect("relocated sighting");
@@ -45,17 +42,16 @@ fn a_same_named_binary_cannot_repoint_an_existing_application() {
     let base = datetime!(2026-01-01 00:00:00 UTC);
     let chrome = store
         .record_application_sighting(
-            "chrome.exe",
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            true,
+            &AppIdentity::program(
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                "chrome.exe",
+            ),
             base,
         )
         .expect("chrome");
     let impostor = store
         .record_application_sighting(
-            "chrome.exe",
-            r"C:\Users\me\AppData\Local\Temp\chrome.exe",
-            true,
+            &AppIdentity::program(r"C:\Users\me\AppData\Local\Temp\chrome.exe", "chrome.exe"),
             base,
         )
         .expect("impostor");
@@ -76,27 +72,27 @@ fn a_version_bump_joins_the_existing_application_and_reports_the_move() {
     let (_file, store) = temp_store();
     let first = store
         .record_application_sighting(
-            "GitHubDesktop.exe",
-            r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.5\GitHubDesktop.exe",
-            true,
+            &AppIdentity::program(
+                r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.5\GitHubDesktop.exe",
+                "GitHubDesktop.exe",
+            ),
             datetime!(2026-01-01 00:00:00 UTC),
         )
         .expect("first version");
     assert!(first.is_new_application);
-    assert!(!first.path_changed);
 
     let updated = store
         .record_application_sighting(
-            "GitHubDesktop.exe",
-            r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.6\GitHubDesktop.exe",
-            true,
+            &AppIdentity::program(
+                r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.6\GitHubDesktop.exe",
+                "GitHubDesktop.exe",
+            ),
             datetime!(2026-01-02 00:00:00 UTC),
         )
         .expect("updated version");
 
     assert_eq!(updated.app_id, first.app_id);
     assert!(!updated.is_new_application);
-    assert!(updated.path_changed);
     assert_eq!(
         updated.previous_path.as_deref(),
         Some(r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.5\GitHubDesktop.exe")
@@ -117,14 +113,14 @@ fn a_version_bump_joins_the_existing_application_and_reports_the_move() {
     // Re-running the new version is no longer a move.
     let again = store
         .record_application_sighting(
-            "GitHubDesktop.exe",
-            r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.6\GitHubDesktop.exe",
-            true,
+            &AppIdentity::program(
+                r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.6\GitHubDesktop.exe",
+                "GitHubDesktop.exe",
+            ),
             datetime!(2026-01-03 00:00:00 UTC),
         )
         .expect("same version");
     assert_eq!(again.app_id, first.app_id);
-    assert!(!again.path_changed);
     assert_eq!(again.previous_path, None);
 }
 
@@ -134,17 +130,19 @@ fn the_same_name_outside_the_install_root_stays_its_own_row() {
     let base = datetime!(2026-01-01 00:00:00 UTC);
     let installed = store
         .record_application_sighting(
-            "GitHubDesktop.exe",
-            r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.6\GitHubDesktop.exe",
-            true,
+            &AppIdentity::program(
+                r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.6\GitHubDesktop.exe",
+                "GitHubDesktop.exe",
+            ),
             base,
         )
         .expect("installed");
     let portable = store
         .record_application_sighting(
-            "GitHubDesktop.exe",
-            r"C:\Users\me\Desktop\GitHubDesktop.exe",
-            true,
+            &AppIdentity::program(
+                r"C:\Users\me\Desktop\GitHubDesktop.exe",
+                "GitHubDesktop.exe",
+            ),
             base,
         )
         .expect("portable");
@@ -163,10 +161,16 @@ fn non_version_numeric_directories_do_not_merge() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-01-01 00:00:00 UTC);
     let first = store
-        .record_application_sighting("report.exe", r"C:\data\2024\report.exe", true, base)
+        .record_application_sighting(
+            &AppIdentity::program(r"C:\data\2024\report.exe", "report.exe"),
+            base,
+        )
         .expect("first year");
     let second = store
-        .record_application_sighting("report.exe", r"C:\data\2025\report.exe", true, base)
+        .record_application_sighting(
+            &AppIdentity::program(r"C:\data\2025\report.exe", "report.exe"),
+            base,
+        )
         .expect("second year");
     assert_ne!(first.app_id, second.app_id);
     assert_eq!(store.list_applications().expect("apps").len(), 2);
@@ -177,10 +181,10 @@ fn re_running_from_a_known_path_is_not_reported_as_a_move() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-01-01 00:00:00 UTC);
     let first = store
-        .record_application_sighting("app.exe", r"C:\apps\app.exe", true, base)
+        .record_application_sighting(&AppIdentity::program(r"C:\apps\app.exe", "app.exe"), base)
         .expect("first");
     let again = store
-        .record_application_sighting("app.exe", r"C:\apps\app.exe", true, base)
+        .record_application_sighting(&AppIdentity::program(r"C:\apps\app.exe", "app.exe"), base)
         .expect("same path");
     assert_eq!(again.app_id, first.app_id);
     assert!(!again.is_new_application);
@@ -189,7 +193,7 @@ fn re_running_from_a_known_path_is_not_reported_as_a_move() {
     // Windows filenames are case-insensitive: a differently-cased spelling
     // is the same file, and must not read as a relocation.
     let recased = store
-        .record_application_sighting("APP.EXE", r"C:\Apps\App.exe", true, base)
+        .record_application_sighting(&AppIdentity::program(r"C:\Apps\App.exe", "APP.EXE"), base)
         .expect("recased path");
     assert_eq!(recased.app_id, first.app_id);
     assert!(!recased.is_new_application);
@@ -201,7 +205,10 @@ fn path_history_keeps_the_ten_most_recent_distinct_paths() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-01-01 00:00:00 UTC);
     let app_id = store
-        .record_application_sighting("rover.exe", r"C:\dir0\rover.exe", true, base)
+        .record_application_sighting(
+            &AppIdentity::program(r"C:\dir0\rover.exe", "rover.exe"),
+            base,
+        )
         .expect("sighting")
         .app_id;
     for index in 1..15 {
@@ -232,7 +239,7 @@ fn revisiting_a_path_refreshes_it_instead_of_consuming_a_second_slot() {
     let stable = r"C:\apps\flip.exe";
     let other = r"C:\temp\flip.exe";
     let app_id = store
-        .record_application_sighting("flip.exe", stable, true, base)
+        .record_application_sighting(&AppIdentity::program(stable, "flip.exe"), base)
         .expect("sighting")
         .app_id;
     for index in 1..=7 {
@@ -259,13 +266,16 @@ fn a_name_only_sighting_joins_only_its_names_placeholder() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-01-01 00:00:00 UTC);
     let real = store
-        .record_application_sighting("guarded.exe", r"C:\apps\guarded.exe", true, base)
+        .record_application_sighting(
+            &AppIdentity::program(r"C:\apps\guarded.exe", "guarded.exe"),
+            base,
+        )
         .expect("real path");
 
     let later = base + time::Duration::hours(1);
     let sighting = |name: &str| {
         store
-            .record_application_sighting(name, "System / Elevated Process", false, later)
+            .record_application_sighting(&AppIdentity::name_only(name), later)
             .expect("failed resolution")
     };
     let fallback = sighting("guarded.exe");
@@ -292,15 +302,13 @@ fn placeholder_first_sighting_is_not_auto_merged_by_a_later_real_path() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-01-01 00:00:00 UTC);
     let fallback = store
-        .record_application_sighting("guarded.exe", "System / Elevated Process", false, base)
+        .record_application_sighting(&AppIdentity::name_only("guarded.exe"), base)
         .expect("failed resolution");
     assert!(fallback.is_new_application);
 
     let real = store
         .record_application_sighting(
-            "guarded.exe",
-            r"C:\apps\guarded.exe",
-            true,
+            &AppIdentity::program(r"C:\apps\guarded.exe", "guarded.exe"),
             base + time::Duration::hours(1),
         )
         .expect("real path");
@@ -314,9 +322,7 @@ fn placeholder_first_sighting_is_not_auto_merged_by_a_later_real_path() {
 
     let moved = store
         .record_application_sighting(
-            "guarded.exe",
-            r"C:\other\guarded.exe",
-            true,
+            &AppIdentity::program(r"C:\other\guarded.exe", "guarded.exe"),
             base + time::Duration::hours(2),
         )
         .expect("another path");
@@ -328,20 +334,20 @@ fn unreferenced_placeholders_are_pruned_but_nothing_else_is() {
     let (file, store) = temp_store();
     let base = datetime!(2026-01-01 00:00:00 UTC);
     let orphan = store
-        .record_application_sighting("ghost.exe", "System / Elevated Process", false, base)
+        .record_application_sighting(&AppIdentity::name_only("ghost.exe"), base)
         .expect("placeholder")
         .app_id;
     let real = store
-        .record_application_sighting("real.exe", r"C:\apps\real.exe", true, base)
+        .record_application_sighting(&AppIdentity::program(r"C:\apps\real.exe", "real.exe"), base)
         .expect("real")
         .app_id;
 
     let system = store
-        .record_application_sighting("system", "System", true, base)
+        .record_application_sighting(&AppIdentity::system(), base)
         .expect("system")
         .app_id;
     let unknown = store
-        .record_application_sighting("unknown.exe", "Unknown (Exited)", false, base)
+        .record_application_sighting(&AppIdentity::unidentified(), base)
         .expect("unknown")
         .app_id;
     // Cleanup only happens after the previous lifetime's owners are gone.
@@ -359,7 +365,7 @@ fn referenced_placeholders_survive_pruning() {
     let (file, store) = temp_store();
     let base = datetime!(2026-01-01 00:00:00 UTC);
     let placeholder = store
-        .record_application_sighting("busy.exe", "System / Elevated Process", false, base)
+        .record_application_sighting(&AppIdentity::name_only("busy.exe"), base)
         .expect("placeholder")
         .app_id;
     store
@@ -380,10 +386,10 @@ fn nameless_applications_do_not_collapse_onto_each_other() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-01-01 00:00:00 UTC);
     let first = store
-        .record_application_sighting("", r"C:\one\alpha.exe", true, base)
+        .record_application_sighting(&AppIdentity::program(r"C:\one\alpha.exe", ""), base)
         .expect("first nameless");
     let second = store
-        .record_application_sighting("", r"C:\two\beta.exe", true, base)
+        .record_application_sighting(&AppIdentity::program(r"C:\two\beta.exe", ""), base)
         .expect("second nameless");
 
     assert_ne!(first.app_id, second.app_id);

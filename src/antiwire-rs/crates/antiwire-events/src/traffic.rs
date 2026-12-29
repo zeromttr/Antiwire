@@ -35,6 +35,8 @@ pub struct TrafficEvent {
     pub dst_ip: String,
     pub dst_port: u32,
     pub dst_domain: String,
+    /// `dst_domain` is only an inference; see `antiwire_store::RemoteName`.
+    pub dst_domain_inferred: bool,
     /// Totals or a delta, according to `kind`.
     pub bytes_sent: u64,
     /// Totals or a delta, according to `kind`.

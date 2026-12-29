@@ -1,4 +1,4 @@
-use antiwire_policy::{EnforcementOp, RuleDirection, Verdict};
+use antiwire_policy::{CountrySnapshot, RuleDirection, TargetType, UserRule, Verdict};
 use firew_rs::AddressSetMode;
 
 use crate::country::{BackendCaps, plan_country_chunks};
@@ -9,92 +9,58 @@ use ipnet::IpNet;
 
 use crate::EnforceError;
 
-/// Only single-rule removals need a key derived from the operation.
-pub(crate) fn removal_key(op: &EnforcementOp) -> Result<Option<String>, EnforceError> {
-    Ok(match op {
-        EnforcementOp::RemoveIpRule { rule_id, ip, .. } => {
-            Some(ip_rule_key(*rule_id, network(ip)?))
-        }
-        EnforcementOp::RemoveAppRule { rule_id, .. } => Some(app_rule_key(*rule_id)),
-        EnforcementOp::RemoveDnsRule { rule_id, .. } => Some(dns_rule_key(*rule_id)),
-        _ => None,
-    })
-}
-
-/// Expands one [`EnforcementOp`] into portable firewall rules.
-pub(crate) fn apply_op(
-    op: &EnforcementOp,
+/// The firewall rules that enforce `rule`, by key: none for a rule on a domain, and as many
+/// as the active backend needs to hold a country.
+pub(crate) fn native_rules(
+    rule: &UserRule,
     caps: BackendCaps,
 ) -> Result<Vec<(String, Rule)>, EnforceError> {
-    match op {
-        EnforcementOp::AddIpRule {
-            rule_id,
-            ip,
-            verdict,
-            direction,
-        } => {
-            let net = network(ip)?;
-            let key = ip_rule_key(*rule_id, net);
-            let rule = ip_policy_rule(&key, net, *verdict, *direction, caps)?;
-            Ok(vec![(key, rule)])
+    let rule = match rule {
+        UserRule::Simple(rule) => rule,
+        UserRule::Country(country) => return country_rules(country, caps),
+    };
+    let (key, native) = match rule.target_type {
+        TargetType::Dns => return Ok(Vec::new()),
+        TargetType::App => {
+            let key = app_rule_key(rule.id);
+            let native = app_policy_rule(&key, &rule.target, rule.verdict, rule.direction)?;
+            (key, native)
         }
-        EnforcementOp::AddAppRule {
-            rule_id,
-            app_path,
-            verdict,
-            direction,
-        } => {
-            let key = app_rule_key(*rule_id);
-            let rule = app_policy_rule(&key, app_path, *verdict, *direction)?;
-            Ok(vec![(key, rule)])
+        TargetType::Ip => {
+            let net = network(&rule.target)?;
+            let key = ip_rule_key(rule.id, net);
+            let native = ip_policy_rule(&key, net, rule.verdict, rule.direction, caps)?;
+            (key, native)
         }
-        // DoH needs the active backend's socket matchers or a Windows WFP session.
-        EnforcementOp::AddDohBlock { .. } => Err(EnforceError::InvalidOp(
-            "DoH requires a backend-specific block".into(),
-        )),
-        // Country blocks are expanded by `apply_country_op`, which needs the
-        // backend's capabilities to decide how many rules to emit.
-        EnforcementOp::AddCountryBlock { .. }
-        | EnforcementOp::RemoveCountryBlock { .. }
-        | EnforcementOp::RemoveIpRule { .. }
-        | EnforcementOp::RemoveAppRule { .. }
-        | EnforcementOp::RemoveDnsRule { .. }
-        | EnforcementOp::RemoveDohBlocks => Ok(Vec::new()),
-    }
+    };
+    Ok(vec![(key, native)])
 }
 
 /// Expands a country block into the rules the active backend can hold.
 ///
 /// A set-capable backend usually yields one rule; others yield one per chunk of
 /// networks.
-pub(crate) fn apply_country_op(
-    code: &str,
-    networks: &[ipnet::IpNet],
-    verdict: Verdict,
-    direction: RuleDirection,
+fn country_rules(
+    country: &CountrySnapshot,
     caps: BackendCaps,
 ) -> Result<Vec<(String, Rule)>, EnforceError> {
-    let chunks = plan_country_chunks(networks, caps);
+    let code = &country.code;
+    let networks = caps.enforceable(code, &country.networks, |network| network.addr().is_ipv6());
+    let chunks = plan_country_chunks(&networks, caps);
+    if chunks.is_empty() {
+        return Err(EnforceError::InvalidOp(format!(
+            "country {code} has no networks to install"
+        )));
+    }
     let total = chunks.len();
     let mut rules = Vec::with_capacity(total);
-    for (index, chunk) in chunks.iter().enumerate() {
+    for (index, chunk) in chunks.into_iter().enumerate() {
         let chunk_index = u16::try_from(index).map_err(|_| {
             EnforceError::InvalidOp(format!("country {code} needs more than 65535 rules"))
         })?;
         let key = country_block_key(code, chunk_index);
-        rules.push((
-            key.clone(),
-            country_block_rule(
-                &key,
-                code,
-                chunk,
-                verdict,
-                direction,
-                caps,
-                index + 1,
-                total,
-            )?,
-        ));
+        let rule = country_block_rule(&key, country, chunk, caps, index + 1, total)?;
+        rules.push((key, rule));
     }
     Ok(rules)
 }
@@ -125,16 +91,10 @@ pub(crate) fn country_key_prefix(code: &str) -> String {
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct field of the native rule"
-)]
 fn country_block_rule(
     key: &str,
-    code: &str,
-    networks: &[ipnet::IpNet],
-    verdict: Verdict,
-    direction: RuleDirection,
+    country: &CountrySnapshot,
+    networks: &[IpNet],
     caps: BackendCaps,
     part: usize,
     total: usize,
@@ -142,13 +102,18 @@ fn country_block_rule(
     // Becomes the rule's description in the Windows Firewall UI. Naming the
     // part makes it obvious that several rows belong to one country rather
     // than looking like duplicates.
+    let code = &country.code;
     let label = if total > 1 {
         format!("Antiwire {code} country block (part {part} of {total})")
     } else {
         format!("Antiwire {code} country block")
     };
-    let mut builder =
-        Rule::builder(key, verdict_action(verdict), rule_direction(direction)).label(label);
+    let mut builder = Rule::builder(
+        key,
+        verdict_action(country.verdict),
+        rule_direction(country.direction),
+    )
+    .label(label);
     if caps.supports_sets() {
         builder = builder.remote_address_set(networks.iter().copied());
     } else {
@@ -172,10 +137,6 @@ fn ip_rule_key(rule_id: i32, net: IpNet) -> String {
 
 fn app_rule_key(rule_id: i32) -> String {
     format!("ar{rule_id:05}")
-}
-
-fn dns_rule_key(rule_id: i32) -> String {
-    format!("dr{rule_id:05}")
 }
 
 /// Key prefix of every `DoH` block rule.
@@ -400,20 +361,43 @@ fn doh_block_rule(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{blocked_app, blocked_country, blocked_ip};
+    use antiwire_policy::RuleSnapshot;
     use firew_rs::Action;
 
     #[test]
+    fn a_rule_on_a_domain_and_a_country_without_networks_have_no_firewall_rules() {
+        let domain = UserRule::Simple(RuleSnapshot {
+            target_type: TargetType::Dns,
+            ..blocked_ip(1, "blocked.test")
+        });
+        assert_eq!(
+            native_rules(&domain, BackendCaps::default()).expect("domain rule"),
+            []
+        );
+
+        let ipv4_only = BackendCaps {
+            ipv4_only: true,
+            ..BackendCaps::default()
+        };
+        let networks = vec!["2001:db8::/32".parse().expect("net")];
+        let country = UserRule::Country(blocked_country(1, "KP", networks));
+        assert!(matches!(
+            native_rules(&country, ipv4_only),
+            Err(EnforceError::InvalidOp(_))
+        ));
+    }
+
+    #[test]
     fn maps_ip_allow_rule() {
-        let rules = apply_op(
-            &EnforcementOp::AddIpRule {
-                rule_id: 7,
-                ip: "10.0.0.0/8".to_owned(),
-                verdict: Verdict::Allow,
-                direction: RuleDirection::Outbound,
-            },
-            BackendCaps::default(),
-        )
-        .expect("valid ip rule");
+        let rule = UserRule::Simple(RuleSnapshot {
+            id: 7,
+            target_type: TargetType::Ip,
+            target: "10.0.0.0/8".to_owned(),
+            verdict: Verdict::Allow,
+            direction: RuleDirection::Outbound,
+        });
+        let rules = native_rules(&rule, BackendCaps::default()).expect("valid ip rule");
 
         assert_eq!(rules[0].1.action(), Action::Allow);
         assert_eq!(rules[0].0, "ir0000701000000000008");
@@ -510,28 +494,18 @@ mod tests {
 
     #[test]
     fn honours_inbound_and_bidirectional_rules() {
-        let inbound = apply_op(
-            &EnforcementOp::AddIpRule {
-                rule_id: 11,
-                ip: "203.0.113.0/24".to_owned(),
-                verdict: Verdict::Block,
-                direction: RuleDirection::Inbound,
-            },
-            BackendCaps::default(),
-        )
-        .expect("inbound ip rule");
+        let inbound = UserRule::Simple(RuleSnapshot {
+            direction: RuleDirection::Inbound,
+            ..blocked_ip(11, "203.0.113.0/24")
+        });
+        let inbound = native_rules(&inbound, BackendCaps::default()).expect("inbound ip rule");
         assert_eq!(inbound[0].1.direction(), Direction::Inbound);
 
-        let both = apply_op(
-            &EnforcementOp::AddAppRule {
-                rule_id: 12,
-                app_path: "/bin/curl".to_owned(),
-                verdict: Verdict::Block,
-                direction: RuleDirection::Both,
-            },
-            BackendCaps::default(),
-        )
-        .expect("bidirectional app rule");
+        let both = UserRule::Simple(RuleSnapshot {
+            direction: RuleDirection::Both,
+            ..blocked_app(12, "/bin/curl")
+        });
+        let both = native_rules(&both, BackendCaps::default()).expect("bidirectional app rule");
         assert_eq!(both[0].1.direction(), Direction::Both);
     }
 
@@ -571,27 +545,12 @@ mod tests {
     }
 
     #[test]
-    fn leftover_dns_remove_uses_stable_dr_key() {
-        let keys = removal_key(&EnforcementOp::RemoveDnsRule {
-            rule_id: 13,
-            domain: "example.test".to_owned(),
-        })
-        .expect("dns remove key");
-        assert_eq!(keys.as_deref(), Some("dr00013"));
-    }
-
-    #[test]
-    fn maps_app_ops_to_firewall_rules() {
-        let app_rules = apply_op(
-            &EnforcementOp::AddAppRule {
-                rule_id: 2,
-                app_path: "/bin/curl".to_owned(),
-                verdict: Verdict::Allow,
-                direction: RuleDirection::Outbound,
-            },
-            BackendCaps::default(),
-        )
-        .expect("app op");
+    fn maps_app_rules_to_firewall_rules() {
+        let rule = UserRule::Simple(RuleSnapshot {
+            verdict: Verdict::Allow,
+            ..blocked_app(2, "/bin/curl")
+        });
+        let app_rules = native_rules(&rule, BackendCaps::default()).expect("app rule");
         assert_eq!(app_rules.len(), 1);
         assert_eq!(
             app_rules[0].1.application_path(),
@@ -652,20 +611,13 @@ mod tests {
 
     #[test]
     fn a_split_country_names_each_part_in_its_description() {
-        let networks = crate::test_support::nets(3);
+        let country = blocked_country(1, "US", crate::test_support::nets(3));
         let caps = BackendCaps {
             max_address_set_entries: Some(1),
             ipv4_only: false,
         };
 
-        let rules = apply_country_op(
-            "US",
-            &networks,
-            Verdict::Block,
-            RuleDirection::Outbound,
-            caps,
-        )
-        .expect("country rules");
+        let rules = country_rules(&country, caps).expect("country rules");
 
         assert_eq!(
             rules
@@ -691,11 +643,8 @@ mod tests {
     #[test]
     fn a_single_part_country_omits_the_part_suffix() {
         let networks = vec!["203.0.113.0/24".parse::<IpNet>().expect("net")];
-        let rules = apply_country_op(
-            "KP",
-            &networks,
-            Verdict::Block,
-            RuleDirection::Both,
+        let rules = country_rules(
+            &blocked_country(1, "KP", networks),
             BackendCaps {
                 max_address_set_entries: Some(10_000),
                 ipv4_only: false,
@@ -710,14 +659,13 @@ mod tests {
 
     #[test]
     fn a_set_capable_backend_maps_a_country_to_one_rule() {
-        let networks = crate::test_support::nets(5_000);
+        let country = blocked_country(1, "US", crate::test_support::nets(5_000));
         let caps = BackendCaps {
             max_address_set_entries: Some(65_536),
             ipv4_only: false,
         };
 
-        let rules = apply_country_op("US", &networks, Verdict::Block, RuleDirection::Both, caps)
-            .expect("country rules");
+        let rules = country_rules(&country, caps).expect("country rules");
 
         assert_eq!(rules.len(), 1);
         let (_, rule) = &rules[0];
@@ -730,16 +678,9 @@ mod tests {
 
     #[test]
     fn a_backend_without_sets_chunks_the_country() {
-        let networks = crate::test_support::nets(200);
+        let country = blocked_country(1, "US", crate::test_support::nets(200));
 
-        let rules = apply_country_op(
-            "US",
-            &networks,
-            Verdict::Block,
-            RuleDirection::Outbound,
-            BackendCaps::default(),
-        )
-        .expect("country rules");
+        let rules = country_rules(&country, BackendCaps::default()).expect("country rules");
 
         assert!(rules.len() > 1);
         assert_eq!(

@@ -13,9 +13,9 @@ use antiwire_geo::GeoIpLookup;
 use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_services::{
-    DomainServices, DomainServicesParts, LookupClients, RuleService, ServiceContext, SettingsFeed,
+    DomainServices, DomainServicesParts, LookupClients, RuleService, ServiceContext,
 };
-use antiwire_store::Store;
+use antiwire_store::{SettingsFeed, Store};
 use antiwire_update::launcher::DetachedLauncher;
 use antiwire_update::service::no_helper;
 use antiwire_update::{Channel, UpdateService, UpdateSupport};
@@ -99,7 +99,7 @@ impl TestParts {
         let rules = Arc::new(RuleService::new(
             Arc::clone(&store),
             Arc::clone(&engine),
-            enforce.clone(),
+            enforce,
             alerts.clone(),
         ));
         let services = DomainServices::assemble(DomainServicesParts {
@@ -112,10 +112,10 @@ impl TestParts {
             },
             rules,
             engine,
-            enforce,
             geo: Arc::new(ArcSwap::from_pointee(GeoIpLookup::new())),
             dns_interceptor: Arc::new(antiwire_dns::DnsInterceptorSlot::new()),
             dns_block_sink: None,
+            dns_hint_sink: None,
             siem,
             oui: None,
             lookups: LookupClients::online().expect("lookup clients"),

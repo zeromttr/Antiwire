@@ -794,6 +794,7 @@
   "records_lookup_failed": "Paieška nebaigta: {message}",
   "records_lookup_invalid_domain": "Šiame įraše nėra domeno, kurio būtų galima ieškoti.",
   "records_lookup_not_public": "{domain} nėra viešas domeno vardas, todėl jo neturi joks registras.",
+  "records_domain_inferred": "{domain} (numanomas)",
   "records_lookup_inferred": "Šis vardas nustatytas iš DNS srauto, o ne matytas užklausoje, todėl ryšys galėjo būti su kita svetaine.",
   "records_lookup_group_domain": "Domenas",
   "records_lookup_group_dns": "DNS",

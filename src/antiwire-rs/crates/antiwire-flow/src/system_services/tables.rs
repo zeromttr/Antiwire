@@ -2,7 +2,7 @@
 //! shares, each OS's allowlist of service owners, and the profiles built from
 //! them.
 
-use netmetrics_core::Protocol;
+use netmetrics::Protocol;
 
 use super::{
     AddrScope, Impersonation, OwnerKind, ServiceOwner, Signature, SystemProfile, SystemService as S,

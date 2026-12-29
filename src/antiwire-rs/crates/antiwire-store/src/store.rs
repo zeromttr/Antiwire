@@ -1,5 +1,5 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicI64;
 
 use antiwire_secrets::{DB_KEY_LEN, KeyStore, KeyStoreError, SecretBytes};
 use parking_lot::Mutex;
@@ -13,7 +13,9 @@ use crate::models::{from_unix_nanos, parse_timestamp};
 mod query;
 
 pub use query::domain_decisions::normalize_domain_key;
-pub use query::{DeletionFence, OutcomeRevision, Resident, ResidentDecision, SeenSubdomain};
+pub use query::{
+    DeletionFence, OutcomeRevision, Resident, ResidentDecision, SeenSubdomain, SyncedData,
+};
 
 /// Applied, in ascending order, to bring a database up to date.
 ///
@@ -50,6 +52,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
         8,
         include_str!("../migrations/008_integer_history_times.sql"),
     ),
+    (
+        9,
+        include_str!("../migrations/009_drop_wazuh_transport.sql"),
+    ),
+    (10, include_str!("../migrations/010_inferred_domains.sql")),
+    (11, include_str!("../migrations/011_application_kind.sql")),
+    (12, include_str!("../migrations/012_connection_row_key.sql")),
+    (13, include_str!("../migrations/013_settings_groups.sql")),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.
@@ -75,12 +85,7 @@ pub struct Store {
     /// Serializes writes to the settings row, so a read-merge-write cannot
     /// overwrite a column saved in between.
     settings_write_lock: Mutex<()>,
-    /// Triples (`conn_id`, `conn_pid`, connection start) with a tracked-flow
-    /// write in this process lifetime. Drives `ConnectionLog::is_active`:
-    /// a row is active only when it is unclosed *and* its triple is present
-    /// here. Never persisted — a fresh `Store` starts empty so historical
-    /// rows are `unknown`, never `active`.
-    active_conns: Mutex<HashSet<query::ConnTriple>>,
+    connection_rows: ConnectionRows,
 }
 
 impl Store {
@@ -94,6 +99,7 @@ impl Store {
     fn open_local(path: &Path, key: Option<SecretBytes>) -> Result<Self> {
         let mut store = Self::from_database(path, Db::open_local(path)?, key);
         store.migrate()?;
+        store.connection_rows = ConnectionRows::after(store.last_connection_row()?);
         store.prune_startup_placeholders()?;
         Ok(store)
     }
@@ -126,7 +132,7 @@ impl Store {
             decision_cache: crate::store::query::domain_decisions::DecisionCache::new(),
             decision_write_lock: Mutex::new(()),
             settings_write_lock: Mutex::new(()),
-            active_conns: Mutex::new(HashSet::new()),
+            connection_rows: ConnectionRows::after(0),
         }
     }
 
@@ -185,12 +191,7 @@ impl Store {
     /// was consolidated and cannot be upgraded incrementally, and a database
     /// newer than this build must not be opened by older code.
     fn migrate(&self) -> Result<()> {
-        self.db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY NOT NULL,
-                applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-            );",
-        )?;
+        self.create_migration_ledger()?;
 
         let baseline = MIGRATIONS[0].0;
         let latest = latest_migration_version();
@@ -214,6 +215,27 @@ impl Store {
         self.apply_new_migrations(MIGRATIONS)
     }
 
+    fn create_migration_ledger(&self) -> Result<()> {
+        self.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY NOT NULL,
+                applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            );",
+        )
+    }
+
+    /// Creates at `path` the database of a build whose newest migration was
+    /// `version`, for tests of opening an older one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn create_at_schema(path: impl AsRef<Path>, version: i64) -> Result<Self> {
+        let path = path.as_ref();
+        let store = Self::from_database(path, Db::open_local(path)?, None);
+        store.create_migration_ledger()?;
+        let known = MIGRATIONS.partition_point(|&(migration, _)| migration <= version);
+        store.apply_new_migrations(&MIGRATIONS[..known])?;
+        Ok(store)
+    }
+
     /// Applies every entry newer than the stamped version, oldest first.
     ///
     /// Each step runs in its own transaction together with its version stamp,
@@ -234,6 +256,24 @@ impl Store {
             })?;
         }
         Ok(())
+    }
+}
+
+/// The ids of `connection_logs` rows, handed out before the rows are written: a connection
+/// has its row's id from the moment it opens, and every write for it names that row.
+struct ConnectionRows {
+    /// The first id handed out since the database was opened. A row before it is of a
+    /// connection that an earlier run of the daemon followed, and nothing says how it ended.
+    first: i64,
+    next: AtomicI64,
+}
+
+impl ConnectionRows {
+    fn after(last: i64) -> Self {
+        Self {
+            first: last + 1,
+            next: AtomicI64::new(last + 1),
+        }
     }
 }
 

@@ -129,8 +129,8 @@ impl RuleSnapshot {
 /// dispatch keyed on a single target string, and a country is a set of
 /// networks rather than one target.
 ///
-/// `networks` is an [`Arc`] slice so cloning a snapshot into an enforcement op
-/// is a refcount bump rather than copying tens of thousands of entries.
+/// `networks` is an [`Arc`] slice so handing a copy to the firewall is a refcount
+/// bump rather than copying tens of thousands of entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CountrySnapshot {
     pub id: i32,
@@ -158,6 +158,43 @@ impl CountrySnapshot {
             verdict,
             direction,
         }
+    }
+}
+
+/// One of the user's rules, as it is evaluated and enforced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserRule {
+    /// A rule on one application, address or domain.
+    Simple(RuleSnapshot),
+    Country(CountrySnapshot),
+}
+
+impl UserRule {
+    #[must_use]
+    pub const fn id(&self) -> i32 {
+        match self {
+            Self::Simple(rule) => rule.id,
+            Self::Country(country) => country.id,
+        }
+    }
+
+    /// Whether the rule is on a domain. The resolver enforces such a rule by its
+    /// answers, so the firewall is given none for it.
+    #[must_use]
+    pub fn is_on_domain(&self) -> bool {
+        matches!(self, Self::Simple(rule) if rule.target_type == TargetType::Dns)
+    }
+}
+
+impl From<RuleSnapshot> for UserRule {
+    fn from(rule: RuleSnapshot) -> Self {
+        Self::Simple(rule)
+    }
+}
+
+impl From<CountrySnapshot> for UserRule {
+    fn from(country: CountrySnapshot) -> Self {
+        Self::Country(country)
     }
 }
 

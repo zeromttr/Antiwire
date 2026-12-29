@@ -76,6 +76,7 @@ const event: TrafficEvent = {
   dstIp: '1.1.1.1',
   dstPort: 443,
   dstDomain: 'example.com',
+  dstDomainInferred: false,
   bytesSent: 1,
   bytesReceived: 2,
   action: 'ALLOWED',
@@ -126,10 +127,10 @@ describe('connection logs', () => {
     };
     const lines = logsToCsv([log]).split('\n');
     expect(lines[0]).toBe(
-      'application,domain,source_ip,destination_ip,port,protocol,action,bytes_sent,bytes_received,timestamp,country',
+      'application,domain,source_ip,destination_ip,port,protocol,action,bytes_sent,bytes_received,timestamp,country,domain_inferred',
     );
     expect(lines[1]).toBe(
-      '"evil"",1,""x","\'=HYPERLINK(""http://e"")",10.0.0.1,1.1.1.1,443,TCP,allow,1,2,3,US',
+      '"evil"",1,""x","\'=HYPERLINK(""http://e"")",10.0.0.1,1.1.1.1,443,TCP,allow,1,2,3,US,false',
     );
   });
 
@@ -142,6 +143,7 @@ describe('connection logs', () => {
       'applicationName',
       'applicationPath',
       'domain',
+      'domainInferred',
       'sourceIp',
       'destinationIp',
       'port',
@@ -216,7 +218,7 @@ describe('update status', () => {
 });
 
 describe('settings', () => {
-  it('keeps secrets write-only and the GeoIP age read-only', () => {
+  it('keeps secrets write-only and what the daemon reports read-only', () => {
     // A decoded response has every field, defaulted.
     const defaults = Object.fromEntries(
       Object.entries(SETTINGS_FIELDS).map(([name, kind]) => [
@@ -229,16 +231,17 @@ describe('settings', () => {
       notifyEveryConnection: true,
       aiApiKeySet: true,
       windivertSupported: true,
-      geoipDatabaseLastUpdated: '2026-01-01',
+      hostsBlocklistLastUpdated: '2026-01-01',
     });
     expect(dto.clearAiApiKey).toBe(false);
     expect(dto.aiApiKeySet).toBe(true);
     expect(dto.windivertSupported).toBe(true);
+    expect(dto.hostsBlocklistLastUpdated).toBe('2026-01-01');
 
     const parsed = settingsSchema.parse({ ...dto, clearSiemAuthToken: true, extra: 'dropped' });
     const request = settingsToRequest(parsed);
     expect(request.clearSiemAuthToken).toBe(true);
-    expect('geoipDatabaseLastUpdated' in request).toBe(false);
+    expect('hostsBlocklistLastUpdated' in request).toBe(false);
     expect('aiApiKeySet' in request).toBe(false);
     expect('windivertSupported' in request).toBe(false);
     expect('extra' in request).toBe(false);

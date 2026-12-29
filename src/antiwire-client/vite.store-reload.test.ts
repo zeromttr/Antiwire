@@ -9,13 +9,13 @@ const ROOT = 'C:/app/src';
 const component = (name: string) => module(`${ROOT}/lib/components/${name}.tsx`, [], true);
 
 test('a change to a store replaces it', () => {
-  expect(replacesStore([module(`${ROOT}/lib/stores/daemon.ts`, [component('StatusBar')])])).toBe(
-    true,
-  );
+  expect(
+    replacesStore([module(`${ROOT}/lib/stores/connection.ts`, [component('StatusBar')])]),
+  ).toBe(true);
 });
 
 test('a change to something a store imports replaces the store', () => {
-  const store = module(`${ROOT}/lib/stores/daemon.ts`, [component('StatusBar')]);
+  const store = module(`${ROOT}/lib/stores/connection.ts`, [component('StatusBar')]);
   const api = module(`${ROOT}/lib/api/daemon.ts`, [store, component('RecordInspector')]);
   const normalize = module(`${ROOT}/lib/api/normalize.ts`, [api]);
   expect(replacesStore([normalize])).toBe(true);
@@ -34,7 +34,7 @@ test('a component, and what only components import, updates in place', () => {
 
 // The update stops at the component, so a store that imports it is not evaluated again.
 test('the walk stops at a module that accepts its own updates', () => {
-  const store = module(`${ROOT}/lib/stores/daemon.ts`);
+  const store = module(`${ROOT}/lib/stores/connection.ts`);
   const accepting = module(`${ROOT}/lib/components/Odd.tsx`, [store], true);
   expect(replacesStore([accepting])).toBe(false);
 });

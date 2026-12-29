@@ -1,4 +1,5 @@
 use crate::collector::Collector;
+use crate::owners::Owners;
 use netmetrics_core::MetricsError;
 
 /// What one collector is built with.
@@ -55,6 +56,7 @@ impl CollectorConfig {
 #[must_use = "a collector builder has no effect until build() is called"]
 pub struct CollectorBuilder {
     pub(crate) config: CollectorConfig,
+    owners: Owners,
 }
 
 impl std::fmt::Debug for CollectorBuilder {
@@ -71,7 +73,15 @@ impl CollectorBuilder {
     pub(crate) fn new() -> Self {
         Self {
             config: CollectorConfig::default(),
+            owners: Owners::new(),
         }
+    }
+
+    /// Records the processes the collector hears of in `owners`, for the consumer to ask.
+    /// Each start of the collector's native source begins the record anew.
+    pub fn owners(mut self, owners: &Owners) -> Self {
+        self.owners = owners.clone();
+        self
     }
 
     /// Enables or disables the filtering of flows that stay on this host.
@@ -109,7 +119,7 @@ impl CollectorBuilder {
     /// Returns [`MetricsError::InvalidConfig`] when an interval is zero.
     pub fn build(self) -> Result<Collector, MetricsError> {
         self.config.validate()?;
-        Ok(Collector::new(self.config))
+        Ok(Collector::new(self.config, self.owners))
     }
 }
 

@@ -1,10 +1,11 @@
 //! Settings: store row to response, and merging client updates.
 
-use super::scalars::{clamp_confidence, i32_to_u32, u32_to_i32};
-use super::timestamps::{format_timestamp_rfc3339, parse_timestamp_or_epoch};
+use super::scalars::{i32_to_u32, u32_to_i32};
+use super::timestamps::format_timestamp_rfc3339;
 
 use antiwire_proto::{SettingsRequest, SettingsResponse};
-use antiwire_store::{DaemonSetting, SecretBytes};
+use antiwire_store::{AiAction, AiCategory, AiConfidence, DaemonSetting, SecretBytes};
+use time::OffsetDateTime;
 
 /// Copies, field by field, the settings the store row, the request and the
 /// response share under one name: as they are, or for a count, which the row
@@ -15,7 +16,7 @@ use antiwire_store::{DaemonSetting, SecretBytes};
 macro_rules! copy_shared_settings {
     ($from:ident => $to:ident, counts through $count:ident) => {
         copy_shared_settings!(@copy $from $to $count;
-            siem_enabled, siem_url, siem_auth_header, wazuh_transport, wazuh_file_path,
+            siem_enabled, siem_url, siem_auth_header, wazuh_file_path,
             wazuh_manager_host, wazuh_protocol, siem_file_enabled, siem_syslog_enabled,
             siem_webhook_enabled, siem_send_allowed, siem_send_blocked, siem_send_new_app,
             siem_send_new_domain, siem_send_threats, ai_enabled, save_domain_lookups,
@@ -37,71 +38,90 @@ macro_rules! copy_shared_settings {
     };
 }
 
-/// Calls `$each!(confidence, enabled, action)` with the fields of every AI
-/// category.
+/// Calls `$each!(category, enabled, confidence, action)` for every AI category,
+/// with the names of its three fields on the wire.
 macro_rules! for_each_ai_category {
     ($each:ident) => {
         $each!(
-            ai_confidence_advertising,
+            Advertising,
             ai_advertising_enabled,
+            ai_confidence_advertising,
             ai_advertising_action
         );
         $each!(
-            ai_confidence_tracking,
+            Tracking,
             ai_tracking_enabled,
+            ai_confidence_tracking,
             ai_tracking_action
         );
         $each!(
-            ai_confidence_telemetry,
+            Telemetry,
             ai_telemetry_enabled,
+            ai_confidence_telemetry,
             ai_telemetry_action
         );
         $each!(
-            ai_confidence_analytics,
+            Analytics,
             ai_analytics_enabled,
+            ai_confidence_analytics,
             ai_analytics_action
         );
         $each!(
-            ai_confidence_malicious,
+            Malicious,
             ai_malicious_enabled,
+            ai_confidence_malicious,
             ai_malicious_action
         );
-        $each!(ai_confidence_fraud, ai_fraud_enabled, ai_fraud_action);
         $each!(
-            ai_confidence_cryptomining,
+            Fraud,
+            ai_fraud_enabled,
+            ai_confidence_fraud,
+            ai_fraud_action
+        );
+        $each!(
+            Cryptomining,
             ai_cryptomining_enabled,
+            ai_confidence_cryptomining,
             ai_cryptomining_action
         );
-        $each!(ai_confidence_tunnel, ai_tunnel_enabled, ai_tunnel_action);
+        $each!(
+            Tunnel,
+            ai_tunnel_enabled,
+            ai_confidence_tunnel,
+            ai_tunnel_action
+        );
     };
 }
 
-pub(crate) fn settings_to_proto(settings: DaemonSetting) -> SettingsResponse {
+/// `settings` as sent to a client, with when a hosts blocklist was last downloaded.
+pub(crate) fn settings_to_proto(
+    settings: DaemonSetting,
+    hosts_blocklist_synced: Option<OffsetDateTime>,
+) -> SettingsResponse {
     // Secrets are write-only over IPC: the response says whether one is
     // stored and leaves its value empty.
     let mut response = SettingsResponse {
         siem_auth_token_set: !settings.siem_auth_token.is_empty(),
         ai_api_key_set: !settings.ai_api_key.expose_secret().is_empty(),
         ai_decision_mode: settings.ai_decision_mode,
-        hosts_blocklist_last_updated: format_timestamp_rfc3339(
-            settings.hosts_blocklist_last_updated,
-        ),
+        hosts_blocklist_last_updated: hosts_blocklist_synced
+            .map(format_timestamp_rfc3339)
+            .unwrap_or_default(),
         geo_ip_enabled: settings.geoip_enabled,
         dns_new_domain_max_age_days: settings.dns_new_domain_max_age_days,
         update_channel: settings.update_channel,
         update_check_interval_hours: settings.update_check_interval_hours,
         windivert_enabled: settings.windivert_enabled,
         windivert_supported: antiwire_dns::windivert_supported(),
-        oui_database_last_updated: format_timestamp_rfc3339(settings.oui_database_last_updated),
-        geoip_database_last_updated: format_timestamp_rfc3339(settings.geoip_database_last_updated),
         ..SettingsResponse::default()
     };
     copy_shared_settings!(settings => response, counts through i32_to_u32);
     macro_rules! category_to_proto {
-        ($confidence:ident, $enabled:ident, $action:ident) => {
-            response.$confidence = i32_to_u32(settings.$confidence);
-            response.$enabled = settings.$enabled;
-            response.$action = settings.$action;
+        ($category:ident, $enabled:ident, $confidence:ident, $action:ident) => {
+            let setting = settings.ai_categories[AiCategory::$category];
+            response.$enabled = setting.enabled;
+            response.$confidence = setting.confidence.percent();
+            response.$action = setting.action.as_str().to_owned();
         };
     }
     for_each_ai_category!(category_to_proto);
@@ -123,17 +143,11 @@ pub(super) fn merged_secret(value: String, clear: bool) -> Option<String> {
     }
 }
 
-/// Applies a client settings update on top of the row already in the store.
+/// Applies a client settings update on top of the saved settings.
 ///
-/// Merging rather than building a fresh [`DaemonSetting`] is load-bearing. Several
-/// columns are daemon-owned and have no field in `SettingsRequest`, so constructing a
-/// default and letting `update_settings` write all 45 columns silently resets them:
-///
-/// - `geoip_database_last_updated` / `oui_database_last_updated` gate the download
-///   schedulers, so resetting them re-downloads multi-megabyte databases.
-/// - `network_mapping_baseline_established` gates duplicate new-device alerts.
-///
-/// Anything the request cannot express is carried over from `previous` untouched.
+/// An older client leaves out what it does not know of, and a secret it was
+/// never sent. Either keeps its saved value, where a [`DaemonSetting`] built
+/// from the request alone would set it to a default.
 pub(crate) fn settings_merge_request(
     previous: &DaemonSetting,
     request: SettingsRequest,
@@ -148,17 +162,18 @@ pub(crate) fn settings_merge_request(
         "proactive" | "retroactive"
     );
     macro_rules! merge_category {
-        ($confidence:ident, $enabled:ident, $action:ident) => {
+        ($category:ident, $enabled:ident, $confidence:ident, $action:ident) => {
+            let setting = &mut settings.ai_categories[AiCategory::$category];
             if current_client {
-                settings.$confidence = clamp_confidence(u32_to_i32(request.$confidence));
+                setting.confidence = AiConfidence::from_percent(request.$confidence);
             }
             // A recognized action is the signal that the client owns this
             // category's controls. A legacy or partial client sends an empty
             // one, so an old save cannot disable a category it does not
             // know about or wipe its action.
-            if matches!(request.$action.as_str(), "block" | "record") {
-                settings.$enabled = request.$enabled;
-                settings.$action = request.$action;
+            if let Some(action) = AiAction::from_name(&request.$action) {
+                setting.enabled = request.$enabled;
+                setting.action = action;
             }
         };
     }
@@ -176,13 +191,6 @@ pub(crate) fn settings_merge_request(
     if !request.update_channel.trim().is_empty() {
         settings.update_channel = antiwire_store::normalize_update_channel(&request.update_channel);
     }
-    // This column has a proto field but is written by the sync path, not the user. An
-    // empty string means "not supplied" rather than "reset to the epoch" — parsing it
-    // as a timestamp would date the lists to year 1 and force a full re-sync.
-    if !request.hosts_blocklist_last_updated.trim().is_empty() {
-        settings.hosts_blocklist_last_updated =
-            parse_timestamp_or_epoch(&request.hosts_blocklist_last_updated);
-    }
     // A build that cannot use the driver never saves it as allowed, whatever a client
     // sends: the settings would then ask for a redirect that cannot be made.
     settings.windivert_enabled = request.windivert_enabled && antiwire_dns::windivert_supported();
@@ -197,11 +205,5 @@ pub(crate) fn settings_merge_request(
         settings.update_check_interval_hours = request.update_check_interval_hours;
     }
     copy_shared_settings!(request => settings, counts through u32_to_i32);
-    // Keep legacy diagnostic transport in sync with sink flags.
-    if settings.siem_syslog_enabled && !settings.siem_file_enabled {
-        "syslog".clone_into(&mut settings.wazuh_transport);
-    } else if settings.siem_file_enabled {
-        "file".clone_into(&mut settings.wazuh_transport);
-    }
     settings
 }

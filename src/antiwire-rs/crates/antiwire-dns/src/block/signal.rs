@@ -7,18 +7,19 @@ use std::time::Instant;
 use antiwire_policy::RecentLru;
 use antiwire_tuning::{BLOCK_SIGNAL_THROTTLE, DNS_BLOCK_SIGNAL_QUEUE_CAPACITY};
 use hickory_proto::rr::RecordType;
-use netmetrics_core::Timestamp;
+use netmetrics::{OwnerLookup, Ownership, TableUse, Timestamp};
 use parking_lot::Mutex;
 use tracing::{info, warn};
 
 use super::response::BlockResponseMode;
 use super::sink::DnsBlockSink;
 use crate::bounded_worker::BoundedWorker;
-use crate::port_mapper::{Ownership, PendingOwner, Purpose, QueryClient};
+use crate::port_mapper::QueryClient;
 
 struct BlockSignalEvent {
     domain: String,
-    owner: PendingOwner,
+    /// `None` when nothing is known of the client.
+    owner: Option<OwnerLookup>,
     blocked_at: Timestamp,
     blocklist_names: Vec<String>,
 }
@@ -113,15 +114,11 @@ impl BlockSignalLogger {
         let Some(worker) = &self.worker else {
             return;
         };
-        // Without recorded owners, resolve while the client is still waiting
-        // for this response. The socket is gone once the block answer is
-        // delivered, and a lookup on the worker then records Unknown (No Owner).
-        // A lookup that has to scan the socket table still runs before the
-        // answer goes out, but off the UDP receive loop (see
-        // `port_mapper::Scans`).
-        let owner = client.map_or(PendingOwner::Resolved(Ownership::NotFound), |client| {
-            PendingOwner::of(client, Purpose::BlockedQuery)
-        });
+        // Begun while the client still waits for this response: its socket may
+        // be gone once it has it. The owner is what the user reads in this
+        // query's row, and the client loses nothing when a refusal comes late,
+        // so it is worth a read of the socket tables on any platform.
+        let owner = client.map(|client| client.owner(TableUse::Everywhere));
         let event = BlockSignalEvent {
             domain: domain.to_owned(),
             owner,
@@ -152,7 +149,7 @@ impl BlockSignalLogger {
 fn record_blocked_query(sink: &dyn DnsBlockSink, event: BlockSignalEvent) {
     sink.record_blocked_query(
         &event.domain,
-        event.owner.resolve(Purpose::BlockedQuery),
+        event.owner.map_or(Ownership::NotFound, OwnerLookup::finish),
         &event.blocklist_names,
         event.blocked_at,
     );
@@ -161,7 +158,6 @@ fn record_blocked_query(sink: &dyn DnsBlockSink, event: BlockSignalEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query_context::{DnsQueryContext, Transport};
 
     fn settle(logger: &BlockSignalLogger) {
         logger
@@ -173,14 +169,14 @@ mod tests {
 
     #[derive(Default)]
     struct OwnershipSink {
-        ownership: Mutex<Option<crate::port_mapper::Ownership>>,
+        ownership: Mutex<Option<Ownership>>,
     }
 
     impl DnsBlockSink for OwnershipSink {
         fn record_blocked_query(
             &self,
             _domain: &str,
-            ownership: crate::port_mapper::Ownership,
+            ownership: Ownership,
             _blocklist_names: &[String],
             _blocked_at: Timestamp,
         ) {
@@ -193,28 +189,11 @@ mod tests {
         recorded: AtomicU64,
     }
 
-    #[test]
-    fn worker_keeps_the_owner_captured_before_the_socket_closes() {
-        let sink = OwnershipSink::default();
-        record_blocked_query(
-            &sink,
-            BlockSignalEvent {
-                domain: "blocked.example".to_owned(),
-                owner: PendingOwner::Resolved(Ownership::Resolved(4242)),
-                blocked_at: Timestamp::now(),
-                blocklist_names: Vec::new(),
-            },
-        );
-
-        assert_eq!(*sink.ownership.lock(), Some(Ownership::Resolved(4242)));
-    }
-
     /// The regression this guards, off Windows: the lookup was compiled only there, and
     /// everywhere else answered that the socket had no owner without looking.
     #[test]
     fn signal_block_records_the_sender_even_after_its_socket_closes() {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
-        let addr = socket.local_addr().expect("local addr");
+        let (socket, context) = crate::port_mapper::tests::waiting_client();
         let sink = Arc::new(OwnershipSink::default());
         let logger = BlockSignalLogger::new(Some(Arc::clone(&sink) as Arc<dyn DnsBlockSink>));
 
@@ -223,13 +202,7 @@ mod tests {
             RecordType::A,
             Some("blocklist"),
             BlockResponseMode::NxDomain,
-            Some(QueryClient::scanned_here(&DnsQueryContext {
-                tcp: None,
-                client_addr: addr.ip(),
-                client_port: addr.port(),
-                transport: Transport::Udp,
-                received_at: Instant::now(),
-            })),
+            Some(QueryClient::scanned_here(&context)),
             Vec::new,
         );
         drop(socket);
@@ -248,7 +221,7 @@ mod tests {
         fn record_blocked_query(
             &self,
             _domain: &str,
-            _ownership: netmetrics::Ownership,
+            _ownership: Ownership,
             _blocklist_names: &[String],
             _blocked_at: Timestamp,
         ) {

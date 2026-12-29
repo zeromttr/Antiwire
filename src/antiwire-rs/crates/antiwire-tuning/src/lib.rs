@@ -33,23 +33,17 @@ impl Backoff {
 }
 
 // ---- ProcessResolver ----
-/// PIDs whose processes are remembered, for naming evidence that carries only a
-/// PID as of the moment it was seen.
-pub const PROCESS_TABLE_CAP: usize = 65_536;
 /// How long a service or DLL host's label is kept before it is asked for again.
 pub const HOST_LABEL_CACHE_TTL_MS: u64 = 60 * 60_000;
-/// Host processes whose label is kept. Kept well above the active flow hard
-/// cap (`FLOW_ACTIVE_FLOWS_HARD_CAP`) so a busy host does not evict live
-/// flows' labels and ask the service database again for each.
+/// Host processes whose label is kept, as many as the flows netmet has open at
+/// most, so a busy host does not evict live flows' labels and ask the service
+/// database again for each.
 pub const HOST_LABEL_CACHE_CAP: u64 = 65_536;
 
 // ---- FlowTracker ----
 pub const FLOW_EVENT_QUEUE_CAPACITY: usize = 8192;
-pub const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-pub const FLOW_ACTIVE_FLOWS_HARD_CAP: usize = 32_768;
-/// Flows evicted from tracking while the collector still has them open, whose owners are
-/// kept in case they carry bytes again. With the tracked ones, as many as it tracks.
-pub const FLOW_EVICTED_OWNERS_CAP: usize = 32_768;
+/// Events the collector may be ahead of the tracker by before it waits.
+pub const FLOW_FORWARD_QUEUE_CAPACITY: usize = 65_536;
 /// Cadence for persisting what is new about active flows to SQLite: rows, names, owners,
 /// and the bytes of a flow whose bytes were last written at least a
 /// `FLOW_BYTE_SAVE_INTERVAL` ago. 100 ms matches the write coalescing window below.
@@ -59,36 +53,35 @@ pub const FLOW_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// daemon that is killed loses, so it trades write rate for latency. One second matches
 /// how often the records page reads them.
 pub const FLOW_BYTE_SAVE_INTERVAL: Duration = Duration::from_secs(1);
-pub const FLOW_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the tracker's counters are logged and the collector's event lag is checked.
+pub const FLOW_TELEMETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Least time between two info lines on how flows were attributed.
 pub const FLOW_ATTRIBUTION_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// How late the collector's source may deliver its events before the dashboard says so.
 /// Flows that arrive after their process stopped are named for it only while the
 /// collector still remembers the process, and their rows show times that have passed.
 pub const FLOW_EVENT_LAG_REPORT: Duration = Duration::from_secs(10);
-pub const FLOW_WRITE_BATCH_SIZE: i32 = 250;
+/// Rows changed that are written without waiting for more to join them.
+pub const FLOW_WRITE_BATCH_SIZE: usize = 250;
+/// How long a changed row waits for others to share its transaction.
 pub const FLOW_WRITE_COALESCE_WINDOW: Duration = Duration::from_millis(100);
-/// Consecutive store-flush failures tolerated before the collector is reported
-/// degraded to the UI. A single failure is usually a transient busy database.
+/// Failed writes in a row tolerated before the collector is reported degraded to the UI.
+/// A single failure is usually a transient busy database.
 pub const FLOW_FLUSH_FAILURES_BEFORE_DEGRADED: u32 = 3;
-/// Rejections in a row one flush sits through while it writes a failing
-/// queue an entry at a time. That many entries side by side can be at
-/// fault and still be told from an outage; a flush retries every
-/// `FLOW_FLUSH_INTERVAL`, so an outage costs this many failed writes each.
+/// Rejections in a row one pass over the waiting rows sits through. That many rows side by
+/// side can be at fault and still be told from an outage, which costs this many failed
+/// writes each pass.
 pub const FLOW_ISOLATION_MAX_REJECTIONS: usize = 128;
-/// How long one flush spends on those rejections. An entry at fault is
+/// How long one pass spends on those rejections. A row at fault is
 /// rejected at once. A busy database or a failing disk takes seconds to
 /// say no, and sitting through `FLOW_ISOLATION_MAX_REJECTIONS` of those
 /// would hold every other write up for minutes.
 pub const FLOW_ISOLATION_BUDGET: Duration = Duration::from_millis(250);
-/// Ceiling on connection logs held in memory while the store is unwritable.
+/// Ceiling on the rows whose changes are held in memory while the store is unwritable.
 ///
-/// A failing flush keeps its batch for the next attempt, so the backlog only
-/// grows. Shedding the newest records beats exhausting memory on a machine whose
-/// disk is already in trouble.
+/// Changes to a row already waiting join it, so only new rows add to these. Shedding the
+/// newest beats exhausting memory on a machine whose disk is already in trouble.
 pub const FLOW_PENDING_WRITE_HARD_CAP: usize = 50_000;
-/// Ceiling on queued re-attributions held in memory, for the same reason.
-pub const FLOW_PENDING_ATTRIBUTION_HARD_CAP: i32 = 10_000;
 /// How long before the tracker hears of a flow its open event's own time is believed.
 /// Open events reach it within seconds: ETW sessions flush every second and the
 /// collector holds a new flow for 300 ms at most. A time older than this is a clock

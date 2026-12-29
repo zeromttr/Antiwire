@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use antiwire_events::{Alert, AlertKind, Severity};
-use antiwire_policy::{CountrySnapshot, EnforcementOp, RuleSnapshot, TargetType};
+use antiwire_policy::UserRule;
 use ipnet::IpNet;
 
-use super::classify::snapshots;
-use super::error::Result;
+use super::classify::SavedRules;
+use super::error::{Result, RuleServiceError};
 use super::service::RuleService;
 
 const IPV4_WARNING: &str =
@@ -38,16 +38,18 @@ impl Health {
 const MAX_LOGGED_LOAD_FAILURES: usize = 20;
 
 impl RuleService {
-    /// Makes the saved rules the whole of what Antiwire enforces.
+    /// Makes the saved rules, and the `DoH` block if the settings ask for it, the
+    /// whole of what Antiwire enforces.
     ///
-    /// Run once at startup, before anything else installs rules: it clears
-    /// every rule Antiwire manages, including the `DoH` block and rules a
-    /// killed process left behind, then installs the saved ones. Nothing is
-    /// filtered between the clear and the install, which is acceptable only
+    /// Run once at startup: it clears every rule Antiwire manages, including
+    /// rules a killed process left behind, then installs the saved ones. Nothing
+    /// is filtered between the clear and the install, which is acceptable only
     /// because nothing was being filtered by this process before it.
     ///
     /// A rule the firewall rejects is logged and left out of the policy
-    /// engine too, so the engine never answers as if it were enforced.
+    /// engine too, so the engine never answers as if it were enforced. It and a
+    /// `DoH` block that failed are reported, and the periodic check tries them
+    /// again.
     ///
     /// Run again when the settings switch packet rules on or off
     /// (`DaemonSetting::uses_packet_rules`). While they are off the firewall is
@@ -59,9 +61,7 @@ impl RuleService {
     /// the native firewall.
     pub fn install_saved_rules(&self) -> Result<()> {
         let _guard = self.begin_change();
-        let rules = self.store.list_rules()?;
-        let networks = self.store.list_all_rule_cidrs()?;
-        let (simple, countries) = snapshots(&rules, &networks);
+        let saved = self.saved_rules()?;
         let settings = self.store.get_settings()?;
 
         if !settings.uses_packet_rules() {
@@ -71,12 +71,9 @@ impl RuleService {
             if self.enforce.is_enforcing()? {
                 self.enforce.stop()?;
             }
-            self.engine.write().replace_user_rules(
-                simple
-                    .into_iter()
-                    .filter(|rule| rule.target_type == TargetType::Dns),
-                std::iter::empty(),
-            );
+            self.engine
+                .write()
+                .replace_user_rules(saved.rules.into_iter().filter(UserRule::is_on_domain));
             *self.health.lock() = Health::default();
             return Ok(());
         }
@@ -101,39 +98,48 @@ impl RuleService {
         if !ipv6 {
             self.notice(Severity::Warning, "IPv4-only firewall", IPV4_WARNING);
         }
-        let mut rejected = self.apply_saved(&simple, &countries, None)?;
-        include_invalid(&mut rejected, &rules, &simple, &countries);
-        self.publish_rules(simple, countries, &rejected, ipv6);
+        let rejected = self.enforce_saved(&saved, |_| true)?;
+        self.publish_rules(saved.rules, &rejected, ipv6);
         self.health.lock().pending = rejected;
-        self.report_health(cleanup.map(|e| format!("Previous firewall rules may remain: {e}")));
+        let cleanup = cleanup.map(|e| format!("Previous firewall rules may remain: {e}"));
+        let doh = self
+            .set_doh_block(&settings)
+            .as_ref()
+            .err()
+            .map(doh_problem);
+        self.report_health(cleanup.into_iter().chain(doh));
         Ok(())
     }
 
-    fn apply_saved(
+    /// The rules as saved now.
+    pub(super) fn saved_rules(&self) -> Result<SavedRules> {
+        Ok(SavedRules::parse(
+            &self.store.list_rules()?,
+            &self.store.list_all_rule_cidrs()?,
+        ))
+    }
+
+    /// Sets the rules `wanted` picks in the firewall. Returns every saved rule that is not
+    /// in effect after it: those the firewall rejected and those that did not load.
+    fn enforce_saved(
         &self,
-        simple: &[RuleSnapshot],
-        countries: &[CountrySnapshot],
-        only: Option<&BTreeSet<i32>>,
+        saved: &SavedRules,
+        wanted: impl Fn(i32) -> bool,
     ) -> Result<BTreeSet<i32>> {
-        let wanted = |id| only.is_none_or(|ids| ids.contains(&id));
-        let ops = simple
+        let rules = saved
+            .rules
             .iter()
-            .filter(|r| wanted(r.id))
-            .filter_map(EnforcementOp::native_add)
-            .chain(
-                countries
-                    .iter()
-                    .filter(|r| wanted(r.id))
-                    .map(EnforcementOp::country_add),
-            )
+            .filter(|rule| !rule.is_on_domain() && wanted(rule.id()))
+            .cloned()
             .collect();
-        let failures = self.enforce.apply_many(ops)?;
-        for failure in failures.iter().take(MAX_LOGGED_LOAD_FAILURES) {
-            tracing::error!(rule_id=?failure.op.rule_id(),error=%failure.error,"saved firewall rule was not installed");
+        let rejected = self.enforce.set_rules(rules)?;
+        for rule in rejected.iter().take(MAX_LOGGED_LOAD_FAILURES) {
+            tracing::error!(rule_id = rule.id, error = %rule.error, "saved firewall rule was not installed");
         }
-        Ok(failures
+        Ok(rejected
             .into_iter()
-            .filter_map(|failure| failure.op.rule_id())
+            .map(|rule| rule.id)
+            .chain(saved.unloadable.iter().copied())
             .collect())
     }
 
@@ -143,30 +149,23 @@ impl RuleService {
         }
         let filtered = ipv4(&networks);
         if filtered.is_empty() {
-            return Err(super::error::RuleServiceError::invalid(
+            return Err(RuleServiceError::invalid(
                 "The active firewall only supports IPv4 networks",
             ));
         }
         Ok(filtered)
     }
 
-    fn publish_rules(
-        &self,
-        simple: Vec<RuleSnapshot>,
-        countries: Vec<CountrySnapshot>,
-        rejected: &BTreeSet<i32>,
-        ipv6: bool,
-    ) {
+    fn publish_rules(&self, rules: Vec<UserRule>, rejected: &BTreeSet<i32>, ipv6: bool) {
         self.engine.write().replace_user_rules(
-            simple.into_iter().filter(|r| !rejected.contains(&r.id)),
-            countries
+            rules
                 .into_iter()
-                .filter(|r| !rejected.contains(&r.id))
-                .map(|mut r| {
-                    if !ipv6 {
-                        r.networks = ipv4(&r.networks);
+                .filter(|rule| !rejected.contains(&rule.id()))
+                .map(|mut rule| {
+                    if !ipv6 && let UserRule::Country(country) = &mut rule {
+                        country.networks = ipv4(&country.networks);
                     }
-                    r
+                    rule
                 }),
         );
     }
@@ -178,12 +177,9 @@ impl RuleService {
     }
 
     pub(super) fn rebuild_engine_from_store(&self) -> Result<()> {
-        let (simple, countries) = snapshots(
-            &self.store.list_rules()?,
-            &self.store.list_all_rule_cidrs()?,
-        );
+        let saved = self.saved_rules()?;
         let pending = self.health.lock().pending.clone();
-        self.publish_rules(simple, countries, &pending, self.enforce.supports_ipv6()?);
+        self.publish_rules(saved.rules, &pending, self.enforce.supports_ipv6()?);
         Ok(())
     }
 
@@ -198,12 +194,12 @@ impl RuleService {
 
     pub(super) fn report_rollback_failure(&self, reload_required: bool) {
         self.health.lock().reload_required |= reload_required;
-        self.report_health(Some("A firewall change could not be fully undone.".into()));
+        self.report_health(["A firewall change could not be fully undone.".to_owned()]);
     }
 
-    fn report_health(&self, problem: Option<String>) {
+    fn report_health(&self, problems: impl IntoIterator<Item = String>) {
         let mut health = self.health.lock();
-        let mut issues: Vec<_> = problem.into_iter().collect();
+        let mut issues: Vec<_> = problems.into_iter().collect();
         if health.reload_required {
             issues.push(
                 "Saved rules may differ from the firewall. Restart the daemon to reload them."
@@ -238,15 +234,15 @@ impl RuleService {
         }
     }
 
-    /// Checks the native namespace and retries rejected rows from current storage.
-    pub(crate) fn check_enforcement(&self, doh_error: Option<String>) {
+    /// Checks the native namespace, and retries rejected rows from current storage and a
+    /// `DoH` block that failed.
+    pub(crate) fn check_enforcement(&self) {
         let _guard = self.begin_change();
-        let problem = self
-            .repair()
-            .err()
-            .map(|e| format!("Could not verify firewall enforcement: {e}"))
-            .or(doh_error);
-        self.report_health(problem);
+        let rules = self.repair().err();
+        let rules = rules.map(|e| format!("Could not verify firewall enforcement: {e}"));
+        // After the repair, which counts and reports a block that was missing.
+        let doh = self.restore_doh_block().as_ref().err().map(doh_problem);
+        self.report_health(rules.into_iter().chain(doh));
     }
 
     fn repair(&self) -> Result<()> {
@@ -268,13 +264,11 @@ impl RuleService {
         if pending.is_empty() {
             return Ok(());
         }
-        let rules = self.store.list_rules()?;
-        let (simple, countries) = snapshots(&rules, &self.store.list_all_rule_cidrs()?);
+        let saved = self.saved_rules()?;
         let ipv6 = self.enforce.supports_ipv6()?;
-        let mut rejected = self.apply_saved(&simple, &countries, Some(&pending))?;
-        include_invalid(&mut rejected, &rules, &simple, &countries);
+        let rejected = self.enforce_saved(&saved, |id| pending.contains(&id))?;
         if rejected != pending {
-            self.publish_rules(simple, countries, &rejected, ipv6);
+            self.publish_rules(saved.rules, &rejected, ipv6);
             self.health.lock().pending = rejected;
         }
         Ok(())
@@ -289,18 +283,6 @@ fn ipv4(networks: &[IpNet]) -> Arc<[IpNet]> {
         .collect()
 }
 
-fn include_invalid(
-    pending: &mut BTreeSet<i32>,
-    saved: &[antiwire_store::FirewallRule],
-    simple: &[RuleSnapshot],
-    countries: &[CountrySnapshot],
-) {
-    if saved.len() != simple.len() + countries.len() {
-        let valid: BTreeSet<_> = simple
-            .iter()
-            .map(|r| r.id)
-            .chain(countries.iter().map(|r| r.id))
-            .collect();
-        pending.extend(saved.iter().map(|r| r.id).filter(|id| !valid.contains(id)));
-    }
+fn doh_problem(error: &RuleServiceError) -> String {
+    format!("DNS-over-HTTPS enforcement failed: {error}")
 }

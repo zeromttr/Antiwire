@@ -7,23 +7,18 @@
 #[path = "../src/test_support/fixtures.rs"]
 mod test_support;
 use antiwire_events::TrafficStreamingHub;
-use antiwire_flow::{AppIdResolver, DnsQueryCorrelator, FlowProcessor, FlowTracker, NetmetBridge};
-use antiwire_store::NewConnectionLog;
-use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, UNOWNED_FLOW_WRITE_DELAY};
+use antiwire_flow::{AppIdResolver, FlowProcessor, FlowTracker, HistoryWriter, NetmetBridge};
+use antiwire_store::{ConnectionLog, ConnectionLogQuery};
+use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, MAX_LOG_PAGE_SIZE};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[test]
 #[ignore = "requires Windows sudo; starts a real kernel ETW session"]
 fn live_traffic_reaches_the_store_with_byte_deltas() {
-    let writes: Arc<Mutex<Vec<NewConnectionLog>>> = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&writes);
-
-    // A production processor (not the bare tracker) so the System-service
-    // attribution path runs exactly as the daemon runs it.
     let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(16);
-    let (processor, _) = test_support::build_processor(
+    let (processor, _, history) = test_support::build_processor(
         store.clone(),
         traffic_hub.clone(),
         antiwire_policy::RuleEngine::new(),
@@ -31,13 +26,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
     );
     let processor = Arc::new(processor);
 
-    let tracker = Arc::new(FlowTracker::with_processor(
-        move |logs: &[NewConnectionLog]| {
-            captured.lock().unwrap().extend_from_slice(logs);
-            Ok(())
-        },
-        Some(Arc::clone(&processor)),
-    ));
+    let tracker = Arc::new(FlowTracker::new(history, Arc::clone(&processor)));
 
     let mut bridge = NetmetBridge::new();
     let rx = bridge
@@ -62,23 +51,19 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
         let mut rx = rx;
         while let Some(event) = rx.recv().await {
             let name = match &event {
-                netmetrics_core::FlowEvent::Opened(..) => "opened",
-                netmetrics_core::FlowEvent::Closed(..) => "closed",
-                netmetrics_core::FlowEvent::Bytes(_, delta) => {
+                netmetrics::FlowEvent::Opened(..) => "opened",
+                netmetrics::FlowEvent::OwnerChanged(..) => "owner changed",
+                netmetrics::FlowEvent::Closed(..) => "closed",
+                netmetrics::FlowEvent::Bytes(_, delta) => {
                     let mut t = totals.lock().unwrap();
                     t.0 += delta.sent;
                     t.1 += delta.received;
                     "bytes"
                 }
-                netmetrics_core::FlowEvent::ProcessStopped { .. } => "process_stopped",
-                netmetrics_core::FlowEvent::DnsResolvedWithMetadata { .. } => "dns",
-                netmetrics_core::FlowEvent::ProcessStarted { .. }
-                | netmetrics_core::FlowEvent::DnsQuery(..) => {
-                    unreachable!("the bridge gives these to the processor")
-                }
-                netmetrics_core::FlowEvent::Degraded { .. } => "degraded",
-                netmetrics_core::FlowEvent::Restored { .. } => "restored",
-                netmetrics_core::FlowEvent::Finishing(_) => "finishing",
+                netmetrics::FlowEvent::DnsResolvedWithMetadata { .. } => "dns",
+                netmetrics::FlowEvent::Degraded { .. } => "degraded",
+                netmetrics::FlowEvent::Restored { .. } => "restored",
+                netmetrics::FlowEvent::Finishing(_) => "finishing",
             };
             *seen.lock().unwrap().entry(name).or_default() += 1;
             runner.handle_event(&event);
@@ -88,15 +73,17 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
     std::thread::sleep(Duration::from_secs(15));
 
     drain_bridge(&mut bridge, &runtime, handle);
-    // Include the collector's final window, including recently opened unknown
-    // flows whose normal attribution grace would otherwise defer the last write.
-    std::thread::sleep(UNOWNED_FLOW_WRITE_DELAY + Duration::from_millis(10));
+    // What the daemon does as it stops: the flows still open and those whose owner is
+    // still awaited are written too.
+    tracker.save_unsaved();
 
-    // Force the periodic active-flow persist rather than waiting on its timer.
-    tracker.flush_active_flows().expect("flush active flows");
-    tracker.flush().expect("flush");
-
-    let writes = writes.lock().unwrap();
+    let writes = store
+        .query_connection_logs(&ConnectionLogQuery {
+            limit: MAX_LOG_PAGE_SIZE.unsigned_abs(),
+            ..ConnectionLogQuery::default()
+        })
+        .expect("query logs")
+        .logs;
     let total_sent: i64 = writes.iter().map(|log| log.bytes_sent).sum();
     let total_received: i64 = writes.iter().map(|log| log.bytes_received).sum();
     let nonzero = writes
@@ -140,7 +127,7 @@ fn drain_bridge(
 }
 
 /// Prints the largest rows so a live run shows what actually carried bytes.
-fn print_top_rows(writes: &std::sync::MutexGuard<'_, Vec<NewConnectionLog>>) {
+fn print_top_rows(writes: &[ConnectionLog]) {
     for log in writes
         .iter()
         .filter(|l| l.bytes_sent > 0 || l.bytes_received > 0)
@@ -166,12 +153,9 @@ fn print_top_rows(writes: &std::sync::MutexGuard<'_, Vec<NewConnectionLog>>) {
     }
 }
 
-/// Groups captured rows by application so a live run shows which bucket —
+/// Groups the rows by application so a live run shows which bucket —
 /// `System` included — actually received the traffic.
-fn print_app_breakdown(
-    writes: &std::sync::MutexGuard<'_, Vec<NewConnectionLog>>,
-    store: &Arc<antiwire_store::Store>,
-) {
+fn print_app_breakdown(writes: &[ConnectionLog], store: &antiwire_store::Store) {
     let apps: std::collections::HashMap<i32, (String, String)> = store
         .list_applications()
         .map(|apps| {
@@ -182,7 +166,7 @@ fn print_app_breakdown(
         .unwrap_or_default();
     let mut by_app: std::collections::BTreeMap<i32, (u64, i64, i64)> =
         std::collections::BTreeMap::new();
-    for log in writes.iter() {
+    for log in writes {
         let entry = by_app.entry(log.app_id).or_insert((0, 0, 0));
         entry.0 += 1;
         entry.1 += log.bytes_sent;

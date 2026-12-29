@@ -12,14 +12,13 @@ use antiwire_downloader::gunzip_file;
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_geo::GeoIpLookup;
 use antiwire_platform::DataPaths;
-use antiwire_store::DaemonSetting;
+use antiwire_store::{DaemonSetting, SettingsFeed, SyncedData};
 use arc_swap::ArcSwap;
 use time::OffsetDateTime;
 use tracing::{info, warn};
 
 use crate::background::BackgroundTasks;
 use crate::context::ServiceContext;
-use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
 
 use source::{CITY_GZ_FILENAME, GeoSource};
@@ -71,14 +70,14 @@ impl GeoDatabaseService {
                 geo,
                 source,
                 syncs: SyncRunner::new(
+                    SyncedData::GeoIpDatabase,
                     FailurePolicy {
                         kind: AlertKind::GeoIpSyncFailed,
                         title: "GeoIP Database Update Failed",
                         summary: "Failed to update the GeoIP database",
                         backoff: antiwire_tuning::SYNC_BACKOFF,
                     },
-                    context.alerts.clone(),
-                    context.shutdown.clone(),
+                    context,
                 ),
                 tasks: BackgroundTasks::new(context.shutdown.clone()),
                 publish_gate: parking_lot::Mutex::new(()),
@@ -158,12 +157,13 @@ impl Inner {
         if self.syncs.deferred(now) {
             return;
         }
-        let path = self.city_database();
-        let loaded = self.geo.load().is_loaded();
-        let settings = self.settings.current();
-        let due = tokio::task::spawn_blocking(move || refresh_due(&path, loaded, &settings, now))
-            .await
-            .unwrap_or(false);
+        let inner = Arc::clone(&self);
+        let due = tokio::task::spawn_blocking(move || {
+            let loaded = inner.geo.load().is_loaded();
+            inner.refresh_due(loaded, now)
+        })
+        .await
+        .unwrap_or(false);
         if !due {
             return;
         }
@@ -236,11 +236,7 @@ impl Inner {
             info!("geoip disabled during download; keeping the file but not enriching");
         }
 
-        let settings = self.settings.clone();
-        tokio::task::spawn_blocking(move || settings.record_geoip_sync(OffsetDateTime::now_utc()))
-            .await
-            .map_err(|error| format!("settings save did not finish: {error}"))?
-            .map_err(|error| error.to_string())?;
+        self.syncs.record().await?;
         info!(%version, "installed the GeoLite2-City database");
         self.alerts.publish(Alert::new(
             AlertKind::GeoIpSync,
@@ -282,20 +278,21 @@ impl Inner {
         Ok(self.publish_if_enabled(geo))
     }
 
+    /// Whether the database needs downloading at `now`: it is missing, it is
+    /// on disk but not `loaded`, or it is past the refresh age. Blocking.
+    fn refresh_due(&self, loaded: bool, now: OffsetDateTime) -> bool {
+        if !self.city_database().is_file() || !loaded {
+            return true;
+        }
+        let refresh_age = time::Duration::seconds_f64(
+            antiwire_tuning::GEOIP_DATABASE_REFRESH_INTERVAL.as_secs_f64(),
+        );
+        self.syncs.is_stale(refresh_age, now)
+    }
+
     fn city_database(&self) -> PathBuf {
         self.data_paths.geoip_dir().join(CITY_MMDB_FILENAME)
     }
-}
-
-/// Whether the database at `path` needs downloading at `now`: it is missing,
-/// it is on disk but did not load, or it is past the refresh age. Blocking.
-fn refresh_due(path: &Path, loaded: bool, settings: &DaemonSetting, now: OffsetDateTime) -> bool {
-    if !path.is_file() || !loaded {
-        return true;
-    }
-    let refresh_interval =
-        time::Duration::seconds_f64(antiwire_tuning::GEOIP_DATABASE_REFRESH_INTERVAL.as_secs_f64());
-    now - settings.geoip_database_last_updated >= refresh_interval
 }
 
 fn remove_intermediate(path: &Path) {

@@ -1,9 +1,10 @@
 use super::attribution::closed_owner_kind;
 use super::*;
-use crate::test_support::owner;
+use crate::test_support::program;
 use crate::test_support::{allocations, processor, saved_fixture};
 use antiwire_events::TrafficStreamingHub;
-use netmetrics_core::Timestamp;
+use antiwire_policy::AppIdentity;
+use netmetrics::Timestamp;
 
 fn key(port: u16) -> FlowKey {
     FlowKey {
@@ -18,18 +19,8 @@ fn key(port: u16) -> FlowKey {
 
 fn metadata(pid: u32, path: &str, name: &str, start_ts: u64) -> FlowMeta {
     FlowMeta {
-        owner: owner(
-            pid,
-            Some(ProcessIdentity {
-                executable: path.to_owned(),
-                name: name.to_owned(),
-                start_ts,
-                replaced: false,
-                start_key: 0,
-            }),
-        ),
+        owner: program(pid, path, name, start_ts),
         opened: Timestamp::now(),
-        cookie: None,
     }
 }
 
@@ -38,7 +29,7 @@ fn byte_deltas_without_subscribers_allocate_no_identity_strings() {
     let f = saved_fixture();
     let traffic = TrafficStreamingHub::with_capacity(4);
     let p = processor(&f, traffic.clone());
-    let tracker = FlowTracker::with_processor(|_logs: &[NewConnectionLog]| Ok(()), Some(p));
+    let tracker = FlowTracker::new(|_logs: &[NewConnectionLog]| {}, p);
     let name = format!("{}.exe", "n".repeat(83));
     let path = format!(r"C:\AllocationValidation\{}\{name}", "p".repeat(257));
     let k = key(59101);
@@ -73,24 +64,16 @@ fn byte_deltas_without_subscribers_allocate_no_identity_strings() {
 
 #[test]
 fn a_closed_connection_is_counted_by_the_kind_of_owner_it_ended_with() {
-    let system_path = crate::system_services::SYSTEM_APP_PATH;
-    let system_name = crate::system_services::SYSTEM_APP_NAME;
-    for (path, name, kind) in [
-        (r"C:\Program Files\App\app.exe", "app.exe", 0),
-        (system_path, system_name, 1),
-        ("Path unavailable", "app.exe", 2),
-        ("", "", 3),
+    for (app, kind) in [
         (
-            "Unknown (No Owner)",
-            crate::process_resolver::UNKNOWN_APP_NAME,
-            3,
+            AppIdentity::program(r"C:\Program Files\App\app.exe", "app.exe"),
+            0,
         ),
-        (
-            "Unknown (Exited)",
-            crate::process_resolver::UNKNOWN_APP_NAME,
-            4,
-        ),
+        (AppIdentity::system(), 1),
+        (AppIdentity::name_only("app.exe"), 2),
+        (AppIdentity::no_owner(), 3),
+        (AppIdentity::unidentified(), 4),
     ] {
-        assert_eq!(closed_owner_kind(path, name), kind, "{path:?}");
+        assert_eq!(closed_owner_kind(app.kind), kind, "{app:?}");
     }
 }

@@ -794,6 +794,7 @@
   "records_lookup_failed": "Oppslaget ble ikke fullført: {message}",
   "records_lookup_invalid_domain": "Denne oppføringen inneholder ikke et domene som kan slås opp.",
   "records_lookup_not_public": "{domain} er ikke et offentlig domenenavn, så intet register har det.",
+  "records_domain_inferred": "{domain} (utledet)",
   "records_lookup_inferred": "Navnet ble utledet fra DNS-trafikk og ikke sett forespurt, så tilkoblingen kan ha gått til et annet nettsted.",
   "records_lookup_group_domain": "Domene",
   "records_lookup_group_dns": "DNS",
