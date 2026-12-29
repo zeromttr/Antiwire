@@ -25,6 +25,7 @@ use tracing::{error, info, warn};
 
 use antiwire_tuning::{DNS_MAX_TCP_CONNECTIONS, DNS_MAX_UDP_WORKERS};
 
+use crate::query_context::Transport;
 use crate::query_engine::QueryEngine;
 use crate::service::{Forward, Query, Resolve};
 use crate::tcp_server::serve_tcp;
@@ -118,19 +119,7 @@ struct BoundStack {
     tcp_addr: Option<SocketAddr>,
 }
 
-/// The transport a listener serves, and so the one a query arrived over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
-#[strum(serialize_all = "lowercase")]
-pub(crate) enum Transport {
-    Udp,
-    Tcp,
-}
-
 impl Transport {
-    pub(crate) fn as_str(self) -> &'static str {
-        self.into()
-    }
-
     fn bind(self, addr: SocketAddr) -> Result<BoundSocket> {
         match self {
             Self::Udp => bind_udp_socket_at(addr).map(BoundSocket::Udp),

@@ -27,9 +27,8 @@ use hickory_proto::serialize::binary::{BinEncodable, BinEncoder, EncodedSize};
 use tracing::warn;
 
 use crate::ai::{AiCoordinator, PostResponseWork};
-use crate::block::DnsQueryContext;
-use crate::listener::Transport;
 use crate::port_mapper::{HandedOffLookups, QueryClient, Scans};
+use crate::query_context::{DnsQueryContext, Transport};
 use crate::query_engine::QueryEngine;
 #[cfg(test)]
 use crate::query_engine::prepare_uncached_message;

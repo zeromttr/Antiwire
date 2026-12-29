@@ -14,8 +14,7 @@
 //! sent, so it stalls no other query: each caller says where a scan may run
 //! ([`Scans`]).
 
-use crate::block::DnsQueryContext;
-use crate::listener::Transport;
+use crate::query_context::{DnsQueryContext, Transport};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) use netmetrics::Ownership;
@@ -755,7 +754,7 @@ mod refine_tests {
             tcp: None,
             client_addr: local.ip(),
             client_port: local.port(),
-            transport: crate::listener::Transport::Udp,
+            transport: crate::query_context::Transport::Udp,
             received_at,
         }
     }
@@ -845,7 +844,7 @@ mod refine_tests {
             tcp: None,
             client_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             client_port: 50_000,
-            transport: crate::listener::Transport::Udp,
+            transport: crate::query_context::Transport::Udp,
             received_at,
         };
         let worker = crate::bounded_worker::BoundedWorker::for_closures(JOBS);
@@ -1002,7 +1001,7 @@ mod refine_tests {
                 tcp: None,
                 client_addr: local.ip(),
                 client_port: local.port(),
-                transport: crate::listener::Transport::Udp,
+                transport: crate::query_context::Transport::Udp,
                 received_at: std::time::Instant::now(),
             };
             let scans = shared_table_scans();

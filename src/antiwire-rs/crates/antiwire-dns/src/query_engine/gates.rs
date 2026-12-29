@@ -22,10 +22,10 @@ use super::miss::remaining_deadline;
 use super::request::PreparedQuery;
 use crate::ai::coordinator::ProactiveOutcome;
 use crate::ai::decision::AiEvaluation;
-use crate::block::DnsQueryContext;
 use crate::messages::build_servfail_response;
 use crate::new_domain::NewDomainVerdict;
 use crate::port_mapper::QueryClient;
+use crate::query_context::DnsQueryContext;
 
 /// The gate that blocked a query.
 pub(super) enum Blocked {

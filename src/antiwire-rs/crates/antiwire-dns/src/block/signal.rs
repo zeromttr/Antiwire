@@ -13,19 +13,7 @@ use tracing::{info, warn};
 use super::response::BlockResponseMode;
 use super::sink::DnsBlockSink;
 use crate::bounded_worker::BoundedWorker;
-use crate::listener::Transport;
 use crate::port_mapper::{Ownership, PendingOwner, Purpose, QueryClient};
-use std::net::IpAddr;
-
-/// Optional per-query client metadata for block attribution.
-#[derive(Debug, Clone)]
-pub(crate) struct DnsQueryContext {
-    pub(crate) tcp: Option<Arc<netmetrics::endpoint_owner::TcpConnection>>,
-    pub(crate) client_addr: IpAddr,
-    pub(crate) client_port: u16,
-    pub(crate) transport: Transport,
-    pub(crate) received_at: Instant,
-}
 
 struct BlockSignalEvent {
     domain: String,
@@ -173,6 +161,7 @@ fn record_blocked_query(sink: &dyn DnsBlockSink, event: BlockSignalEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query_context::{DnsQueryContext, Transport};
 
     fn settle(logger: &BlockSignalLogger) {
         logger
