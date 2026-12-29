@@ -282,6 +282,7 @@ fn response_round_trip_leaves_settings_unchanged() {
         windivert_enabled: antiwire_dns::windivert_supported(),
         dns_bypass_blocking_enabled: true,
         update_check_interval_hours: 12,
+        block_signer_change: true,
         ..DaemonSetting::default()
     };
     previous.ai_categories[AiCategory::Fraud].confidence = AiConfidence::from_percent(95);
@@ -347,6 +348,7 @@ fn response_round_trip_leaves_settings_unchanged() {
         notify_new_app: response.notify_new_app,
         notify_threat_detected: response.notify_threat_detected,
         notify_signer_change: Some(response.notify_signer_change),
+        block_signer_change: Some(response.block_signer_change),
         persist_rules_offline: response.persist_rules_offline,
         geo_ip_enabled: response.geo_ip_enabled,
         log_daemon_connections: response.log_daemon_connections,
@@ -372,6 +374,21 @@ fn response_round_trip_leaves_settings_unchanged() {
     let merged = settings_merge_request(&previous, request);
 
     assert_eq!(merged, previous);
+}
+
+/// A client from before these settings does not know that it leaves them out.
+#[test]
+fn what_an_older_client_does_not_send_is_left_as_it_is() {
+    for on in [false, true] {
+        let previous = DaemonSetting {
+            notify_signer_change: on,
+            block_signer_change: on,
+            ..DaemonSetting::default()
+        };
+        let merged = settings_merge_request(&previous, SettingsRequest::default());
+        assert_eq!(merged.notify_signer_change, on);
+        assert_eq!(merged.block_signer_change, on);
+    }
 }
 
 #[test]

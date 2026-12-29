@@ -45,7 +45,7 @@ pub use network_mapping::{
 };
 pub use rule_service::{
     CountryRuleSummary, CountrySelector, DomainBlock, HeldAllow, NewCountryBlock, NewRule,
-    RetargetOutcome, RuleListing, RuleSelector, RuleService, RuleServiceError,
+    ProgramBlockState, RetargetOutcome, RuleListing, RuleSelector, RuleService, RuleServiceError,
 };
 pub use settings_service::{SettingsError, SettingsService, SettingsServiceParts, SettingsUpdate};
 pub use signer_changes::{

@@ -114,6 +114,7 @@ pub(crate) fn settings_to_proto(
         windivert_enabled: settings.windivert_enabled,
         windivert_supported: antiwire_dns::windivert_supported(),
         notify_signer_change: settings.notify_signer_change,
+        block_signer_change: settings.block_signer_change,
         ..SettingsResponse::default()
     };
     copy_shared_settings!(settings => response, counts through i32_to_u32);
@@ -207,6 +208,9 @@ pub(crate) fn settings_merge_request(
     }
     if let Some(notify) = request.notify_signer_change {
         settings.notify_signer_change = notify;
+    }
+    if let Some(block) = request.block_signer_change {
+        settings.block_signer_change = block;
     }
     copy_shared_settings!(request => settings, counts through u32_to_i32);
     settings
