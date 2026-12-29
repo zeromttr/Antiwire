@@ -7,9 +7,7 @@ use netmetrics_core::Timestamp;
 
 /// Receives blocked-query notifications after policy evaluation.
 pub trait DnsBlockSink: Send + Sync {
-    /// Records a blocked query of `domain` made at `timestamp`, which is `at` on
-    /// the monotonic clock. The record is dated by the first, and who asked is
-    /// found by the second, which stays right when the system clock is set.
+    /// Records a query of `domain`, blocked at `blocked_at`.
     ///
     /// `ownership` is the owner of the client's socket. `blocklist_names` are
     /// the catalog ids that matched; empty for DNS rules and the fail-closed
@@ -19,8 +17,7 @@ pub trait DnsBlockSink: Send + Sync {
         domain: &str,
         ownership: Ownership,
         blocklist_names: &[String],
-        timestamp: time::OffsetDateTime,
-        at: Instant,
+        blocked_at: Timestamp,
     );
 
     /// Applies daemon settings that affect block recording side effects.
@@ -46,7 +43,7 @@ pub trait DnsHintSink: Send + Sync {
         query: &str,
         answers: &[std::net::IpAddr],
         ttl_ms: u64,
-        answered_at: Timestamp,
+        answered_at: Instant,
     );
 
     /// A block answer's sinkhole addresses, recorded so a later connection to

@@ -41,7 +41,6 @@ fn sourced(step: i64, mut event: BackendEvent) -> BackendEvent {
         BackendEvent::Opened { timestamp, .. } | BackendEvent::Bytes { timestamp, .. } => {
             set(timestamp);
         }
-        BackendEvent::DnsQuery(query) => set(&mut query.timestamp),
         BackendEvent::ProcessStarted { process, seen } => {
             set(seen);
             set_identity(step, &mut process.identity);
@@ -54,7 +53,8 @@ fn sourced(step: i64, mut event: BackendEvent) -> BackendEvent {
                 set_identity(step, identity);
             }
         }
-        BackendEvent::OwnerKeyed { .. }
+        BackendEvent::DnsQuery(_)
+        | BackendEvent::OwnerKeyed { .. }
         | BackendEvent::UdpBound { .. }
         | BackendEvent::UdpClosed(_)
         | BackendEvent::Closed { .. }
@@ -71,10 +71,7 @@ fn published(step: i64, mut event: FlowEvent) -> FlowEvent {
     let set = |time: &mut Timestamp| time.unix_ms = date(step, time.unix_ms);
     match &mut event {
         FlowEvent::Opened(_, meta) | FlowEvent::Closed(_, meta) => set_meta(step, meta),
-        FlowEvent::DnsQuery(query) => {
-            set(&mut query.timestamp);
-            set_owner(step, &mut query.requester);
-        }
+        FlowEvent::DnsQuery(query) => set_owner(step, &mut query.requester),
         FlowEvent::ProcessStarted { process, seen } => {
             set(seen);
             set_identity(step, &mut process.identity);

@@ -2,10 +2,10 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use antiwire_policy::PolicyEngine;
 use hickory_proto::op::Message;
-use netmetrics_core::Timestamp;
 
 use super::QueryEngine;
 use crate::DnsHintSink;
@@ -33,7 +33,7 @@ struct Hint {
     domain: String,
     addresses: Arc<[IpAddr]>,
     ttl_ms: u64,
-    answered_at: Timestamp,
+    answered_at: Instant,
 }
 
 impl HintJob {
@@ -101,7 +101,7 @@ where
         };
         // The client has the address from this moment and can connect at
         // once.
-        let answered_at = Timestamp::now();
+        let answered_at = Instant::now();
         // Finding its owner can take longer than that, so it is finished on
         // the attribution worker rather than holding up the answer. The
         // recorded owner can lag the query, a socket-table scan the reply

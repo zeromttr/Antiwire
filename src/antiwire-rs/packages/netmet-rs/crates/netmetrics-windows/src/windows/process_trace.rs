@@ -879,19 +879,15 @@ mod tests {
                     continue;
                 };
                 unseen -= 1;
-                let created = i64::try_from(created).expect("a FILETIME");
+                let created = filetime_to_unix_ms(created).expect("a time after 1970");
+                let dated = time.timestamp().unix_ms;
                 println!(
-                    "{:?} after the call began, {:?} before it returned, {} us after creation",
+                    "{:?} after the call began, {:?} before it returned, dated {dated}, created {created}",
                     time.at.saturating_duration_since(*before),
                     after.saturating_duration_since(time.at),
-                    (time.filetime - created) / 10
                 );
                 assert!(time.at + SLACK >= *before && time.at <= *after + SLACK);
-                assert!(
-                    time.timestamp().unix_ms.abs_diff(
-                        filetime_to_unix_ms(created.unsigned_abs()).expect("a time after 1970")
-                    ) <= 50
-                );
+                assert!(dated.abs_diff(created) <= 50);
             }
             trace.stop().expect("stop own trace");
         }

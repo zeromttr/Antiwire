@@ -1,4 +1,5 @@
 use super::*;
+use crate::filetime::{TICKS_PER_MS, system_filetime_at};
 use netmetrics_sys::BackendErrorKind;
 use std::collections::HashMap;
 
@@ -1012,8 +1013,8 @@ fn a_short_lived_socket_keeps_its_owner_however_the_system_clock_was_set() {
     let steps = [0, 390, 1_613, -400, -770, -1_946, 8 * HOUR, -8 * HOUR];
     for (port, set_by_ms) in (55_040..).zip(steps) {
         let clock = SessionClock::before_a_step(Duration::from_secs(10), set_by_ms);
-        let now = crate::filetime::filetime_now();
-        let stamped = |ms: i64| clock.event_time(now - (ms + set_by_ms) * 10_000);
+        let now = system_filetime_at(Instant::now());
+        let stamped = |ms: i64| clock.event_time(now - (ms + set_by_ms) * TICKS_PER_MS);
         let local = SocketAddr::new("192.0.2.1".parse().unwrap(), port);
         let bound = SocketOwner {
             endpoint: ENDPOINT,

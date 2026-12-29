@@ -139,7 +139,7 @@ fn decode_dns_events(
         .or_else(|_| parser.try_parse::<u32>("QueryBlob").map(u64::from))
         .ok();
 
-    let timestamp = clock.event_time(record.raw_timestamp()).timestamp();
+    let at = clock.event_time(record.raw_timestamp()).at;
 
     let correlation = DnsCorrelationId {
         activity_id,
@@ -150,7 +150,7 @@ fn decode_dns_events(
             name,
             caller,
             correlation,
-            timestamp,
+            at,
         }));
         return Ok(());
     };
@@ -158,7 +158,7 @@ fn decode_dns_events(
         name: name.clone(),
         caller,
         correlation,
-        timestamp,
+        at,
     }));
 
     let (answers, ttl_ms) = match kind {
@@ -187,7 +187,7 @@ fn decode_dns_events(
         correlation,
         answers,
         ttl_ms,
-        timestamp,
+        at,
     };
     if let Some(resolution) = recovery.observe(&observation) {
         sink.emit(BackendEvent::DnsResolved {
@@ -195,7 +195,7 @@ fn decode_dns_events(
             query: resolution.query,
             answers: resolution.answers,
             ttl_ms: resolution.ttl_ms,
-            timestamp: resolution.observed_at,
+            at: resolution.observed_at,
         });
     }
     Ok(())

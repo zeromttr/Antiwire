@@ -351,7 +351,7 @@ pub(super) struct TcpipOwners {
     /// The ports whose datagrams' socket had no recorded bind, each until [`MISSED_BIND`]
     /// after the flush that asked for it, or a bind on it. By port alone, since a bind on a
     /// wildcard address answers for every address.
-    missed_binds: Mutex<ExpiringMap<u16, (), Instant>>,
+    missed_binds: Mutex<ExpiringMap<u16, ()>>,
     /// Where the flushes asked for are counted: [`ATTRIBUTION`], or a test's own.
     counters: &'static AttributionCounters,
 }
@@ -415,7 +415,7 @@ impl TcpipOwners {
     }
 
     /// The missed binds, whatever a panic holding them left.
-    fn missed_binds(&self) -> MutexGuard<'_, ExpiringMap<u16, (), Instant>> {
+    fn missed_binds(&self) -> MutexGuard<'_, ExpiringMap<u16, ()>> {
         self.missed_binds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

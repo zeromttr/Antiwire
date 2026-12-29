@@ -29,11 +29,11 @@ pub enum DnsHintAt<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NearestHint {
     /// The name must have been recorded no longer than this before the window
-    /// starts, in milliseconds.
-    pub within_ms: u64,
+    /// starts.
+    pub within: Duration,
     /// And at least this much later than every other name valid in the
-    /// window, in milliseconds.
-    pub lead_ms: u64,
+    /// window.
+    pub lead: Duration,
 }
 
 /// Capacity-bounded, TTL-aware DNS attribution cache.
@@ -94,7 +94,7 @@ impl DnsEntry {
 
 impl DnsHintMap {
     /// Creates a DNS hint cache limited to `max_entries` PID/address pairs
-    /// that keeps each hint for `retention_ms` after it expires.
+    /// that keeps each hint for `retention` after it expires.
     ///
     /// A process goes on using an address after the answer that gave it has
     /// expired, from its own cache, so an expired hint is still evidence of
@@ -103,14 +103,14 @@ impl DnsHintMap {
     /// # Panics
     ///
     /// Panics when `max_entries` is zero.
-    pub fn with_retention(max_entries: usize, retention_ms: u64) -> Self {
+    pub fn with_retention(max_entries: usize, retention: Duration) -> Self {
         assert!(max_entries > 0, "DNS hint capacity must be non-zero");
         Self {
             entries: HashMap::with_capacity(max_entries.min(1024)),
             expirations: BTreeSet::new(),
             generation: 0,
             max_entries,
-            retention: Duration::from_millis(retention_ms),
+            retention,
         }
     }
 
@@ -259,10 +259,9 @@ impl DnsHintMap {
             return None;
         }
         let nearest = live().max_by_key(|entry| entry.recorded_at)?;
-        let recent = nearest.recorded_at + Duration::from_millis(rule.within_ms) >= from;
+        let recent = nearest.recorded_at + rule.within >= from;
         let leads = live().all(|entry| {
-            std::ptr::eq(entry, nearest)
-                || entry.recorded_at + Duration::from_millis(rule.lead_ms) <= nearest.recorded_at
+            std::ptr::eq(entry, nearest) || entry.recorded_at + rule.lead <= nearest.recorded_at
         });
         nearest.domain.as_deref().filter(|_| recent && leads)
     }
@@ -362,8 +361,14 @@ mod tests {
 
     /// A map that drops a hint the moment it expires.
     fn without_retention(max_entries: usize) -> DnsHintMap {
-        DnsHintMap::with_retention(max_entries, 0)
+        DnsHintMap::with_retention(max_entries, Duration::ZERO)
     }
+
+    /// Asked for within two seconds before, and 750 ms after any other.
+    const NEAREST: NearestHint = NearestHint {
+        within: Duration::from_secs(2),
+        lead: Duration::from_millis(750),
+    };
 
     /// What `pid` had for `ip` at the instant `now`, whenever its process started.
     fn name_now(hints: &DnsHintMap, pid: u32, ip: IpAddr, now: u64) -> DnsHintAt<'_> {
@@ -383,7 +388,7 @@ mod tests {
     #[test]
     fn an_expired_hint_is_kept_for_the_retention() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::with_retention(4, 1_000);
+        let mut hints = DnsHintMap::with_retention(4, Duration::from_secs(1));
         hints.insert(9, "cached.test", [ip], at(100), 50);
 
         assert_eq!(hints.sweep(at(1_150)), 0, "still inside the retention");
@@ -421,7 +426,7 @@ mod tests {
     #[test]
     fn names_valid_in_the_window_decide_before_retained_ones() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::with_retention(4, 10_000);
+        let mut hints = DnsHintMap::with_retention(4, Duration::from_secs(10));
         hints.insert(9, "old.test", [ip], at(0), 100);
         hints.insert(9, "current.test", [ip], at(500), 100);
 
@@ -454,7 +459,7 @@ mod tests {
     #[test]
     fn hints_from_before_the_process_started_do_not_answer() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::with_retention(4, 10_000);
+        let mut hints = DnsHintMap::with_retention(4, Duration::from_secs(10));
         hints.insert(9, "earlier-process.test", [ip], at(100), 50);
 
         assert_eq!(
@@ -479,7 +484,7 @@ mod tests {
     #[test]
     fn a_name_the_cap_discarded_keeps_name_at_from_answering() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::with_retention(1, 100_000);
+        let mut hints = DnsHintMap::with_retention(1, Duration::from_secs(100));
         hints.insert(9, "discarded.test", [ip], at(0), 1_000);
         for index in 0..10 {
             hints.insert(9, &format!("short-{index}.test"), [ip], at(1), 10);
@@ -499,11 +504,7 @@ mod tests {
     #[test]
     fn the_name_asked_for_just_before_the_window_is_the_nearest() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let rule = NearestHint {
-            within_ms: 2_000,
-            lead_ms: 750,
-        };
-        let mut hints = DnsHintMap::with_retention(4, 10_000);
+        let mut hints = DnsHintMap::with_retention(4, Duration::from_secs(10));
         hints.insert(9, "earlier.test", [ip], at(1_000), 60_000);
         hints.insert(9, "just-asked.test", [ip], at(9_900), 60_000);
 
@@ -512,22 +513,22 @@ mod tests {
             DnsHintAt::Ambiguous
         );
         assert_eq!(
-            hints.nearest_at(9, ip, at(10_000), at(10_250), None, rule),
+            hints.nearest_at(9, ip, at(10_000), at(10_250), None, NEAREST),
             Some("just-asked.test")
         );
         assert_eq!(
-            hints.nearest_at(9, ip, at(20_000), at(20_250), None, rule),
+            hints.nearest_at(9, ip, at(20_000), at(20_250), None, NEAREST),
             None,
             "asked ten seconds before: the process may be reusing either name"
         );
         hints.insert(9, "asked-alongside.test", [ip], at(9_950), 60_000);
         assert_eq!(
-            hints.nearest_at(9, ip, at(10_000), at(10_250), None, rule),
+            hints.nearest_at(9, ip, at(10_000), at(10_250), None, NEAREST),
             None,
             "two names asked for together cannot be told apart"
         );
         assert_eq!(
-            hints.nearest_at(8, ip, at(10_000), at(10_250), None, rule),
+            hints.nearest_at(8, ip, at(10_000), at(10_250), None, NEAREST),
             None
         );
     }
@@ -535,21 +536,17 @@ mod tests {
     #[test]
     fn the_nearest_name_ignores_hints_outside_the_window_and_before_the_process() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let rule = NearestHint {
-            within_ms: 2_000,
-            lead_ms: 750,
-        };
-        let mut hints = DnsHintMap::with_retention(4, 100_000);
+        let mut hints = DnsHintMap::with_retention(4, Duration::from_secs(100));
         hints.insert(9, "expired.test", [ip], at(9_000), 100);
         hints.insert(9, "valid.test", [ip], at(8_000), 60_000);
         hints.insert(9, "asked-later.test", [ip], at(30_000), 60_000);
         assert_eq!(
-            hints.nearest_at(9, ip, at(10_000), at(10_250), None, rule),
+            hints.nearest_at(9, ip, at(10_000), at(10_250), None, NEAREST),
             Some("valid.test"),
             "an expired name and one asked for afterwards do not compete"
         );
         assert_eq!(
-            hints.nearest_at(9, ip, at(10_000), at(10_250), Some(at(8_500)), rule),
+            hints.nearest_at(9, ip, at(10_000), at(10_250), Some(at(8_500)), NEAREST),
             None,
             "the only valid name was an earlier process's"
         );
@@ -558,18 +555,14 @@ mod tests {
     #[test]
     fn a_name_the_cap_discarded_leaves_no_nearest_name() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let rule = NearestHint {
-            within_ms: 2_000,
-            lead_ms: 750,
-        };
-        let mut hints = DnsHintMap::with_retention(1, 100_000);
+        let mut hints = DnsHintMap::with_retention(1, Duration::from_secs(100));
         hints.insert(9, "discarded.test", [ip], at(0), 60_000);
         for index in 0..9 {
             hints.insert(9, &format!("short-{index}.test"), [ip], at(1), 10);
         }
         hints.insert(9, "just-asked.test", [ip], at(9_900), 60_000);
         assert_eq!(
-            hints.nearest_at(9, ip, at(10_000), at(10_250), None, rule),
+            hints.nearest_at(9, ip, at(10_000), at(10_250), None, NEAREST),
             None
         );
     }
@@ -800,7 +793,7 @@ mod tests {
     #[test]
     fn a_name_the_cap_discarded_competes_whenever_it_was_recorded() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 14));
-        let mut hints = DnsHintMap::with_retention(1, 100_000);
+        let mut hints = DnsHintMap::with_retention(1, Duration::from_secs(100));
         for index in 0..11 {
             hints.insert(9, &format!("{index}.test"), [ip], at(100), 10_000);
         }

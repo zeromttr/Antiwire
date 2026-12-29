@@ -220,7 +220,7 @@ pub enum BackendEvent {
         /// Cache lifetime. Zero asks the collector to apply its configured default.
         ttl_ms: u64,
         /// When the answer was observed.
-        timestamp: Timestamp,
+        at: Instant,
     },
     /// Backend-specific degradation that does not stop the stream.
     Degraded(DegradeReason),

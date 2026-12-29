@@ -188,7 +188,7 @@ impl DnsQueryCorrelator {
             resolver_pid: event.caller.resolver_pid,
             activity_id: event.correlation.activity_id,
             query_blob: event.correlation.query_blob,
-            at: event.timestamp.at,
+            at: event.at,
         };
 
         let mut lock = self.entries.lock();
@@ -438,8 +438,8 @@ fn normalize_domain(domain: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_support::query_event;
-    use netmetrics_core::test_support::moment;
-    use netmetrics_core::{DnsCorrelationId, Timestamp};
+    use netmetrics_core::DnsCorrelationId;
+    use netmetrics_core::test_support::at;
 
     #[test]
     fn single_query_correlates_to_requesting_pid() {
@@ -452,11 +452,11 @@ mod tests {
             Some(4242),
             Some(1000),
             DnsCorrelationId::default(),
-            moment(now_ms),
+            at(now_ms),
         ));
 
         // Query arrives from socket owned by Dnscache (pid 1000)
-        let result = correlator.correlate("malicious.example.com.", 1000, moment(now_ms).at);
+        let result = correlator.correlate("malicious.example.com.", 1000, at(now_ms));
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, Some(1000));
@@ -475,7 +475,7 @@ mod tests {
             Some(4242),
             Some(1000),
             DnsCorrelationId::default(),
-            moment(now_ms),
+            at(now_ms),
         ));
 
         // Query 2: from PID 9999 via resolver PID 2000
@@ -485,11 +485,11 @@ mod tests {
             Some(9999),
             Some(2000),
             DnsCorrelationId::default(),
-            moment(now_ms),
+            at(now_ms),
         ));
 
         // Correlate with socket owner 1000
-        let result = correlator.correlate("example.com", 1000, moment(now_ms).at);
+        let result = correlator.correlate("example.com", 1000, at(now_ms));
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, Some(1000));
@@ -507,10 +507,10 @@ mod tests {
             Some(4242),
             None,
             DnsCorrelationId::default(),
-            moment(now_ms),
+            at(now_ms),
         ));
 
-        let result = correlator.correlate("example.com", 1000, moment(now_ms).at);
+        let result = correlator.correlate("example.com", 1000, at(now_ms));
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, Some(1000));
@@ -528,10 +528,10 @@ mod tests {
             Some(4242),
             None,
             DnsCorrelationId::default(),
-            moment(now_ms),
+            at(now_ms),
         ));
 
-        let result = correlator.correlate("example.com", 4242, moment(now_ms).at);
+        let result = correlator.correlate("example.com", 4242, at(now_ms));
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, None);
@@ -549,7 +549,7 @@ mod tests {
             Some(1111),
             Some(1000),
             DnsCorrelationId::default(),
-            moment(now_ms),
+            at(now_ms),
         ));
         correlator.record_query(&query_event(
             "shared.example",
@@ -557,10 +557,10 @@ mod tests {
             Some(2222),
             Some(1000),
             DnsCorrelationId::default(),
-            moment(now_ms),
+            at(now_ms),
         ));
 
-        let result = correlator.correlate("shared.example", 1000, moment(now_ms).at);
+        let result = correlator.correlate("shared.example", 1000, at(now_ms));
 
         assert!(result.ambiguous);
         assert_eq!(result.requesting_pid, None);
@@ -578,11 +578,11 @@ mod tests {
             Some(4242),
             Some(1000),
             DnsCorrelationId::default(),
-            moment(now_ms),
+            at(now_ms),
         ));
 
         // Block event happens 10 seconds later
-        let result = correlator.correlate("old.example", 1000, moment(now_ms + 10_000).at);
+        let result = correlator.correlate("old.example", 1000, at(now_ms + 10_000));
 
         assert_eq!(result.requesting_pid, None);
         assert_eq!(result.resolver_pid, Some(1000));
@@ -601,10 +601,10 @@ mod tests {
             Some(4242),
             Some(1000),
             DnsCorrelationId::default(),
-            moment(1_000_000),
+            at(1_000_000),
         ));
 
-        let result = correlator.correlate("shared.example", 2000, moment(1_000_000).at);
+        let result = correlator.correlate("shared.example", 2000, at(1_000_000));
 
         assert_eq!(result.requesting_pid, None);
         assert_eq!(result.resolver_pid, Some(2000));
@@ -617,7 +617,7 @@ mod tests {
     fn socket_owner_without_caller_evidence_remains_resolver_only() {
         let correlator = DnsQueryCorrelator::default();
 
-        let result = correlator.correlate("uncorrelated.example", 1000, moment(1_000_000).at);
+        let result = correlator.correlate("uncorrelated.example", 1000, at(1_000_000));
 
         assert_eq!(result.requesting_pid, None);
         assert_eq!(result.resolver_pid, Some(1000));
@@ -660,10 +660,10 @@ mod tests {
                     Some(pid),
                     None,
                     DnsCorrelationId::default(),
-                    moment(target_ms - offset),
+                    at(target_ms - offset),
                 ));
             }
-            let result = correlator.correlate(domain, 0, moment(target_ms).at);
+            let result = correlator.correlate(domain, 0, at(target_ms));
             assert_eq!(result.requesting_pid, expected, "{domain}");
             assert_eq!(result.status, status, "{domain}");
             assert_eq!(result.ambiguous, expected.is_none(), "{domain}");
@@ -689,7 +689,7 @@ mod tests {
             Some(4242),
             None,
             correlation,
-            moment(now_ms),
+            at(now_ms),
         ));
         // Response event for the same activity: the header PID is Dnscache.
         correlator.record_query(&query_event(
@@ -698,10 +698,10 @@ mod tests {
             Some(1000),
             None,
             correlation,
-            moment(now_ms),
+            at(now_ms),
         ));
 
-        let result = correlator.correlate("role.example", 1000, moment(now_ms).at);
+        let result = correlator.correlate("role.example", 1000, at(now_ms));
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, Some(1000));
@@ -725,11 +725,11 @@ mod tests {
                     activity_id: Some(activity),
                     query_blob: None,
                 },
-                moment(now_ms),
+                at(now_ms),
             ));
         }
 
-        let result = correlator.correlate("multi.example", 1000, moment(now_ms).at);
+        let result = correlator.correlate("multi.example", 1000, at(now_ms));
 
         assert!(result.ambiguous);
         assert_eq!(result.requesting_pid, None);
@@ -741,21 +741,17 @@ mod tests {
     #[test]
     fn only_events_inside_the_window_count_whatever_order_they_arrive_in() {
         let correlator = DnsQueryCorrelator::default();
-        let first = moment(1_000_000);
-        let target = first.at + DEFAULT_CORRELATION_WINDOW;
+        let first = at(1_000_000);
+        let target = first + DEFAULT_CORRELATION_WINDOW;
         let too_late = target + EVENT_AFTER_BLOCK_TOLERANCE + Duration::from_millis(1);
-        for (pid, at) in [
-            (3333, too_late),
-            (1111, first.at),
-            (2222, moment(999_999).at),
-        ] {
+        for (pid, at) in [(3333, too_late), (1111, first), (2222, at(999_999))] {
             correlator.record_query(&query_event(
                 "edge.example",
                 None,
                 Some(pid),
                 None,
                 DnsCorrelationId::default(),
-                Timestamp { at, ..first },
+                at,
             ));
         }
         assert!(
@@ -778,7 +774,7 @@ mod tests {
     /// block.
     #[test]
     fn a_query_after_the_block_counts_only_within_the_tolerance() {
-        let blocked = moment(1_000_000);
+        let blocked = at(1_000_000);
         let caller_at = |at| {
             let correlator = DnsQueryCorrelator::default();
             correlator.record_query(&query_event(
@@ -787,17 +783,17 @@ mod tests {
                 Some(4444),
                 None,
                 DnsCorrelationId::default(),
-                Timestamp { at, ..blocked },
+                at,
             ));
             correlator
-                .correlate("later.example", 0, blocked.at)
+                .correlate("later.example", 0, blocked)
                 .requesting_pid
         };
 
-        let latest = blocked.at + EVENT_AFTER_BLOCK_TOLERANCE;
+        let latest = blocked + EVENT_AFTER_BLOCK_TOLERANCE;
         assert_eq!(caller_at(latest), Some(4444));
         assert_eq!(caller_at(latest + Duration::from_millis(1)), None);
-        assert_eq!(caller_at(blocked.at + DEFAULT_CORRELATION_WINDOW), None);
+        assert_eq!(caller_at(blocked + DEFAULT_CORRELATION_WINDOW), None);
     }
 
     /// A resolver match that names no caller used to end the search, so a
@@ -812,7 +808,7 @@ mod tests {
             None,
             Some(3000),
             DnsCorrelationId::default(),
-            moment(now_ms),
+            at(now_ms),
         ));
         correlator.record_query(&query_event(
             "direct.example",
@@ -820,10 +816,10 @@ mod tests {
             Some(3000),
             None,
             DnsCorrelationId::default(),
-            moment(now_ms),
+            at(now_ms),
         ));
 
-        let result = correlator.correlate("direct.example", 3000, moment(now_ms).at);
+        let result = correlator.correlate("direct.example", 3000, at(now_ms));
 
         assert_eq!(result.requesting_pid, Some(3000));
         assert_eq!(result.status, DnsAttributionStatus::Correlated);

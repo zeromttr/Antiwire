@@ -193,7 +193,7 @@ mod tests {
             query: &str,
             _answers: &[std::net::IpAddr],
             _: u64,
-            _: netmetrics_core::Timestamp,
+            _: std::time::Instant,
         ) {
             self.hints.lock().expect("hints").push(query.to_owned());
         }

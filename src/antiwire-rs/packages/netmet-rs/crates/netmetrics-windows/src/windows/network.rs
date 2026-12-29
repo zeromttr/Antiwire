@@ -1,8 +1,7 @@
 //! Kernel network event decoding, owner attribution, and diagnostic counters.
 
-use super::session_clock::{EventTime, SessionClock};
+use super::session_clock::SessionClock;
 use super::tcpip_trace::TcpipOwners;
-use crate::filetime::steady_filetime;
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
 use arc_swap::ArcSwap;
 use ferrisetw::EventRecord;
@@ -360,11 +359,10 @@ impl OwnerSources {
             .flatten()
     }
 
-    /// Why no source named an owner for `key`'s flow in an event at `timestamp` (its
-    /// `FILETIME`), as [`unknown_cause`] gives it: several processes' sockets shared a UDP
-    /// flow's local port when the socket table or `bound` ([`Self::bound`]) says so. Counts
-    /// UDP datagrams by whether that is why, or the socket table listed no socket on the
-    /// port.
+    /// Why no source named an owner for `key`'s flow in an event at `at`, as
+    /// [`unknown_cause`] gives it: several processes' sockets shared a UDP flow's local port
+    /// when the socket table or `bound` ([`Self::bound`]) says so. Counts UDP datagrams by
+    /// whether that is why, or the socket table listed no socket on the port.
     fn why_unowned(
         &self,
         key: &FlowKey,
@@ -375,9 +373,7 @@ impl OwnerSources {
         if key.protocol == Protocol::Udp
             && let Some(owners) = self.udp.as_deref()
         {
-            shared |= owners
-                .load()
-                .is_shared(key.local_addr, key.local_port, steady_filetime(at));
+            shared |= owners.load().is_shared(key.local_addr, key.local_port, at);
             AttributionCounters::count(if shared {
                 &ATTRIBUTION.udp_unowned_shared_port
             } else {
@@ -398,14 +394,13 @@ impl OwnerSources {
         payload_pid: u32,
         bound: Option<(u32, u64)>,
     ) -> Option<(u32, Option<netmetrics_core::SocketCookie>)> {
-        let event_time = steady_filetime(at);
         match key.protocol {
-            Protocol::Tcp => tcp_snapshot_owner(self.tcp.as_deref(), key, event_time),
+            Protocol::Tcp => tcp_snapshot_owner(self.tcp.as_deref(), key, at),
             Protocol::Udp => {
                 let table = self
                     .udp
                     .as_deref()
-                    .and_then(|owners| udp_table_owner(&owners.load(), key, event_time));
+                    .and_then(|owners| udp_table_owner(&owners.load(), key, at));
                 udp_owner(payload_pid, bound, table)
             }
         }
@@ -444,7 +439,7 @@ pub(super) fn decode_network_event(
     let payload_pid = network_payload_pid(&parser);
     let key = parse_flow_key(&parser, class)?;
     let time = clock.event_time(record.raw_timestamp());
-    ETW_CLOCK_LAG.observe(time.at, time.decoded);
+    ETW_CLOCK_LAG.observe(time.at, time.decoded.at);
     let timestamp = time.timestamp();
     if ignore_loopback && key.canonical().stays_on_host() {
         return Ok(None);
@@ -462,9 +457,7 @@ pub(super) fn decode_network_event(
     // connection instead: the per-event socket table, then the connection id learned from an
     // earlier event of the same connection.
     let owner = kept.unwrap_or_else(|| {
-        let EventTime {
-            at, decoded: now, ..
-        } = time;
+        let (at, now) = (time.at, time.decoded.at);
         let bound = owners.bound(&key, at);
         let snapshot = owners.socket_owner(&key, at, payload_pid, bound);
         let preferred = prefer_flow_owner(payload_pid, &key, snapshot, &owners.flows, now);
@@ -636,7 +629,7 @@ pub(super) fn udp_owner(
 pub(super) fn udp_table_owner(
     binds: &UdpOwnerSnapshot,
     key: &FlowKey,
-    event_time: i64,
+    event_time: Instant,
 ) -> Option<(u32, Option<netmetrics_core::SocketCookie>)> {
     let (addr, port) = (key.local_addr, key.local_port);
     match binds.lookup(addr, port, event_time) {
@@ -649,7 +642,7 @@ pub(super) fn udp_table_owner(
 fn tcp_snapshot_owner(
     owners: Option<&ArcSwap<TcpOwnerSnapshot>>,
     key: &FlowKey,
-    event_time: i64,
+    event_time: Instant,
 ) -> Option<(u32, Option<netmetrics_core::SocketCookie>)> {
     owners?.load().lookup(key, event_time).map(|owner| {
         // A listener-derived owner has no per-connection creation timestamp,

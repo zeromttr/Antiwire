@@ -45,7 +45,7 @@ pub const HOST_LABEL_CACHE_CAP: u64 = 65_536;
 
 // ---- FlowTracker ----
 pub const FLOW_EVENT_QUEUE_CAPACITY: usize = 8192;
-pub const FLOW_IDLE_TIMEOUT_MS: i64 = 30 * 60_000;
+pub const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const FLOW_ACTIVE_FLOWS_HARD_CAP: usize = 32_768;
 /// Flows evicted from tracking while the collector still has them open, whose owners are
 /// kept in case they carry bytes again. With the tracked ones, as many as it tracks.
@@ -127,10 +127,10 @@ pub const TRAFFIC_STREAM_QUEUE_CAPACITY: i32 = 4096;
 
 // ---- DnsInterceptor ----
 /// How many blocked names the log throttle remembers. An entry matters for
-/// `BLOCK_SIGNAL_THROTTLE_MS`, and the table is allocated whole at start. An evicted
+/// `BLOCK_SIGNAL_THROTTLE`, and the table is allocated whole at start. An evicted
 /// entry costs one more log line.
 pub const RECENT_BLOCK_SIGNALS_CAP: usize = 4_096;
-pub const BLOCK_SIGNAL_THROTTLE_MS: i64 = 30_000;
+pub const BLOCK_SIGNAL_THROTTLE: Duration = Duration::from_secs(30);
 pub const DNS_BLOCK_SIGNAL_QUEUE_CAPACITY: i32 = 4096;
 // Desktop scale. A single machine's working set of names is small; the
 // byte cap is the operative bound because the response cache is weighed
@@ -307,18 +307,18 @@ pub const DNS_INFERENCE_CAP: u64 = 32_768;
 
 // ---- Flow/DnsBlockRecorder ----
 /// How many callers' blocks of a name the recorder remembers. An entry matters for
-/// `DNS_BLOCK_DEDUP_MS`, and the table is allocated whole at start. An evicted entry
+/// `DNS_BLOCK_DEDUP_WINDOW`, and the table is allocated whole at start. An evicted entry
 /// costs one more notification or history row.
 pub const RECENT_DNS_BLOCKS_CAP: usize = 8_192;
-pub const DNS_BLOCK_DEDUP_MS: u64 = 30_000;
+pub const DNS_BLOCK_DEDUP_WINDOW: Duration = Duration::from_secs(30);
 /// How long after a blocked query is written to history a repeat by the same process for
 /// the same name counts as part of the same lookup, and is not written again. One lookup
 /// arrives as several queries: one per record type, and the Windows resolver sends each
 /// of those twice. It is shorter than `DNS_BLOCK_ANSWER_TTL_SECONDS`, after which a
 /// client that kept the blocked answer asks again, and that is a new lookup. A query with
 /// no known owner is always written.
-pub const DNS_BLOCK_COLLAPSE_MS: u64 = 5_000;
-pub const DNS_BLOCK_RECONCILIATION_MS: u64 = 2_000;
+pub const DNS_BLOCK_COLLAPSE_WINDOW: Duration = Duration::from_secs(5);
+pub const DNS_BLOCK_RECONCILIATION_DELAY: Duration = Duration::from_secs(2);
 
 // ---- Flow/FlowEventProcessor ----
 pub const SEEN_DOMAINS_CAP: usize = 100_000;

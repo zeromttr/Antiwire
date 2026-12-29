@@ -4,14 +4,14 @@
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use antiwire_dns::DnsBlockSink;
 use antiwire_events::TrafficStreamingHub;
 use antiwire_store::ConnectionLogQuery;
-use antiwire_tuning::{DNS_BLOCK_RECONCILIATION_MS, FLOW_EVENT_QUEUE_CAPACITY};
+use antiwire_tuning::{DNS_BLOCK_RECONCILIATION_DELAY, FLOW_EVENT_QUEUE_CAPACITY};
 use netmetrics::Ownership;
-use time::OffsetDateTime;
+use netmetrics_core::Timestamp;
 
 use super::DnsBlockRecorder;
 use super::attribution::attributed_requesting_pid;
@@ -83,19 +83,14 @@ fn a_blocked_lookup_names_who_asked_while_the_tracker_is_stalled() {
     let mut waits = Vec::new();
     for line in BufReader::new(asking.stdout.take().expect("piped")).lines() {
         let name = line.expect("a looked up name");
-        let blocked = Instant::now();
-        recorder.record_blocked_query(
-            &name,
-            Ownership::Resolved(dns_client),
-            &[],
-            OffsetDateTime::now_utc(),
-            blocked,
-        );
+        let blocked_at = Timestamp::now();
+        let blocked = blocked_at.at;
+        recorder.record_blocked_query(&name, Ownership::Resolved(dns_client), &[], blocked_at);
         while attributed_requesting_pid(correlator.correlate(&name, 0, blocked))
             != Some(asking.id())
         {
             assert!(
-                blocked.elapsed() < Duration::from_millis(DNS_BLOCK_RECONCILIATION_MS),
+                blocked.elapsed() < DNS_BLOCK_RECONCILIATION_DELAY,
                 "nothing named who asked for {name}; earlier waits: {waits:?}"
             );
             std::thread::sleep(Duration::from_millis(1));
@@ -112,7 +107,7 @@ fn a_blocked_lookup_names_who_asked_while_the_tracker_is_stalled() {
         "evidence waited for the trace's timer: {waits:?}"
     );
 
-    std::thread::sleep(Duration::from_millis(DNS_BLOCK_RECONCILIATION_MS + 500));
+    std::thread::sleep(DNS_BLOCK_RECONCILIATION_DELAY + Duration::from_millis(500));
     let logs = fixture
         .store
         .query_connection_logs(&ConnectionLogQuery::default())

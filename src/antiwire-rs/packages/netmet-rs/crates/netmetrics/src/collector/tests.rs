@@ -1092,7 +1092,7 @@ fn question(pid: u32, ms: u64) -> BackendEvent {
             ..DnsCallerIdentity::default()
         },
         correlation: DnsCorrelationId::default(),
-        timestamp: moment(ms),
+        at: moment(ms).at,
     })
 }
 
@@ -1567,19 +1567,19 @@ fn an_ended_generation_flushes_its_bytes_before_closing_its_flows() {
 #[test]
 fn dns_answers_are_normalized_with_a_bounded_ttl() {
     let remote = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
-    let resolved = |pid, ttl_ms, timestamp| BackendEvent::DnsResolved {
+    let resolved = |pid, ttl_ms, at| BackendEvent::DnsResolved {
         pid,
         query: "Example.TEST.".to_owned(),
         answers: vec![remote],
         ttl_ms,
-        timestamp: moment(timestamp),
+        at: moment(at).at,
     };
     let published = |attribution, ttl_ms, observed_at| FlowEvent::DnsResolvedWithMetadata {
         attribution,
         query: "example.test".to_owned(),
         answers: vec![remote.to_string()],
         ttl_ms,
-        observed_at: moment(observed_at),
+        observed_at: moment(observed_at).at,
     };
     assert_eq!(
         trace(vec![
@@ -1623,7 +1623,7 @@ fn dns_events_name_who_asked_and_a_system_resolver_as_asking_for_others() {
                 ..DnsCallerIdentity::default()
             },
             correlation: DnsCorrelationId::default(),
-            timestamp: moment(10),
+            at: moment(10).at,
         })
     };
     let answer = |pid| BackendEvent::DnsResolved {
@@ -1631,7 +1631,7 @@ fn dns_events_name_who_asked_and_a_system_resolver_as_asking_for_others() {
         query: "example.test".to_owned(),
         answers: Vec::new(),
         ttl_ms: 1,
-        timestamp: moment(10),
+        at: moment(10).at,
     };
     let mut steps = vec![];
     for process in [&curl, &resolved, &impostor] {
@@ -4340,7 +4340,7 @@ fn a_full_hold_releases_a_flow_after_the_dns_events_that_may_name_it() {
     let events = trace_held(steps);
     assert!(
         matches!(&events[..], [FlowEvent::DnsQuery(query), FlowEvent::Opened(key, _)]
-            if query.timestamp == moment(1_499) && *key == numbered_flow(0)),
+            if query.at == moment(1_499).at && *key == numbered_flow(0)),
         "{events:#?}"
     );
 }

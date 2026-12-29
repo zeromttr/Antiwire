@@ -1,5 +1,6 @@
 use crate::{Timestamp, canonicalize_ip, unspecified_address, wildcards_covering};
 use std::net::IpAddr;
+use std::time::Instant;
 
 /// Transport protocol represented by a flow.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -471,7 +472,7 @@ pub struct DnsQueryObservation {
     /// Correlation identifiers (`ActivityId`, `QueryBlob`).
     pub correlation: DnsCorrelationId,
     /// When the event happened.
-    pub timestamp: Timestamp,
+    pub at: Instant,
 }
 
 /// DNS query event carrying the query name and caller attribution.
@@ -484,7 +485,7 @@ pub struct DnsQueryEvent {
     /// Correlation identifiers (`ActivityId`, `QueryBlob`).
     pub correlation: DnsCorrelationId,
     /// When the event happened.
-    pub timestamp: Timestamp,
+    pub at: Instant,
     /// Who asked: the process `caller.requesting_pid` names, as the collector knows it, or
     /// why no process is named. A query a system resolver sent for others is
     /// `Unknown(ViaSystemResolver)`, and its PID is then `caller.resolver_pid`.
@@ -550,7 +551,7 @@ pub enum FlowEvent {
         /// Cache lifetime supplied by the native source or collector fallback.
         ttl_ms: u64,
         /// When the answer was observed.
-        observed_at: Timestamp,
+        observed_at: Instant,
     },
     /// Process-level DNS query attempt.
     DnsQuery(DnsQueryEvent),

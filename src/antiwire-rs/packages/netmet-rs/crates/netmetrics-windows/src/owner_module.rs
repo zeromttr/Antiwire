@@ -12,20 +12,22 @@
 //! Timestamp resolution is coarse, so two sockets created on one tuple within a single tick
 //! are indistinguishable. That produces a *missed* split rather than a false one.
 
-use crate::filetime::{CLOCK_SKEW, filetime_ticks, steady_filetime, system_filetime_at};
-use netmetrics_core::{CookieSource, FlowKey, SocketCookie, SocketCount, wildcards_covering};
+use crate::filetime::{system_filetime_at, ticks_duration};
+use netmetrics_core::{
+    CookieSource, FlowKey, PROCESS_CLOCK_SKEW, SocketCookie, SocketCount, wildcards_covering,
+};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod poller;
 mod tables;
 pub use tables::recent_socket_owners;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use poller::CookiePoller;
 use tables::count_owner_pid_tables;
@@ -80,47 +82,49 @@ trait Owner: Copy {
 struct Closed<T> {
     owner: T,
     /// When its socket was created ([`Reading::opened`]).
-    opened: i64,
+    opened: Option<Instant>,
     /// The observation of the poll that no longer listed the row: no later event is its.
-    valid_through: i64,
+    valid_through: Instant,
     keep_until: Instant,
 }
 
-/// When a poll read its table, by the clock events are matched on ([`steady_filetime`]).
-#[derive(Clone, Copy, Debug, Default)]
+/// When a poll read its table, and what the system clock, by which the rows date their
+/// sockets, then was.
+#[derive(Clone, Copy, Debug)]
 struct Reading {
     /// As the read began. A socket the table does not list was closed by then.
-    valid_through: i64,
+    valid_through: Instant,
     /// Once the rows were read.
-    read_at: i64,
-    /// How far ahead of that clock the system clock was then: what it had been set by.
-    clock_set_by: i64,
+    read_at: Instant,
+    /// What the system clock gave for `read_at`, as a `FILETIME`.
+    dated: i64,
 }
 
 impl Reading {
-    /// The reading that began at `valid_through` and is over at `now`.
-    fn over(valid_through: Instant, now: Instant) -> Self {
-        let read_at = steady_filetime(now);
+    /// The reading that began at `valid_through` and is over at `read_at`, which is now.
+    fn over(valid_through: Instant, read_at: Instant) -> Self {
         Self {
-            valid_through: steady_filetime(valid_through),
+            valid_through,
             read_at,
-            clock_set_by: system_filetime_at(now).saturating_sub(read_at),
+            dated: system_filetime_at(read_at),
         }
     }
 
-    /// When the socket of a row read then was created, which the row dates `created` by the
-    /// system clock: what that clock was set by before the read comes off the date. A socket
-    /// from before the clock was set back would then be from after the read, and is taken to
-    /// have been created by it.
-    fn opened(&self, created: i64) -> i64 {
-        created.saturating_sub(self.clock_set_by).min(self.read_at)
+    /// When the socket a row dates `created` was created: as long before the read as that date
+    /// is before the read's. The two are of one clock unless it was set in between, and one
+    /// set back can leave a date later than the read's: that socket is taken to have been
+    /// created by the read. `None` is before any moment an `Instant` can say, and so before
+    /// every event.
+    fn opened(&self, created: i64) -> Option<Instant> {
+        let age = ticks_duration(self.dated.saturating_sub(created));
+        self.read_at.checked_sub(age)
     }
 }
 
-/// Whether an event at `event_time` may be that of a socket created at `created` and last
+/// Whether an event at `event_time` may be that of a socket created at `opened` and last
 /// known open at `until`, when the event's clock and the table's are at most `skew` apart.
-fn may_be_of(created: i64, until: i64, event_time: i64, skew: i64) -> bool {
-    created <= event_time.saturating_add(skew) && event_time <= until.saturating_add(skew)
+fn may_be_of(opened: Option<Instant>, until: Instant, event_time: Instant, skew: Duration) -> bool {
+    opened.is_none_or(|opened| opened <= event_time + skew) && event_time <= until + skew
 }
 
 /// One owner-module table as published for ETW events, which arrive late: the rows of the
@@ -133,16 +137,16 @@ fn may_be_of(created: i64, until: i64, event_time: i64, skew: i64) -> bool {
 /// listed it, so a delayed ETW payload with PID 0 can still be pinned. A later live owner
 /// of a reused key is tried first.
 ///
-/// Those times, and an event's, are on one clock that nothing sets ([`steady_filetime`]). The
-/// creation times come from the system clock, by as coarse a tick as the kernel keeps, so an
-/// event no owner matches takes one it misses by no more than [`CLOCK_SKEW`].
+/// The creation times come from the system clock, by as coarse a tick as the kernel keeps, so
+/// an event no owner matches takes one it misses by no more than [`PROCESS_CLOCK_SKEW`].
 #[derive(Debug)]
 struct OwnerTable<K, V> {
     live: HashMap<K, V>,
     closed: HashMap<K, Closed<V>>,
-    /// The poll that listed `live`.
-    reading: Reading,
-    valid_until: AtomicI64,
+    /// The poll that listed `live`, once there was one.
+    reading: Option<Reading>,
+    /// How long after that poll began the table is valid, in nanoseconds.
+    valid_for: AtomicU64,
 }
 
 impl<K, V> Default for OwnerTable<K, V> {
@@ -150,8 +154,8 @@ impl<K, V> Default for OwnerTable<K, V> {
         Self {
             live: HashMap::new(),
             closed: HashMap::new(),
-            reading: Reading::default(),
-            valid_until: AtomicI64::new(0),
+            reading: None,
+            valid_for: AtomicU64::new(0),
         }
     }
 }
@@ -159,9 +163,12 @@ impl<K, V> Default for OwnerTable<K, V> {
 impl<K: Copy + Eq + Hash, V: Owner> OwnerTable<K, V> {
     /// Whether a live row that dates its socket's creation `created` may have sent an event
     /// at `event_time`, the two at most `skew` off.
-    fn covers(&self, created: i64, event_time: i64, skew: i64) -> bool {
-        let until = self.valid_until.load(Ordering::Relaxed);
-        may_be_of(self.reading.opened(created), until, event_time, skew)
+    fn covers(&self, created: i64, event_time: Instant, skew: Duration) -> bool {
+        self.reading.is_some_and(|reading| {
+            let valid_for = Duration::from_nanos(self.valid_for.load(Ordering::Relaxed));
+            let until = reading.valid_through + valid_for;
+            may_be_of(reading.opened(created), until, event_time, skew)
+        })
     }
 
     /// The row an event at `event_time` belongs to, its clock at most `skew` off, of the
@@ -172,8 +179,8 @@ impl<K: Copy + Eq + Hash, V: Owner> OwnerTable<K, V> {
         &self,
         live: Option<&V>,
         closed: Option<&Closed<V>>,
-        event_time: i64,
-        skew: i64,
+        event_time: Instant,
+        skew: Duration,
     ) -> Option<V> {
         let live = live.and_then(|row| {
             let (pid, created) = row.socket()?;
@@ -187,20 +194,27 @@ impl<K: Copy + Eq + Hash, V: Owner> OwnerTable<K, V> {
                 .then_some((pid, closed.owner))
         });
         match (live, closed) {
-            (Some((live, _)), Some((closed, _))) if skew > 0 && live != closed => None,
+            (Some((live, _)), Some((closed, _))) if !skew.is_zero() && live != closed => None,
             (live, closed) => live.or(closed).map(|(_, row)| row),
         }
     }
 
     /// Lets the table answer for `validity` more from `observed`, a time by which nothing
     /// was seen to happen to its sockets since it was read.
-    fn extend(&self, observed: i64, validity: Duration) {
-        self.valid_until
-            .fetch_max(valid_until(observed, validity), Ordering::Relaxed);
+    fn extend(&self, observed: Instant, validity: Duration) {
+        if let Some(reading) = self.reading {
+            let since_read = observed.saturating_duration_since(reading.valid_through);
+            self.valid_for.fetch_max(
+                nanos(since_read.saturating_add(validity)),
+                Ordering::Relaxed,
+            );
+        }
     }
 
     /// Replaces this table's contents with the table that follows `previous`: the rows
-    /// `live` that `reading` read, at `now`, valid for `validity` after it began.
+    /// `live` that `reading` read, at `now`, valid for `validity` after it began. A close and
+    /// reuse within that time is corrected by the next poll's changed cookie and the
+    /// consumer's cookie split.
     ///
     /// An owner `previous` listed live that `live` lists no more is closed by this poll.
     /// The ones `previous` had closed are kept until their grace ends or their key is live
@@ -233,7 +247,7 @@ impl<K: Copy + Eq + Hash, V: Owner> OwnerTable<K, V> {
             {
                 let closed = Closed {
                     owner: *row,
-                    opened: previous.reading.opened(created),
+                    opened: previous.reading.and_then(|poll| poll.opened(created)),
                     valid_through: reading.valid_through,
                     keep_until,
                 };
@@ -254,16 +268,14 @@ impl<K: Copy + Eq + Hash, V: Owner> OwnerTable<K, V> {
             }
         }
         self.live.clone_from(live);
-        self.reading = reading;
-        *self.valid_until.get_mut() = valid_until(reading.valid_through, validity);
+        self.reading = Some(reading);
+        *self.valid_for.get_mut() = nanos(validity);
     }
 }
 
-/// The `FILETIME` (100 ns ticks) until which a table observed at `observed` answers. A close
-/// and reuse within `validity` is corrected by the next poll's changed cookie and the
-/// consumer's cookie split.
-fn valid_until(observed: i64, validity: Duration) -> i64 {
-    observed.saturating_add(filetime_ticks(validity))
+/// `duration` in whole nanoseconds, saturating.
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl Owner for TcpSeen {
@@ -283,10 +295,10 @@ pub(crate) struct TcpOwnerSnapshot {
 }
 
 impl TcpOwnerSnapshot {
-    pub(crate) fn lookup(&self, key: &FlowKey, event_time: i64) -> Option<OwnedSocket> {
+    pub(crate) fn lookup(&self, key: &FlowKey, event_time: Instant) -> Option<OwnedSocket> {
         let owners = &self.owners;
         let (live, closed) = (owners.live.get(key), owners.closed.get(key));
-        let exact = [0, CLOCK_SKEW]
+        let exact = [Duration::ZERO, PROCESS_CLOCK_SKEW]
             .into_iter()
             .find_map(|skew| owners.owner_at(live, closed, event_time, skew));
         if let Some(owner) = exact {
@@ -313,7 +325,7 @@ impl TcpOwnerSnapshot {
             .flatten()?;
         let (pid, created) = listener.socket()?;
         owners
-            .covers(created, event_time, CLOCK_SKEW)
+            .covers(created, event_time, PROCESS_CLOCK_SKEW)
             .then_some(OwnedSocket {
                 key: *key,
                 pid,
@@ -414,7 +426,7 @@ impl UdpOwnerSnapshot {
         &self,
         addr: IpAddr,
         port: u16,
-        event_time: i64,
+        event_time: Instant,
     ) -> Option<OwnedUdpEndpoint> {
         match self.bind(addr, port, event_time)? {
             UdpBind::Unique(endpoint) => Some(endpoint),
@@ -428,25 +440,33 @@ impl UdpOwnerSnapshot {
 
     /// Whether sockets of several processes were bound to `port` at `addr`, or at a
     /// wildcard that covers it, so that [`Self::lookup`] names no one owner.
-    pub(crate) fn is_shared(&self, addr: IpAddr, port: u16, event_time: i64) -> bool {
+    pub(crate) fn is_shared(&self, addr: IpAddr, port: u16, event_time: Instant) -> bool {
         self.bind(addr, port, event_time) == Some(UdpBind::Ambiguous)
     }
 
     /// The bind at `addr`, or else at the first wildcard that covers it and has one: one
     /// that matches `event_time` as it is, before one that does within the clocks' skew.
-    fn bind(&self, addr: IpAddr, port: u16, event_time: i64) -> Option<UdpBind> {
-        [0, CLOCK_SKEW].into_iter().find_map(|skew| {
-            self.lookup_bind(addr, port, event_time, skew).or_else(|| {
-                wildcards_covering(addr)
-                    .iter()
-                    .find_map(|&wildcard| self.lookup_bind(wildcard, port, event_time, skew))
+    fn bind(&self, addr: IpAddr, port: u16, event_time: Instant) -> Option<UdpBind> {
+        [Duration::ZERO, PROCESS_CLOCK_SKEW]
+            .into_iter()
+            .find_map(|skew| {
+                self.lookup_bind(addr, port, event_time, skew).or_else(|| {
+                    wildcards_covering(addr)
+                        .iter()
+                        .find_map(|&wildcard| self.lookup_bind(wildcard, port, event_time, skew))
+                })
             })
-        })
     }
 
     /// The bind at exactly `addr`, live or recently closed. An ambiguous live bind ends
     /// the search.
-    fn lookup_bind(&self, addr: IpAddr, port: u16, event_time: i64, skew: i64) -> Option<UdpBind> {
+    fn lookup_bind(
+        &self,
+        addr: IpAddr,
+        port: u16,
+        event_time: Instant,
+        skew: Duration,
+    ) -> Option<UdpBind> {
         let key = (addr, port);
         let live = self.binds.live.get(&key);
         if live == Some(&UdpBind::Ambiguous) {
