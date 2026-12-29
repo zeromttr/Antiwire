@@ -5,7 +5,7 @@ import Button from '#lib/components/ui/Button.tsx';
 import EmptyState from '#lib/components/ui/EmptyState.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import { useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { connection } from '#lib/stores/connection.ts';
 import { secondsUntil } from './reconnect-countdown.ts';
 import styles from './DaemonOffline.module.css';
 
@@ -27,8 +27,8 @@ function useSecondsUntil(at: number | null): number | null {
 
 /** "Next attempt in 12s", counting down; "Connecting…" during an attempt. */
 export function ReconnectCountdown() {
-  const connecting = useSelector(daemon, (d) => d.state.connecting);
-  const nextReconnectAt = useSelector(daemon, (d) => d.state.nextReconnectAt);
+  const connecting = useSelector(connection, (c) => c.connecting);
+  const nextReconnectAt = useSelector(connection, (c) => c.nextReconnectAt);
   const seconds = useSecondsUntil(nextReconnectAt);
 
   return (
@@ -49,12 +49,12 @@ export function ReconnectCountdown() {
  * a page has nothing to show without the daemon.
  */
 export function ReconnectStatus() {
-  const connecting = useSelector(daemon, (d) => d.state.connecting);
+  const connecting = useSelector(connection, (c) => c.connecting);
 
   return (
     <div className={styles.reconnect}>
       <ReconnectCountdown />
-      <Button size="sm" disabled={connecting} onClick={() => void daemon.connect()}>
+      <Button size="sm" disabled={connecting} onClick={() => void connection.connect()}>
         <span className={clsx(styles.icon, connecting && styles.spin)}>
           <RefreshCw size={13} aria-hidden="true" />
         </span>

@@ -8,7 +8,9 @@ import { api } from '#lib/api/daemon.ts';
 import { canMutateFirewallRule } from '#lib/components/firewall/rules/app-toggle.ts';
 import { getLocale } from '#lib/paraglide/runtime.js';
 import { m } from '#lib/i18n/messages.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { firewallRules } from '#lib/stores/firewall-rules.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import { useSelector } from '#lib/state/reactive.ts';
 import { recordProtocolColorVar } from '#lib/models/protocol-colors.ts';
 import { recordProtocolLabel } from '#lib/models/well-known-ports.ts';
@@ -65,9 +67,9 @@ export const RecordInspector = memo(function RecordInspector({
 }: Props) {
   const [inFlight, setInFlight] = useState<RecordRuleKind | null>(null);
   const [copied, setCopied] = useState(false);
-  const rules = useSelector(daemon, (d) => d.state.rules);
-  const connected = useSelector(daemon, (d) => d.state.connected);
-  const applicationRules = useSelector(daemon, (d) => d.state.applicationRulesSupported);
+  const rules = useSelector(firewallRules, (store) => store.rules);
+  const connected = useSelector(connection, (c) => c.connected);
+  const applicationRules = useSelector(firewallRules, (store) => store.applicationRulesSupported);
 
   const tone = recordStateTone(record.action);
   const statusTone = tone === 'blocked' ? 'bad' : tone === 'listen' ? 'warn' : 'ok';
@@ -148,8 +150,8 @@ export const RecordInspector = memo(function RecordInspector({
           await api.removeRule(rule.id, rule.targetType, rule.targetValue, rule.action);
         }
       }
-      await daemon.refreshRules();
-      daemon.addToast(
+      await firewallRules.refresh();
+      toasts.add(
         plan.op === 'add'
           ? m.records_detail_toast_blocked_title()
           : m.records_detail_toast_unblocked_title(),
@@ -159,8 +161,8 @@ export const RecordInspector = memo(function RecordInspector({
       onmutated?.();
     } catch (error) {
       // Some of the change may have reached the daemon: show what it holds now.
-      await daemon.refreshRules().catch(() => {});
-      daemon.addToast(
+      await firewallRules.refresh().catch(() => {});
+      toasts.add(
         m.records_detail_toast_failed_title(),
         error instanceof Error ? error.message : String(error),
         'var(--bad)',

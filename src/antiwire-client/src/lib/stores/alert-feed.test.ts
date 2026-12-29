@@ -1,0 +1,70 @@
+import { beforeEach, expect, test } from 'bun:test';
+import type { NotificationEvent } from '#lib/types/index.ts';
+import { AlertFeedStore } from './alert-feed.ts';
+import { FirewallRulesStore } from './firewall-rules.ts';
+import { deferred, foundation, settle, stub, installStoreFixture } from './store-fixture.ts';
+
+installStoreFixture();
+
+function alert(id: string, timestamp: number, tag = ''): NotificationEvent {
+  return { id, title: id, body: '', severity: 'warn', timestamp: String(timestamp), tag };
+}
+
+let enforcementWarning = '';
+let daemon: ReturnType<typeof foundation>;
+let rules: FirewallRulesStore;
+let feed: AlertFeedStore;
+const ids = () => feed.alerts.map((item) => item.id);
+
+beforeEach(() => {
+  enforcementWarning = '';
+  stub('getRulesState', async () => ({
+    rules: [],
+    countryRules: [],
+    support: { applicationRules: true, enforcementWarning },
+  }));
+  stub('getAlerts', async () => []);
+  daemon = foundation();
+  rules = new FirewallRulesStore(daemon.link);
+  feed = new AlertFeedStore(daemon.link, daemon.history, rules);
+});
+
+test('a batch lands newest first, in one update, without the ones already held', () => {
+  feed.add([alert('held', 1)]);
+  const before = feed.version();
+  const added = feed.add([alert('a', 2), alert('held', 1), alert('b', 3), alert('a', 2)]);
+  expect(feed.version()).toBe(before + 1);
+  expect(added.map((item) => item.id)).toEqual(['a', 'b']);
+  expect(ids()).toEqual(['b', 'a', 'held']);
+
+  // Nothing new: no update at all.
+  expect(feed.add([alert('b', 3)])).toEqual([]);
+  expect(feed.version()).toBe(before + 1);
+});
+
+test('the saved alerts join the ones the stream brought while they were read', async () => {
+  const answers = deferred<NotificationEvent[]>();
+  stub('getAlerts', answers.call);
+  await daemon.connect();
+  feed.add([alert('live', 5)]);
+  await answers.answer([alert('old', 1), alert('older', 0)]);
+  expect(ids()).toEqual(['live', 'old', 'older']);
+});
+
+test('an enforcement alert reads the state of the firewall again', async () => {
+  enforcementWarning = 'Firewall rules incomplete';
+  await daemon.connect();
+  expect(rules.enforcementWarning).toBe(enforcementWarning);
+  enforcementWarning = '';
+  feed.add([alert('recovery', 1, 'FIREWALL_ENFORCEMENT')]);
+  await settle();
+  expect(rules.enforcementWarning).toBe('');
+});
+
+test('deleted history takes its alerts along', async () => {
+  feed.add([alert('a', 100), alert('b', 200)]);
+  await daemon.history.delete({ all: false, since: 150 });
+  expect(ids()).toEqual(['a']);
+  await daemon.history.delete({ all: true });
+  expect(ids()).toEqual([]);
+});

@@ -28,15 +28,6 @@ export function debugLog(scope: string, message: string, data?: unknown) {
   console.log(`[antiwire:${scope}] ${message}`, data);
 }
 
-export function debugWarn(scope: string, message: string, data?: unknown) {
-  if (!isDebugEnabled()) return;
-  if (data === undefined) {
-    console.warn(`[antiwire:${scope}] ${message}`);
-    return;
-  }
-  console.warn(`[antiwire:${scope}] ${message}`, data);
-}
-
 export function debugError(scope: string, message: string, data?: unknown) {
   if (!isDebugEnabled()) return;
   if (data === undefined) {

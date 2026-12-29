@@ -14,18 +14,18 @@ import RecordInspector from '#lib/components/records/RecordInspector.tsx';
 import RecordsAppsPanel from '#lib/components/records/RecordsAppsPanel.tsx';
 import RecordsTablePanel from '#lib/components/records/RecordsTablePanel.tsx';
 import { RecordsWorkspace, type RecordsHost } from '#lib/components/records/records-workspace.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { activity } from '#lib/stores/activity.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { records } from '#lib/stores/records.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import { api } from '#lib/api/daemon.ts';
 import { isNative, listen } from '#lib/bridge.ts';
-import { shallowEqual, useReactive, useSelector } from '#lib/state/reactive.ts';
-import type { AppSummary, ConnectionLog } from '#lib/types/index.ts';
+import { useReactive, useSelector } from '#lib/state/reactive.ts';
 import { debugError, debugLog, isDebugEnabled } from '#lib/utils/index.ts';
 import styles from './RecordsPage.module.css';
 
 const SKELETON_MIN_MS = 600;
 
-const EMPTY_LOGS: readonly ConnectionLog[] = [];
-const EMPTY_SUMMARIES: readonly AppSummary[] = [];
 const EMPTY_LIVE: RecordsWorkspace['liveApps'] = [];
 
 type DebugWindow = Window & { __antiwireDebug?: Record<string, unknown> };
@@ -35,25 +35,25 @@ function setField<T extends object, K extends keyof T>(target: T, key: K, value:
   target[key] = value;
 }
 
-/** The route's host: reads the daemon store directly, so it stays current without re-creation. */
+/** The route's host: reads the stores directly, so it stays current without re-creation. */
 function createRecordsHost(): RecordsHost {
   return {
     get connected() {
-      return daemon.state.connected;
+      return connection.connected;
     },
     get logs() {
-      return daemon.state.recordsLogs ?? EMPTY_LOGS;
+      return records.rows;
     },
     get summaries() {
-      return daemon.state.recordsAppSummaries ?? EMPTY_SUMMARIES;
+      return records.summaries;
     },
     get logsTotalCount() {
-      return daemon.state.recordsLogsTotalCount ?? 0;
+      return records.totalCount;
     },
     get activityBuckets() {
-      return daemon.state.activityBuckets;
+      return activity.buckets;
     },
-    refreshRecords: (opts) => daemon.refreshRecords(opts),
+    refreshRecords: records.refresh,
     subscribeTraffic: async (handler) => {
       if (!isNative()) return () => {};
       await api.startRealtimeTraffic();
@@ -72,7 +72,7 @@ function createRecordsHost(): RecordsHost {
         throw error;
       }
     },
-    toast: (title, body, color) => daemon.addToast(title, body, color),
+    toast: toasts.add,
     // BrowserRouter keeps the document URL in step with the route.
     currentUrl: () => ({ pathname: window.location.pathname, search: window.location.search }),
     goto: (href) => {
@@ -107,18 +107,10 @@ function useSkeletonHold(wants: boolean): boolean {
 export default function RecordsPage() {
   const [rec] = useState(() => new RecordsWorkspace(createRecordsHost()));
   useReactive(rec);
-  // Re-render on the daemon slice the workspace reads through its host.
-  const { connected } = useSelector(
-    daemon,
-    (d) => ({
-      connected: d.state.connected,
-      logs: d.state.recordsLogs,
-      summaries: d.state.recordsAppSummaries,
-      total: d.state.recordsLogsTotalCount,
-      buckets: d.state.activityBuckets,
-    }),
-    shallowEqual,
-  );
+  // Re-render on the store slices the workspace reads through its host.
+  useReactive(records);
+  useSelector(activity, (a) => a.buckets);
+  const connected = useSelector(connection, (c) => c.connected);
   const { search } = useLocation();
 
   const showSidebarSkeleton = useSkeletonHold(rec.wantsSidebarSkeleton);

@@ -10,7 +10,7 @@ import {
   toastOut,
 } from '#lib/motion.ts';
 import { useSelector } from '#lib/state/reactive.ts';
-import { daemon, MAX_VISIBLE_TOASTS } from '#lib/stores/daemon.ts';
+import { MAX_VISIBLE_TOASTS, toasts } from '#lib/stores/toasts.ts';
 import { displayText } from '#lib/utils/index.ts';
 import { tryMessage } from '#lib/utils/error.ts';
 import type { Toast } from '#lib/types/index.ts';
@@ -37,8 +37,8 @@ function iconFor(color: string) {
  * Keeps removed toasts in the list, marked `leaving`, until their exit
  * animation ends; new toasts take their store position.
  */
-export function mergeEntries(previous: Entry[], toasts: readonly Toast[]): Entry[] {
-  const live = new Map(toasts.map((toast) => [toast.id, toast]));
+export function mergeEntries(previous: Entry[], shown: readonly Toast[]): Entry[] {
+  const live = new Map(shown.map((toast) => [toast.id, toast]));
   const next: Entry[] = [];
   const retiring: Entry[] = [];
   const seen = new Set<string>();
@@ -53,24 +53,24 @@ export function mergeEntries(previous: Entry[], toasts: readonly Toast[]): Entry
       if (entry.leaving) retiring.push(entry);
     }
   }
-  for (const toast of toasts) {
+  for (const toast of shown) {
     if (!seen.has(toast.id)) next.push({ toast, leaving: false });
   }
   // Only evict earlier exits. A manually dismissed toast can be older in
   // display order than one whose exit animation is already stalled.
-  const excess = next.length - toasts.length - MAX_VISIBLE_TOASTS;
+  const excess = next.length - shown.length - MAX_VISIBLE_TOASTS;
   if (excess <= 0) return next;
   const expired = new Set(retiring.slice(0, excess));
   return next.filter((entry) => !expired.has(entry));
 }
 
 export function ToastHost() {
-  const toasts = useSelector(daemon, (d) => d.state.toasts);
-  const [entries, setEntries] = useState<Entry[]>(() => mergeEntries([], toasts));
-  const [source, setSource] = useState(toasts);
-  if (source !== toasts) {
-    setSource(toasts);
-    setEntries((prev) => mergeEntries(prev, toasts));
+  const shown = useSelector(toasts, (t) => t.shown);
+  const [entries, setEntries] = useState<Entry[]>(() => mergeEntries([], shown));
+  const [source, setSource] = useState(shown);
+  if (source !== shown) {
+    setSource(shown);
+    setEntries((prev) => mergeEntries(prev, shown));
   }
 
   const onExited = useCallback((id: string) => {
@@ -175,7 +175,7 @@ const ToastItem = memo(function ToastItem({ toast, leaving, onExited }: ItemProp
         aria-label={dismissLabel()}
         title={dismissLabel()}
         disabled={leaving}
-        onClick={() => daemon.dismissToast(toast.id)}
+        onClick={() => toasts.dismiss(toast.id)}
       >
         <X size={14} strokeWidth={2} />
       </button>

@@ -45,7 +45,6 @@ function workspace(options?: {
   countryRules?: CountryRule[];
   appSummaries?: AppSummary[];
   rulesLoaded?: boolean;
-  appSummariesLoaded?: boolean;
   applicationRulesSupported?: boolean;
   client?: Partial<FirewallApiClient>;
 }) {
@@ -61,14 +60,8 @@ function workspace(options?: {
     get countryRules() {
       return options?.countryRules ?? [];
     },
-    get appSummaries() {
-      return options?.appSummaries ?? [];
-    },
     get rulesLoaded() {
       return options?.rulesLoaded ?? true;
-    },
-    get appSummariesLoaded() {
-      return options?.appSummariesLoaded ?? true;
     },
     get applicationRulesSupported() {
       return options?.applicationRulesSupported ?? true;
@@ -88,7 +81,9 @@ function workspace(options?: {
     getAppSummaries: mock(async () => ({ applications: [] })),
     ...options?.client,
   } as FirewallApiClient;
-  return { fw: new FirewallWorkspace(client, host), client, toasts, getRefreshed: () => refreshed };
+  const fw = new FirewallWorkspace(client, host);
+  fw.appSummaries = options?.appSummaries ?? null;
+  return { fw, client, toasts, getRefreshed: () => refreshed };
 }
 
 beforeAll(async () => {
@@ -289,16 +284,14 @@ describe('FirewallWorkspace lists', () => {
     }
   });
 
-  test('the applications wait for either answer with the applications', async () => {
-    const { fw } = workspace({ appSummariesLoaded: false });
+  test('the applications wait for the answer with the applications', async () => {
+    const { fw } = workspace();
     expect(fw.listLoading).toBe(true);
     fw.setListType('Domain');
     expect(fw.listLoading).toBe(false);
     fw.setListType('Application');
     await fw.refreshSummaries();
     expect(fw.listLoading).toBe(false);
-
-    expect(workspace().fw.listLoading).toBe(false);
   });
 
   test('filters visible apps from the summary snapshot', () => {

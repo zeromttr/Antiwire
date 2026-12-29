@@ -16,7 +16,7 @@ import {
   selectedBlocklistOptions,
   setSelectedBlocklist,
 } from '#lib/models/blocklists.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import { displayText, formatDateTime, formatTimeAgo } from '#lib/utils/index.ts';
 import { CustomBlocklistUrlsEditor } from './CustomBlocklistUrlsEditor.tsx';
 import { SettingsToggleRow } from './SettingsToggleRow.tsx';
@@ -80,14 +80,14 @@ export function BlocklistSettingsRow({
     setSyncing(true);
     try {
       await api.syncHostsBlocklist();
-      daemon.addToast(
+      toasts.add(
         m.settings_blocklists_toast_sync_title(),
         m.settings_blocklists_toast_sync_body(),
         'var(--acc)',
       );
       await onSettingsRefresh?.();
     } catch (e) {
-      daemon.addToast(
+      toasts.add(
         m.settings_blocklists_toast_sync_failed_title(),
         e instanceof Error ? e.message : String(e),
         'var(--bad)',

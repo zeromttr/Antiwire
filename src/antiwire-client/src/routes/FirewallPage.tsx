@@ -21,8 +21,10 @@ import {
   FirewallWorkspace,
   type FirewallHost,
 } from '#lib/components/firewall/firewall-workspace.ts';
-import { shallowEqual, useReactive, useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { useReactive, useSelector } from '#lib/state/reactive.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { firewallRules } from '#lib/stores/firewall-rules.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import { api } from '#lib/api/daemon.ts';
 import { m } from '#lib/i18n/messages.ts';
 import styles from './FirewallPage.module.css';
@@ -44,51 +46,33 @@ function setField<T extends object, K extends keyof T>(target: T, key: K, value:
   target[key] = value;
 }
 
-// The host reads the daemon store directly, so it is stable for the page's
-// lifetime; the page subscribes to the same slice below to re-render.
+// The host reads the stores directly, so it is stable for the page's
+// lifetime; the page subscribes to the same slices below to re-render.
 const firewallHost: FirewallHost = {
   get connected() {
-    return daemon.state.connected;
+    return connection.connected;
   },
   get rules() {
-    return daemon.state.rules ?? [];
+    return firewallRules.rules;
   },
   get countryRules() {
-    return daemon.state.countryRules ?? [];
-  },
-  get appSummaries() {
-    return daemon.state.appSummaries ?? [];
+    return firewallRules.countryRules;
   },
   get rulesLoaded() {
-    return daemon.state.rulesLoaded;
-  },
-  get appSummariesLoaded() {
-    return daemon.state.appSummariesLoaded;
+    return firewallRules.loaded;
   },
   get applicationRulesSupported() {
-    return daemon.state.applicationRulesSupported;
+    return firewallRules.applicationRulesSupported;
   },
-  refreshRules: () => daemon.refreshRules(),
-  toast: (title, body, color) => daemon.addToast(title, body, color),
+  refreshRules: firewallRules.refresh,
+  toast: toasts.add,
 };
 
 export default function FirewallPage() {
   const [fw] = useState(() => new FirewallWorkspace(api, firewallHost));
   useReactive(fw);
-  const { connected, enforcementWarning } = useSelector(
-    daemon,
-    (d) => ({
-      connected: d.state.connected,
-      enforcementWarning: d.state.enforcementWarning,
-      rules: d.state.rules,
-      countryRules: d.state.countryRules,
-      appSummaries: d.state.appSummaries,
-      rulesLoaded: d.state.rulesLoaded,
-      appSummariesLoaded: d.state.appSummariesLoaded,
-      applicationRulesSupported: d.state.applicationRulesSupported,
-    }),
-    shallowEqual,
-  );
+  const connected = useSelector(connection, (c) => c.connected);
+  const { enforcementWarning } = useReactive(firewallRules);
 
   useEffect(() => () => fw.dispose(), [fw]);
 
@@ -111,8 +95,7 @@ export default function FirewallPage() {
   // are torn down while it is hidden, and the applications may have changed meanwhile.
   useEffect(() => {
     if (!connected) return;
-    // The page's own summaries query covers the applications; refreshAll would run it too.
-    void daemon.refreshRules().catch(() => {});
+    firewallRules.refreshQuietly();
     void fw.refreshSummaries();
   }, [fw, connected]);
 

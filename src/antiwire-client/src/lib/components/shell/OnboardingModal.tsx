@@ -13,7 +13,8 @@ import {
 } from '#lib/models/onboarding-settings.ts';
 import { stepIn } from '#lib/motion.ts';
 import { useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import { useEnterMotion } from '#lib/use-presence.ts';
 import { AlertsStep } from './onboarding/AlertsStep.tsx';
 import { BlocklistsStep } from './onboarding/BlocklistsStep.tsx';
@@ -58,7 +59,7 @@ export default function OnboardingModal({
     preferRecommended.current = preferRecommendedDefaults;
   });
 
-  const connected = useSelector(daemon, (d) => d.state.connected);
+  const connected = useSelector(connection, (c) => c.connected);
   const current = steps[step];
   const resolverInvalid = onboardingCustomResolverInvalid(choices);
   const primaryBlocked = (step === 1 || step === lastStep) && resolverInvalid;
@@ -157,13 +158,13 @@ export default function OnboardingModal({
       const result = await api.updateSettings(updated);
       if (!result.success) throw new Error(m.onboarding_error_daemon_rejected());
       await onComplete?.();
-      daemon.addToast(
+      toasts.add(
         m.onboarding_toast_complete_title(),
         m.onboarding_toast_complete_body(),
         'var(--ok)',
       );
       if (result.notApplied.length > 0) {
-        daemon.addToast(
+        toasts.add(
           m.settings_toast_not_applied_title(),
           result.notApplied.join('\n'),
           'var(--warn)',

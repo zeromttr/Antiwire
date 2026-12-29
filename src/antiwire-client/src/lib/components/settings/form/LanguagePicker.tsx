@@ -4,7 +4,7 @@ import { m } from '#lib/i18n/messages.ts';
 import { SUPPORTED_LOCALES, type AppLocale } from '#lib/models/locales.ts';
 import { useSelector } from '#lib/state/reactive.ts';
 import { client } from '#lib/stores/client.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import styles from './LanguagePicker.module.css';
 
 interface Props {
@@ -48,7 +48,7 @@ async function onchange(value: string) {
 }
 
 function reportLocaleError(message: string) {
-  daemon.addToast(m.settings_toast_save_failed_title(), message, 'var(--bad)');
+  toasts.add(m.settings_toast_save_failed_title(), message, 'var(--bad)');
 }
 
 export function LanguagePicker({

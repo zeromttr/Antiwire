@@ -10,7 +10,6 @@ import {
   activityWeekRangeSec,
   activityWeekStartSecForOffset,
   buildActivityHeatmapRows,
-  buildActivityHeatmapRowsForWeek,
   activityLevel,
   ACTIVITY_LEVELS,
   cellBackground,
@@ -27,6 +26,10 @@ import {
 /** A week of 24-hour days: what a week is away from a clock change. */
 const WEEK_SECONDS = 7 * 86_400;
 
+/** A week and the noon of its last day, all local. */
+const MONDAY = new Date(2026, 6, 27).getTime();
+const SUNDAY_NOON = new Date(2026, 7, 2, 12).getTime();
+
 /** The heatmap tokens of the two themes, as defined in app.css. */
 const THEME_TOKENS = [
   { name: 'obsidian', activityInactive: '#1d1e23', t1: '#ececef', p1: '#15161b' },
@@ -35,21 +38,18 @@ const THEME_TOKENS = [
 
 describe('activity-heatmap', () => {
   it('builds seven rows with forty-eight slots each', () => {
-    const rows = buildActivityHeatmapRows([], Date.UTC(2026, 7, 2, 15, 0, 0));
+    const rows = buildActivityHeatmapRows([], MONDAY, SUNDAY_NOON);
     expect(rows).toHaveLength(ACTIVITY_DAYS);
     expect(rows.every((row) => row.cells.length === ACTIVITY_BUCKETS_PER_DAY)).toBe(true);
     expect(rows.at(-1)?.isToday).toBe(true);
   });
 
   it('places bucket counts into the matching local slot', () => {
-    const now = Date.UTC(2026, 7, 2, 12, 0, 0);
-    const local = new Date(now);
-    const bucketStart = Math.floor(
-      new Date(local.getFullYear(), local.getMonth(), local.getDate(), 9, 30, 0).getTime() / 1000,
-    );
+    const bucketStart = new Date(2026, 7, 2, 9, 30).getTime() / 1000;
     const rows = buildActivityHeatmapRows(
       [{ bucketStart, eventCount: 4, bytesSent: 50, bytesReceived: 120, blockedCount: 0 }],
-      now,
+      MONDAY,
+      SUNDAY_NOON,
     );
     const today = rows.at(-1);
     const slot = Math.floor((9 * 60 + 30) / (ACTIVITY_BUCKET_SECONDS / 60));
@@ -58,14 +58,11 @@ describe('activity-heatmap', () => {
   });
 
   it('aggregates bytes into the matching local slot', () => {
-    const now = Date.UTC(2026, 7, 2, 12, 0, 0);
-    const local = new Date(now);
-    const bucketStart = Math.floor(
-      new Date(local.getFullYear(), local.getMonth(), local.getDate(), 9, 30, 0).getTime() / 1000,
-    );
+    const bucketStart = new Date(2026, 7, 2, 9, 30).getTime() / 1000;
     const rows = buildActivityHeatmapRows(
       [{ bucketStart, eventCount: 2, bytesSent: 100, bytesReceived: 250, blockedCount: 0 }],
-      now,
+      MONDAY,
+      SUNDAY_NOON,
     );
     const today = rows.at(-1);
     const slot = Math.floor((9 * 60 + 30) / (ACTIVITY_BUCKET_SECONDS / 60));
@@ -129,14 +126,11 @@ describe('activity-heatmap', () => {
   });
 
   it('keeps zero-activity buckets in the heatmap grid', () => {
-    const now = Date.UTC(2026, 7, 2, 12, 0, 0);
-    const local = new Date(now);
-    const bucketStart = Math.floor(
-      new Date(local.getFullYear(), local.getMonth(), local.getDate(), 9, 30, 0).getTime() / 1000,
-    );
+    const bucketStart = new Date(2026, 7, 2, 9, 30).getTime() / 1000;
     const rows = buildActivityHeatmapRows(
       [{ bucketStart, eventCount: 4, bytesSent: 50, bytesReceived: 120, blockedCount: 0 }],
-      now,
+      MONDAY,
+      SUNDAY_NOON,
     );
 
     const cells = rows.flatMap((row) => row.cells);
@@ -185,14 +179,11 @@ describe('activity-heatmap', () => {
   });
 
   it('grays out slots with events but zero bytes', () => {
-    const now = Date.UTC(2026, 7, 2, 12, 0, 0);
-    const local = new Date(now);
-    const bucketStart = Math.floor(
-      new Date(local.getFullYear(), local.getMonth(), local.getDate(), 14, 0, 0).getTime() / 1000,
-    );
+    const bucketStart = new Date(2026, 7, 2, 14).getTime() / 1000;
     const rows = buildActivityHeatmapRows(
       [{ bucketStart, eventCount: 3, bytesSent: 0, bytesReceived: 0, blockedCount: 1 }],
-      now,
+      MONDAY,
+      SUNDAY_NOON,
     );
     const today = rows.at(-1);
     const slot = Math.floor((14 * 60) / (ACTIVITY_BUCKET_SECONDS / 60));
@@ -224,7 +215,7 @@ describe('activity-heatmap', () => {
     const wednesday = new Date(2026, 7, 5, 12, 0, 0).getTime();
     const weekStartMs = startOfLocalWeekMondayMs(wednesday);
     const mondayBucket = Math.floor(new Date(2026, 7, 3, 9, 30, 0).getTime() / 1000);
-    const rows = buildActivityHeatmapRowsForWeek(
+    const rows = buildActivityHeatmapRows(
       [
         {
           bucketStart: mondayBucket,
@@ -302,7 +293,7 @@ describe('activity-heatmap', () => {
       },
       { bucketStart: at(1, 0, 0), eventCount: 3, bytesSent: 5, bytesReceived: 5, blockedCount: 0 },
     ];
-    const rows = buildActivityHeatmapRowsForWeek(
+    const rows = buildActivityHeatmapRows(
       buckets,
       weekStartMs,
       wednesday,
@@ -352,7 +343,7 @@ describe('activity-heatmap', () => {
       { bucketStart: at(1, 0, 0), eventCount: 3, bytesSent: 5, bytesReceived: 5, blockedCount: 0 },
     ];
 
-    const fourHour = buildActivityHeatmapRowsForWeek(
+    const fourHour = buildActivityHeatmapRows(
       buckets,
       weekStartMs,
       wednesday,
@@ -365,7 +356,7 @@ describe('activity-heatmap', () => {
     expect(fourHour[0]?.cells[2]?.bucketSeconds).toBe(14_400);
     expect(fourHour[1]?.cells[0]?.eventCount).toBe(3);
 
-    const daily = buildActivityHeatmapRowsForWeek(
+    const daily = buildActivityHeatmapRows(
       buckets,
       weekStartMs,
       wednesday,
@@ -392,7 +383,7 @@ describe('activity-heatmap', () => {
     const now = new Date(2026, 10, 20, 14, 47).getTime();
     const thisWeek = startOfLocalWeekMondayMs(now);
     const build = (weekStartMs: number, interval: '30m' | '1d') =>
-      buildActivityHeatmapRowsForWeek([], weekStartMs, now, ACTIVITY_INTERVAL_SECONDS[interval]);
+      buildActivityHeatmapRows([], weekStartMs, now, ACTIVITY_INTERVAL_SECONDS[interval]);
     expect(liveCell(build(thisWeek, '30m'), now)?.bucketStart).toBe(
       new Date(2026, 10, 20, 14, 30).getTime() / 1000,
     );
@@ -508,12 +499,7 @@ describe('activity heatmap where the clocks change', () => {
 
   it('builds seven distinct days, each from its own midnight, across the change', () => {
     const tuesdayAfter = new Date(2026, 2, 31, 12).getTime();
-    const rolling = buildActivityHeatmapRows([], tuesdayAfter);
-    const starts = rolling.map((row) => new Date((row.cells[0]?.bucketStart ?? 0) * 1000));
-    expect(starts.map((day) => day.getHours())).toEqual([0, 0, 0, 0, 0, 0, 0]);
-    expect(starts.map((day) => day.getDate())).toEqual([25, 26, 27, 28, 29, 30, 31]);
-
-    const week = buildActivityHeatmapRowsForWeek(
+    const week = buildActivityHeatmapRows(
       [],
       new Date(2026, 2, 23).getTime(),
       tuesdayAfter,

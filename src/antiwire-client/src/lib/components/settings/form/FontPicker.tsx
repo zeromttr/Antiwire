@@ -10,7 +10,7 @@ import {
 } from '#lib/models/fonts.ts';
 import { useSelector } from '#lib/state/reactive.ts';
 import { client } from '#lib/stores/client.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import { systemFonts } from '#lib/stores/system-fonts.ts';
 import { isFontAvailable } from '#lib/utils/font-available.ts';
 import { AppearanceField } from './AppearanceField.tsx';
@@ -28,7 +28,7 @@ const TEXT: Record<FontRole, { label: () => string; description: () => string }>
 };
 
 function reportSaveError(message: string) {
-  daemon.addToast(m.settings_toast_save_failed_title(), message, 'var(--bad)');
+  toasts.add(m.settings_toast_save_failed_title(), message, 'var(--bad)');
 }
 
 /** An installed font's option, its name drawn in the font itself. */

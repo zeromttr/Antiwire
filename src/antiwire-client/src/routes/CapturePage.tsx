@@ -11,20 +11,21 @@ import { createCaptureWorkspace } from '#lib/components/capture/capture-workspac
 import { createCaptureIpc } from '#lib/components/capture/session/capture-ipc.ts';
 import { browserPreviewMode } from '#lib/preview/runtime.ts';
 import { useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import styles from './CapturePage.module.css';
 
 function createWorkspace() {
   return createCaptureWorkspace(
     {
       get connected() {
-        return daemon.state.connected;
+        return connection.connected;
       },
       get connecting() {
-        return daemon.state.connecting;
+        return connection.connecting;
       },
-      connect: () => daemon.connect(),
-      toast: (title, body, color) => daemon.addToast(title, body, color),
+      connect: () => connection.connect(),
+      toast: toasts.add,
     },
     createCaptureIpc(),
   );
@@ -32,8 +33,8 @@ function createWorkspace() {
 
 export default function CapturePage() {
   const [cap] = useState(createWorkspace);
-  const connected = useSelector(daemon, (d) => d.state.connected);
-  const connecting = useSelector(daemon, (d) => d.state.connecting);
+  const connected = useSelector(connection, (c) => c.connected);
+  const connecting = useSelector(connection, (c) => c.connecting);
   // The page itself only needs what its effects depend on; panels select their own slices.
   const configuration = useSelector(cap, (c) => c.configuration);
   const capturing = useSelector(cap, (c) => c.capturing);

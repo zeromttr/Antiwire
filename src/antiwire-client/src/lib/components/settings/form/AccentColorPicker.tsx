@@ -6,7 +6,7 @@ import { m } from '#lib/i18n/messages.ts';
 import { ACCENT_PRESETS, accentPresetById, isCustomAccentId } from '#lib/models/accent-colors.ts';
 import { useSelector } from '#lib/state/reactive.ts';
 import { client } from '#lib/stores/client.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import { fireUiAction } from '#lib/utils/ui-action.ts';
 import styles from './AccentColorPicker.module.css';
 
@@ -51,8 +51,7 @@ export function AccentColorPicker({ onchange, appearance = false }: Props) {
 
   function onSwatchSelect(id: string) {
     fireUiAction(() => select(id), {
-      onError: (message) =>
-        daemon.addToast(m.settings_toast_save_failed_title(), message, 'var(--bad)'),
+      onError: (message) => toasts.add(m.settings_toast_save_failed_title(), message, 'var(--bad)'),
     });
   }
 

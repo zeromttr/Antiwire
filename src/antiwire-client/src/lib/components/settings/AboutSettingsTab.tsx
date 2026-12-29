@@ -14,7 +14,7 @@ import {
   RUNTIME_CREDITS,
   type CreditEntry,
 } from '#lib/models/about-credits.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import { CLIENT_VERSION, REPOSITORY_URL } from '#shared/project.ts';
 import { copyText } from '#lib/utils/clipboard.ts';
 import styles from './AboutSettingsTab.module.css';
@@ -23,13 +23,13 @@ async function copyLicense() {
   try {
     const ok = await copyText(MIT_LICENSE_TEXT.trim());
     if (!ok) throw new Error('Copy failed');
-    daemon.addToast(
+    toasts.add(
       m.settings_about_toast_copied_title(),
       m.settings_about_toast_copied_body(),
       'var(--acc)',
     );
   } catch {
-    daemon.addToast(
+    toasts.add(
       m.settings_about_toast_copy_failed_title(),
       m.settings_about_toast_copy_failed_body(),
       'var(--bad)',

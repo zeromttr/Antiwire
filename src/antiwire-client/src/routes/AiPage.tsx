@@ -37,7 +37,8 @@ import {
 } from '#lib/models/ai-decisions.ts';
 import { playMotion, stepIn } from '#lib/motion.ts';
 import { useReactive, useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { toasts } from '#lib/stores/toasts.ts';
 import type { AiDecision } from '#lib/types/index.ts';
 import { formatDateTime, formatTimeAgo } from '#lib/utils/format.ts';
 import { displayText } from '#lib/utils/index.ts';
@@ -101,13 +102,13 @@ export default function AiPage() {
     () =>
       new AiDecisionsWorkspace(api, {
         get connected() {
-          return daemon.state.connected;
+          return connection.connected;
         },
-        toast: (title, body, color) => daemon.addToast(title, body, color),
+        toast: toasts.add,
       }),
   );
   useReactive(ai);
-  const connected = useSelector(daemon, (d) => d.state.connected);
+  const connected = useSelector(connection, (c) => c.connected);
 
   // `unmount` only cancels in-flight work, so StrictMode's remount picks up again.
   useEffect(() => {

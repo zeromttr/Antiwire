@@ -105,20 +105,6 @@ function bucketLocalSlot(
   return { dayKey: localDayKey(date), slot };
 }
 
-export function buildActivityHeatmapRows(
-  buckets: ActivityBucket[],
-  nowMs: number = Date.now(),
-  intervalSec: number = ACTIVITY_BUCKET_SECONDS,
-): ActivityHeatmapRow[] {
-  const now = new Date(nowMs);
-  const dayStarts: Date[] = [];
-  for (let offset = ACTIVITY_DAYS - 1; offset >= 0; offset -= 1) {
-    dayStarts.push(localDayOffset(now, -offset));
-  }
-
-  return buildRows(dayStarts, buckets, now, intervalSec);
-}
-
 /** Monday (local) of the week containing `nowMs`, at 00:00. */
 export function startOfLocalWeekMondayMs(nowMs: number = Date.now()): number {
   const now = new Date(nowMs);
@@ -199,31 +185,18 @@ export function formatActivityWeekLabel(weekStartSec: number): string {
   return `${weekDayFmt.format(start)} – ${weekDayFmt.format(end)}`;
 }
 
-/**
- * Weekly history view: seven rows starting at the given local Monday, rather
- * than the rolling last-seven-days window. Bucket aggregation is identical;
- * only the day window changes.
- */
-export function buildActivityHeatmapRowsForWeek(
+/** The seven days from the local Monday `weekStartMs`, one row each. */
+export function buildActivityHeatmapRows(
   buckets: ActivityBucket[],
   weekStartMs: number,
   nowMs: number = Date.now(),
   intervalSec: number = ACTIVITY_BUCKET_SECONDS,
 ): ActivityHeatmapRow[] {
   const weekStart = new Date(weekStartMs);
-  const dayStarts: Date[] = [];
-  for (let offset = 0; offset < ACTIVITY_DAYS; offset += 1) {
-    dayStarts.push(localDayOffset(weekStart, offset));
-  }
-  return buildRows(dayStarts, buckets, new Date(nowMs), intervalSec);
-}
-
-function buildRows(
-  dayStarts: Date[],
-  buckets: ActivityBucket[],
-  now: Date,
-  intervalSec: number,
-): ActivityHeatmapRow[] {
+  const dayStarts = Array.from({ length: ACTIVITY_DAYS }, (_, day) =>
+    localDayOffset(weekStart, day),
+  );
+  const todayKey = localDayKey(new Date(nowMs));
   // Every offered interval divides the day evenly (48/24/6/1 slots).
   const slotsPerDay = Math.max(1, Math.round(86_400 / intervalSec));
   const bucketsBySlot = new Map<
@@ -282,7 +255,7 @@ function buildRows(
     }
     return {
       label: dayFormatter.format(dayStart).toUpperCase(),
-      isToday: dayKey === localDayKey(now),
+      isToday: dayKey === todayKey,
       cells,
     };
   });

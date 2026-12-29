@@ -80,11 +80,7 @@ function workspace(options?: {
       const q = href.includes('?') ? href.slice(href.indexOf('?')) : '';
       search = q;
     },
-    refreshRecords:
-      options?.refreshRecords ??
-      mock(async () => {
-        /* no-op */
-      }),
+    refreshRecords: options?.refreshRecords ?? mock(async () => true),
     toast: (title, body, color) => {
       toasts.push([title, body, color]);
     },
@@ -108,7 +104,7 @@ describe('RecordsWorkspace.load', () => {
   });
 
   test('asks the daemon for a blocked page and clears the loading flag', async () => {
-    const refreshRecords = mock(async () => undefined);
+    const refreshRecords = mock(async () => true);
     const { rec } = workspace({ refreshRecords });
     rec.verdict = 'blocked';
     rec.selectedApp = 'Chrome';
@@ -167,7 +163,7 @@ describe('RecordsWorkspace filters', () => {
   });
 
   test('onUrlChange restores an exact application id', () => {
-    const refreshRecords = mock(async () => undefined);
+    const refreshRecords = mock(async () => true);
     const { rec } = workspace({ refreshRecords });
     rec.onUrlChange('?app=Tool&appid=9');
     expect(rec.selectedApp).toBe('Tool');
@@ -178,7 +174,7 @@ describe('RecordsWorkspace filters', () => {
   });
 
   test('selectVerdict ignores a no-op and otherwise reloads', async () => {
-    const refreshRecords = mock(async () => undefined);
+    const refreshRecords = mock(async () => true);
     const { rec } = workspace({ refreshRecords });
     rec.recordsLoading = false;
     rec.selectVerdict('all');
@@ -189,7 +185,7 @@ describe('RecordsWorkspace filters', () => {
   });
 
   test('toggleSort cycles the column and resets the page', async () => {
-    const refreshRecords = mock(async () => undefined);
+    const refreshRecords = mock(async () => true);
     const { rec } = workspace({ refreshRecords });
     rec.toggleSort('port');
     expect(rec.sortKey).toBe('port');
@@ -202,7 +198,7 @@ describe('RecordsWorkspace filters', () => {
   });
 
   test('onUrlChange applies the query and loads once', async () => {
-    const refreshRecords = mock(async () => undefined);
+    const refreshRecords = mock(async () => true);
     const { rec } = workspace({ refreshRecords, search: '?app=Chrome&from=10&to=20' });
     rec.onUrlChange('?app=Chrome&from=10&to=20');
     expect(rec.selectedApp).toBe('Chrome');
@@ -221,7 +217,7 @@ describe('RecordsWorkspace filters', () => {
   });
 
   test('goToNextPage advances by the page size', async () => {
-    const refreshRecords = mock(async () => undefined);
+    const refreshRecords = mock(async () => true);
     const { rec } = workspace({ refreshRecords, logsTotalCount: 400, logs: [log()] });
     rec.recordsLoading = false;
     await rec.goToNextPage();
@@ -232,7 +228,7 @@ describe('RecordsWorkspace filters', () => {
 
 describe('RecordsWorkspace real-time', () => {
   test('subscribes to the traffic stream and refreshes silently per event', async () => {
-    const refreshRecords = mock(async () => undefined);
+    const refreshRecords = mock(async () => true);
     let handler = null as (() => void) | null;
     const unlisten = mock(() => {});
     const subscribeTraffic = mock(async (next: () => void) => {
@@ -270,7 +266,7 @@ describe('RecordsWorkspace real-time', () => {
   });
 
   test('spaces real-time reloads instead of running them back to back', async () => {
-    const refreshRecords = mock(async () => undefined);
+    const refreshRecords = mock(async () => true);
     let handler = null as (() => void) | null;
     const { rec } = workspace({
       refreshRecords,
@@ -376,7 +372,7 @@ describe('RecordsWorkspace paging across reveals and reselection', () => {
   const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
   test('the same URL again keeps the page instead of claiming the first one', async () => {
-    const refreshRecords = mock(async () => undefined);
+    const refreshRecords = mock(async () => true);
     const { rec } = workspace({ refreshRecords, logsTotalCount: 500 });
     rec.onUrlChange('');
     await flush();
@@ -390,7 +386,7 @@ describe('RecordsWorkspace paging across reveals and reselection', () => {
   });
 
   test('picking the selected application again loads its first page', async () => {
-    const refreshRecords = mock(async () => undefined);
+    const refreshRecords = mock(async () => true);
     const { rec, hrefs } = workspace({ refreshRecords, logsTotalCount: 500 });
     rec.onUrlChange('');
     await flush();
@@ -404,7 +400,7 @@ describe('RecordsWorkspace paging across reveals and reselection', () => {
   });
 
   test('a page shown again reloads the page it was on', async () => {
-    const refreshRecords = mock(async () => undefined);
+    const refreshRecords = mock(async () => true);
     const { rec } = workspace({ refreshRecords, logsTotalCount: 500, logs: [log()] });
     rec.onUrlChange('');
     await flush();

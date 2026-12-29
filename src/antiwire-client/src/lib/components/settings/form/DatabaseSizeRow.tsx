@@ -1,12 +1,12 @@
 import { m } from '#lib/i18n/messages.ts';
 import { useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { traffic } from '#lib/stores/traffic.ts';
 import { formatBytes } from '#lib/utils/format.ts';
 import styles from './DatabaseSizeRow.module.css';
 
 /** Read-only row showing how much disk the daemon's history database takes. */
 export function DatabaseSizeRow() {
-  const size = useSelector(daemon, (d) => d.state.stats.databaseSizeBytes);
+  const size = useSelector(traffic, (t) => t.stats.databaseSizeBytes);
   return (
     <div className={styles.row}>
       <div className={styles.text}>

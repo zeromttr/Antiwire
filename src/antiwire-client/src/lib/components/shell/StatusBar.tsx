@@ -11,7 +11,9 @@ import {
   updateFooterView,
 } from '#lib/models/update-status.ts';
 import { shallowEqual, useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { activity } from '#lib/stores/activity.ts';
+import { connection } from '#lib/stores/connection.ts';
+import { traffic } from '#lib/stores/traffic.ts';
 import { updates } from '#lib/stores/updates.ts';
 import { formatBytes, formatThroughput } from '#lib/utils/index.ts';
 import styles from './StatusBar.module.css';
@@ -44,14 +46,13 @@ export function StatusBar({ onShowSetup }: Props) {
   const [debugBuild, setDebugBuild] = useState<boolean>(import.meta.env.DEV);
 
   const live = useSelector(
-    daemon,
-    (d) => ({
-      downloadRate: d.state.downloadRate,
-      uploadRate: d.state.uploadRate,
-      socketsAvailable: d.state.stats.activeConnectionsAvailable,
-      socketsStale: d.state.stats.activeConnectionsStale,
-      activeConnections: d.state.stats.activeConnections,
-      bytesToday: d.state.bytesToday,
+    traffic,
+    ({ downloadRate, uploadRate, stats }) => ({
+      downloadRate,
+      uploadRate,
+      socketsAvailable: stats.activeConnectionsAvailable,
+      socketsStale: stats.activeConnectionsStale,
+      activeConnections: stats.activeConnections,
     }),
     shallowEqual,
   );
@@ -62,7 +63,7 @@ export function StatusBar({ onShowSetup }: Props) {
     : live.socketsStale
       ? m.shell_sockets_stale({ count: live.activeConnections })
       : m.shell_sockets({ count: live.activeConnections });
-  const today = formatBytes(live.bytesToday);
+  const today = formatBytes(useSelector(activity, (a) => a.bytesToday));
 
   useEffect(() => {
     if (!isNative()) return;
@@ -88,7 +89,7 @@ export function StatusBar({ onShowSetup }: Props) {
 
   // The status comes from the daemon, which the shell connects to only after the footer
   // mounts. A reconnect can also be to a daemon that restarted as another version.
-  const connected = useSelector(daemon, (d) => d.state.connected);
+  const connected = useSelector(connection, (c) => c.connected);
   useEffect(() => {
     if (connected) void updates.refresh();
   }, [connected]);
