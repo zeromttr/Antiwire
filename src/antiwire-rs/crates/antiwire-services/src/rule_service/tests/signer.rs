@@ -45,7 +45,10 @@ fn recorded(h: &Harness, id: i32) -> RuleSigner {
 #[test]
 fn a_new_allow_records_who_signed_its_program() {
     for (found, expected) in [
-        (Finding::Verified(signer("Contoso")), known("Contoso")),
+        (
+            Finding::Verified(signer("Contoso").into()),
+            known("Contoso"),
+        ),
         (Finding::Unsigned, RuleSigner::Nobody),
         (Finding::Untrusted, RuleSigner::Nobody),
         (Finding::Expired(signer("Contoso")), RuleSigner::Nobody),

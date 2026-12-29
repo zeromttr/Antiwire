@@ -1,4 +1,4 @@
-//! Checking the Authenticode signature of a Windows executable: the one it carries or, when
+//! Checking the Authenticode signatures of a Windows executable: those it carries or, when
 //! it carries none, that of the catalog that lists it.
 //!
 //! Nothing is fetched: Windows is told to use what it has cached, and revocation is not
@@ -35,7 +35,8 @@ use windows::Win32::Security::Cryptography::{
 };
 use windows::Win32::Security::WinTrust::{
     CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
-    WINTRUST_DATA_0, WINTRUST_DATA_UNION_CHOICE, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL,
+    WINTRUST_DATA_0, WINTRUST_DATA_UNION_CHOICE, WINTRUST_FILE_INFO, WINTRUST_SIGNATURE_SETTINGS,
+    WSS_GET_SECONDARY_SIG_COUNT, WSS_VERIFY_SPECIFIC, WTD_CACHE_ONLY_URL_RETRIEVAL,
     WTD_CHOICE_CATALOG, WTD_CHOICE_FILE, WTD_DISABLE_MD2_MD4, WTD_REVOCATION_CHECK_NONE,
     WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
@@ -45,7 +46,7 @@ use windows::core::{HRESULT, PCSTR, PCWSTR, s};
 use crate::catalog::CatalogEntry;
 use crate::finding::{Finding, UnknownReason};
 use crate::local_file::LocalFile;
-use crate::signer::{Signer, WindowsSigner};
+use crate::signer::{Signer, Signers, WindowsSigner};
 use crate::struct_size;
 
 /// Where a company is registered, from the country down. The CA/Browser Forum's guidelines
@@ -70,9 +71,13 @@ const ARTIFACT_SIGNING_KINDS: &str = "1.3.6.1.4.1.311.97.1.";
 const ARTIFACT_SIGNING_ROOT: &str =
     "dedb13bcde2375995a1c37bd68a7c4a82af5cbb9c4df821b62d5733009028f07";
 
+/// How many signatures after the first are checked. Each check reads the whole file, and
+/// anyone can add signatures to one, so their number is not left to the file.
+const FURTHER_SIGNATURES: u32 = 3;
+
 /// Checks who signed `file`, which was opened from `path`.
 pub(crate) fn check(file: &LocalFile, path: &Path) -> Finding {
-    let finding = TrustCheck::of_file(file, path).finding();
+    let finding = check_own_signatures(file, path);
     // Any signature in the file, even a broken one, is what the file says of itself.
     if finding != Finding::Unsigned {
         return finding;
@@ -83,6 +88,36 @@ pub(crate) fn check(file: &LocalFile, path: &Path) -> Finding {
         Ok(None) => Finding::Unsigned,
         Err(_) => Finding::Unknown(UnknownReason::CheckFailed),
     }
+}
+
+/// Checks the signatures inside `file`.
+fn check_own_signatures(file: &LocalFile, path: &Path) -> Finding {
+    let first = TrustCheck::of_file(file, path, 0);
+    let further = first.further_signatures().min(FURTHER_SIGNATURES);
+    combine(
+        first.finding(),
+        (1..=further).map(|index| TrustCheck::of_file(file, path, index).finding()),
+    )
+}
+
+/// What the signatures of one file say together, given what each does.
+///
+/// Every signature covers the whole program, so one that is valid vouches for it whatever the
+/// others are: publishers keep an outdated signature beside the current one for old systems,
+/// and anyone can add another. Only a first signature that has been refused is not made up for.
+/// Without a valid one, the first is what the file says of itself.
+fn combine(first: Finding, further: impl Iterator<Item = Finding>) -> Finding {
+    if matches!(first, Finding::Distrusted | Finding::Unsigned) {
+        return first;
+    }
+    let verified =
+        std::iter::once(first.clone())
+            .chain(further)
+            .filter_map(|finding| match finding {
+                Finding::Verified(signers) => Some(signers.first().clone()),
+                _ => None,
+            });
+    Signers::collect(verified).map_or(first, Finding::Verified)
 }
 
 /// Whether `path` is inside an app package, whose files are signed for by the package.
@@ -176,6 +211,8 @@ fn classify(status: HRESULT, last_error: HRESULT, chain_errors: Option<u32>) -> 
 /// <https://learn.microsoft.com/windows/win32/api/wintrust/ns-wintrust-wintrust_data>.
 struct TrustCheck<'file> {
     data: WINTRUST_DATA,
+    /// Boxed like the subject, because Windows is given a pointer to it.
+    signature: Box<WINTRUST_SIGNATURE_SETTINGS>,
     status: HRESULT,
     last_error: HRESULT,
     subject: Subject<'file>,
@@ -217,8 +254,8 @@ impl Subject<'_> {
 }
 
 impl<'file> TrustCheck<'file> {
-    /// Checks the signature inside `file`.
-    fn of_file(file: &'file LocalFile, path: &Path) -> Self {
+    /// Checks the signature at `index` inside `file`, where the first one is 0.
+    fn of_file(file: &'file LocalFile, path: &Path, index: u32) -> Self {
         let path = wide(path);
         let information = Box::new(WINTRUST_FILE_INFO {
             cbStruct: struct_size::<WINTRUST_FILE_INFO>(),
@@ -232,6 +269,7 @@ impl<'file> TrustCheck<'file> {
                 information,
                 _path: path,
             },
+            index,
         )
     }
 
@@ -259,10 +297,11 @@ impl<'file> TrustCheck<'file> {
                 _path: path,
                 _entry: entry,
             },
+            0,
         )
     }
 
-    fn run(file: &'file LocalFile, subject: Subject<'file>) -> Self {
+    fn run(file: &'file LocalFile, subject: Subject<'file>, signature: u32) -> Self {
         let mut check = Self {
             data: WINTRUST_DATA {
                 cbStruct: struct_size::<WINTRUST_DATA>(),
@@ -273,6 +312,13 @@ impl<'file> TrustCheck<'file> {
                     | WTD_DISABLE_MD2_MD4,
                 ..WINTRUST_DATA::default()
             },
+            // <https://learn.microsoft.com/windows/win32/api/wintrust/ns-wintrust-wintrust_signature_settings>
+            signature: Box::new(WINTRUST_SIGNATURE_SETTINGS {
+                cbStruct: struct_size::<WINTRUST_SIGNATURE_SETTINGS>(),
+                dwIndex: signature,
+                dwFlags: WSS_VERIFY_SPECIFIC | WSS_GET_SECONDARY_SIG_COUNT,
+                ..WINTRUST_SIGNATURE_SETTINGS::default()
+            }),
             status: HRESULT(0),
             last_error: HRESULT(0),
             subject,
@@ -292,10 +338,11 @@ impl<'file> TrustCheck<'file> {
     ) -> i32 {
         self.data.dwStateAction = action;
         (self.data.dwUnionChoice, self.data.Anonymous) = self.subject.describe();
+        self.data.pSignatureSettings = &raw mut *self.signature;
         let mut policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
         // SAFETY: `data` is initialized for what `subject` describes, and everything that points
-        // to, the handles included, is valid for as long as `self`. The window handle says there
-        // is no user to ask.
+        // to, the handles and the signature settings included, is valid for as long as `self`.
+        // The window handle says there is no user to ask.
         unsafe {
             WinVerifyTrust(
                 HWND(INVALID_HANDLE_VALUE.0),
@@ -305,9 +352,14 @@ impl<'file> TrustCheck<'file> {
         }
     }
 
+    /// How many signatures the subject has after its first one.
+    fn further_signatures(&self) -> u32 {
+        self.signature.cSecondarySigs
+    }
+
     fn finding(&self) -> Finding {
         match classify(self.status, self.last_error, self.chain_errors()) {
-            Verdict::Verified => self.signer().map(Finding::Verified),
+            Verdict::Verified => self.signer().map(|signer| Finding::Verified(signer.into())),
             Verdict::Expired => self.signer().map(Finding::Expired),
             Verdict::Unsigned => Some(Finding::Unsigned),
             Verdict::Invalid => Some(Finding::Invalid),
@@ -602,16 +654,64 @@ mod tests {
 
     #[test]
     fn a_signed_program_names_its_publisher() {
-        let Finding::Verified(signer) = check_file(&kernel()) else {
+        let Finding::Verified(signers) = check_file(&kernel()) else {
             panic!("the kernel is {}", check_file(&kernel()));
         };
-        assert_eq!(signer.to_string(), "Microsoft Corporation");
-        assert!(
-            signer.to_key().contains(r#""microsoft_root":true"#),
-            "{}",
-            signer.to_key()
+        assert_eq!(signers.to_string(), "Microsoft Corporation");
+        let key = signers.first().to_key();
+        assert!(key.contains(r#""microsoft_root":true"#), "{key}");
+        assert_eq!(check_damaged(|_| {}), Finding::Verified(signers));
+    }
+
+    #[test]
+    fn a_signature_that_is_not_there_is_no_valid_one() {
+        let path = kernel();
+        let file = LocalFile::open(&path).expect("open");
+        let count = TrustCheck::of_file(&file, &path, 0).further_signatures();
+        let beyond = TrustCheck::of_file(&file, &path, count + 1).finding();
+        assert!(!matches!(beyond, Finding::Verified(_)), "{beyond}");
+    }
+
+    #[test]
+    fn a_valid_signature_is_enough_unless_the_first_was_refused() {
+        let signer = |name: &str| -> Signer {
+            WindowsSigner {
+                organization: Some(name.to_owned()),
+                ..WindowsSigner::default()
+            }
+            .into()
+        };
+        let by = |name: &str| Finding::Verified(signer(name).into());
+        let both = Finding::Verified(
+            Signers::collect([signer("Contoso"), signer("Fabrikam")]).expect("two"),
         );
-        assert_eq!(check_damaged(|_| {}), Finding::Verified(signer));
+        for (first, further, expected) in [
+            (by("Contoso"), vec![], by("Contoso")),
+            (by("Contoso"), vec![by("Fabrikam")], both.clone()),
+            (
+                by("Contoso"),
+                vec![Finding::Invalid, by("Fabrikam"), Finding::Untrusted],
+                both,
+            ),
+            (Finding::Untrusted, vec![by("Contoso")], by("Contoso")),
+            (Finding::Invalid, vec![by("Contoso")], by("Contoso")),
+            (
+                Finding::Distrusted,
+                vec![by("Contoso")],
+                Finding::Distrusted,
+            ),
+            (
+                Finding::Untrusted,
+                vec![Finding::Invalid],
+                Finding::Untrusted,
+            ),
+        ] {
+            assert_eq!(
+                combine(first.clone(), further.clone().into_iter()),
+                expected,
+                "{first} and {further:?}"
+            );
+        }
     }
 
     #[test]
@@ -653,13 +753,13 @@ mod tests {
         let path = listed_program();
         let file = LocalFile::open(&path).expect("open");
         assert_eq!(
-            TrustCheck::of_file(&file, &path).finding(),
+            TrustCheck::of_file(&file, &path, 0).finding(),
             Finding::Unsigned
         );
-        let Finding::Verified(signer) = check(&file, &path) else {
+        let Finding::Verified(signers) = check(&file, &path) else {
             panic!("{} is {}", path.display(), check(&file, &path));
         };
-        assert_eq!(signer.to_string(), "Microsoft Corporation");
+        assert_eq!(signers.to_string(), "Microsoft Corporation");
     }
 
     /// The catalog lists what is in the file, so a copy elsewhere is as good, and one that was

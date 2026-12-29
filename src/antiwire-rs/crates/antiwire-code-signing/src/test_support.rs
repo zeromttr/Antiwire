@@ -75,7 +75,7 @@ impl ScriptedSignatures {
 
     /// Puts a file at `path` signed by the company of that name.
     pub fn put_signed(&self, path: impl AsRef<Path>, company: &str) {
-        self.put(path, Finding::Verified(signer(company)));
+        self.put(path, Finding::Verified(signer(company).into()));
     }
 
     /// Removes the file at `path`.

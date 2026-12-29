@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::signer::Signer;
+use crate::signer::{Signer, Signers};
 use crate::stamp::FileStamp;
 
 /// What checking the signature of a file found.
@@ -11,8 +11,8 @@ use crate::stamp::FileStamp;
 /// findings that say something about the signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finding {
-    /// The operating system accepted the signature.
-    Verified(Signer),
+    /// The operating system accepted a signature of each of these.
+    Verified(Signers),
     /// The file carries no signature.
     Unsigned,
     /// Signed without an identity, as macOS lets anyone do.
@@ -35,7 +35,7 @@ pub enum Finding {
 impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Verified(signer) => write!(f, "signed by {signer}"),
+            Self::Verified(signers) => write!(f, "signed by {signers}"),
             Self::Unsigned => f.write_str("not signed"),
             Self::AdHoc => f.write_str("signed without naming a publisher"),
             Self::Invalid => {

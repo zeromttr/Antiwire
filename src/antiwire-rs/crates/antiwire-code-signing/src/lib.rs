@@ -24,7 +24,7 @@ mod catalog;
 mod codesign;
 
 pub use finding::{Finding, UnknownReason, Verification};
-pub use signer::{Comparison, Signer};
+pub use signer::{Comparison, Signer, Signers};
 pub use verifier::{SignatureVerifier, SystemVerifier};
 
 /// Whether this operating system has signatures on executables to check.

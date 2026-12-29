@@ -123,9 +123,9 @@ mod tests {
     #[test]
     fn apples_own_programs_are_signed_by_apple() {
         let verification = SystemVerifier.verify(Path::new("/bin/ls"));
-        let Finding::Verified(signer) = verification.finding else {
+        let Finding::Verified(signers) = verification.finding else {
             panic!("ls is {}", verification.finding);
         };
-        assert_eq!(signer.to_string(), "Apple as com.apple.ls");
+        assert_eq!(signers.to_string(), "Apple as com.apple.ls");
     }
 }

@@ -27,8 +27,17 @@ enum Identity {
     Apple(AppleSigner),
 }
 
-/// How a signer relates to one recorded earlier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Everyone who has validly signed one file, in the order of its signatures.
+///
+/// Each vouches for the whole file, so the signer to look for may be any of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signers {
+    first: Signer,
+    others: Vec<Signer>,
+}
+
+/// How a signer relates to one recorded earlier, the closest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Comparison {
     /// The same signer.
     Same,
@@ -64,6 +73,67 @@ impl Signer {
             (Identity::Apple(recorded), Identity::Apple(now)) => recorded.compare_to(now),
             _ => Comparison::Different,
         }
+    }
+}
+
+impl Signers {
+    /// `None` when `signers` is empty.
+    #[cfg(windows)]
+    pub(crate) fn collect(signers: impl IntoIterator<Item = Signer>) -> Option<Self> {
+        let mut signers = signers.into_iter();
+        Some(Self {
+            first: signers.next()?,
+            others: signers.collect(),
+        })
+    }
+
+    /// The signer that stands for the file where only one can be recorded.
+    #[must_use]
+    pub const fn first(&self) -> &Signer {
+        &self.first
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Signer> {
+        std::iter::once(&self.first).chain(&self.others)
+    }
+
+    /// The one of these that comes closest to `recorded`, and what it is to that signer.
+    #[must_use]
+    pub fn closest_to(&self, recorded: &Signer) -> (Comparison, &Signer) {
+        self.others.iter().fold(
+            (recorded.compare_to(&self.first), &self.first),
+            |closest, signer| {
+                let comparison = recorded.compare_to(signer);
+                if comparison < closest.0 {
+                    (comparison, signer)
+                } else {
+                    closest
+                }
+            },
+        )
+    }
+}
+
+impl From<Signer> for Signers {
+    fn from(first: Signer) -> Self {
+        Self {
+            first,
+            others: Vec::new(),
+        }
+    }
+}
+
+/// The signers' names, each once.
+impl fmt::Display for Signers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut names: Vec<String> = Vec::new();
+        for signer in self.iter() {
+            let name = signer.to_string();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        f.write_str(&names.join(" and "))
     }
 }
 
@@ -133,6 +203,45 @@ mod tests {
         ] {
             assert_eq!(Signer::from_key(&unreadable), None, "{unreadable}");
         }
+    }
+
+    /// A file is often signed twice by one publisher, and a second one may add a signature.
+    #[test]
+    fn any_signer_of_a_file_can_be_the_one_looked_for() {
+        let company = |name: &str, issuer: &str| -> Signer {
+            WindowsSigner {
+                organization: Some(name.to_owned()),
+                issuer_key: issuer.to_owned(),
+                ..WindowsSigner::default()
+            }
+            .into()
+        };
+        let recorded = company("Contoso", "ab");
+        let signed = |first: &Signer, other: &Signer| Signers {
+            first: first.clone(),
+            others: vec![other.clone()],
+        };
+        let stranger = company("Fabrikam", "ab");
+        let doubtful = company("Contoso", "another");
+        for (signers, expected) in [
+            (signed(&recorded, &stranger), (Comparison::Same, &recorded)),
+            (signed(&stranger, &recorded), (Comparison::Same, &recorded)),
+            (
+                signed(&stranger, &doubtful),
+                (Comparison::Ambiguous, &doubtful),
+            ),
+            (
+                signed(&stranger, &apple()),
+                (Comparison::Different, &stranger),
+            ),
+        ] {
+            assert_eq!(signers.closest_to(&recorded), expected, "{signers}");
+        }
+        assert_eq!(
+            signed(&recorded, &stranger).to_string(),
+            "Contoso and Fabrikam"
+        );
+        assert_eq!(signed(&recorded, &doubtful).to_string(), "Contoso");
     }
 
     #[test]
