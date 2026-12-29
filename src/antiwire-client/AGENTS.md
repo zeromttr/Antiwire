@@ -64,8 +64,8 @@ bun run package:dir  # unpacked app in dist/, which the installers package
 | `src/shell/` | The app frame around the pages, and the pages it keeps mounted (`kept-pages.ts`). |
 | `src/lib/bridge.ts` | The renderer's only path to the main process. |
 | `src/lib/api/` | Typed wrappers over the bridge: `daemon.ts` (every daemon command), `normalize.ts`, `client-settings.ts`. |
-| `src/lib/stores/` | Long-lived state as `Reactive` classes: `daemon.ts` (the per-second refresh), `client.ts` (preferences), `updates.ts`, icon caches, chart history. |
-| `src/lib/state/` | The reactivity primitive: `reactive.ts` (`Reactive`, `useSelector`) and `tracked.ts`. |
+| `src/lib/stores/` | Long-lived state as `Reactive` classes, one per feature: `connection.ts` (the link to the daemon), `traffic.ts` (the per-second refresh), `records.ts`, `analytics.ts`, `firewall-rules.ts`, `alert-feed.ts`, `activity.ts`, `active-apps.ts`, `client.ts` (preferences), `updates.ts`, `toasts.ts`, icon caches, chart history. `saved-history.ts` tells them what was deleted, and `poll.ts` repeats a read while somebody can see it. |
+| `src/lib/state/` | The reactivity primitive: `reactive.ts` (`Reactive`, `useSelector`) and `tracked.ts`. `epoch.ts` (`Epoch`) says whether the answer to a request is still wanted. |
 | `src/lib/models/` | Pure logic with no React or I/O, most with a test beside them: sorting, validation, settings mapping, chart data, theme, update status. |
 | `src/lib/components/` | Components by feature (`dashboard`, `records`, `firewall`, `analytics`, `alerts`, `ai`, `capture`, `network`, `blocklists`, `settings`, `shell`), plus `charts` (hand-written SVG) and `ui` (shared controls). |
 | `src/lib/utils/` | Small shared helpers: formatting, errors, clipboard, paths, URLs. |
@@ -88,7 +88,7 @@ bun run package:dir  # unpacked app in dist/, which the installers package
   (`download_capture`, `export_logs`) accept only a destination the native save dialog returned,
   once. Do not add a command that writes to a path taken from the renderer.
 - **One state primitive.** Renderer state uses `Reactive` and `useSelector`. Select the
-  narrowest slice: the daemon store updates every second.
+  narrowest slice: the traffic store updates every second.
 - **Every catalog has exactly the English keys.** A test enforces it, so add, rename or remove a
   message key in all 24 files under `messages/`.
 

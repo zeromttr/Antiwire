@@ -10,8 +10,7 @@ public API, each platform backend, and the accounting limits.
 
 ## Workspace
 
-**Edition 2024**, MSRV 1.90, its own `Cargo.lock`. Run commands from this directory; `cargo fmt`
-from `src/antiwire-rs` reformats these crates to edition-2021 style.
+**Edition 2024**, MSRV 1.90, its own `Cargo.lock`. Run commands from this directory.
 
 ```bash
 cargo fmt
@@ -27,10 +26,10 @@ cargo run -p netmetrics --example basic
 
 | Crate | What it holds |
 |---|---|
-| `netmetrics` | The public API. `collector/` owns the flow and process tables: `engine.rs` applies native events, with no thread or clock of its own, `worker.rs` is the thread that drains them and runs the timers, `supervisor.rs` restarts the backend, `hold.rs` holds new Windows flows until their owner settles, and `journal.rs` records the releases for the attribution harness; `config.rs` its builder options; `sockets.rs` and `active.rs` are the point-in-time socket-table helpers; `owner_cache/` and `endpoint_owner.rs` answer "which process owned this endpoint"; `dns_divert.rs` is the port-53 divert; `attribution.rs` reports attribution diagnostics. |
-| `netmetrics-core` | Everything platform-independent. `flow/` is the flow table (`attribution.rs`, `lifecycle.rs`), `process.rs` the process table, `coalescer.rs` merges byte deltas, `dns.rs` is `DnsHintMap`, `dns_parse.rs`, `dns_caller.rs` and `dns_transaction.rs` decode DNS and match answers to askers, `endpoint_owner/` is the bounded ownership history, `dns_divert.rs` the divert rules every backend shares, `types.rs` the event types, and `expiring_map.rs` and `clock_lag.rs` small shared structures. |
+| `netmetrics` | The public API. `collector/` owns the flow and process tables: `engine.rs` applies native events, with no thread or clock of its own, `worker.rs` is the thread that drains them and runs the timers, `supervisor.rs` restarts the backend, and `system_resolver.rs` knows the resolvers that ask for other processes; `config.rs` its builder options; `owners.rs` answers which process had a PID and which asked a DNS question, `client_socket.rs` who sent a request to a server on this host, and `dns_hints.rs` which name a connection went to; `owner_cache.rs` shares socket-table snapshots between lookups; `active.rs` counts open sockets; `dns_divert.rs` is the port-53 divert and `windivert.rs` the switch for its driver; `attribution.rs` reports attribution diagnostics. |
+| `netmetrics-core` | Everything platform-independent. `flow/` is the flow table (`attribution.rs`, `lifecycle.rs`), `process.rs` the process table, `coalescer.rs` merges byte deltas, `dns.rs` is `DnsHintMap`, `dns_parse.rs`, `dns_caller.rs` and `dns_transaction.rs` decode DNS and match answers to askers, `dns_queries.rs` finds who asked a question, `endpoint_owner.rs` is the bounded ownership history, `dns_divert.rs` the divert rules every backend shares, `types.rs` the event types, and `expiring_map.rs` and `clock_lag.rs` small shared structures. |
 | `netmetrics-sys` | The private contract backends implement: `backend.rs` (the trait and `BackendEvent`), `wire.rs` (the 64-byte `NMT1` ring record decoder), `sink.rs`, `stop.rs`, `poll.rs`. |
-| `netmetrics-windows` | `windows/` is the ETW backend: `kernel_trace.rs` (TCP/IP), `process_trace.rs`, `dns_trace.rs` (DNS-Client), `session.rs`, and `fallback.rs` (IP Helper snapshots). `owner_module/` reads socket owners from the IP Helper tables. `windivert_package.rs` and `windivert_handle.rs` load WinDivert, which only `dns_divert/` uses. `process_image.rs` resolves executables, `device_path.rs` gives their images as Win32 paths, `session_names.rs` names the ETW sessions. |
+| `netmetrics-windows` | `windows/` is the ETW backend. One session records everything, in the order it was logged: `kernel_trace.rs` describes it and `session.rs` runs it. `network.rs` decodes the kernel's network events, `process_trace.rs`, `tcpip_trace.rs` and `dns_trace.rs` those of Kernel-Process, TCPIP and DNS-Client. `flush.rs` and `marker.rs` deliver events ahead of the flush timer, `orphan_sweep.rs` stops sessions whose process has exited, and `fallback.rs` polls IP Helper while ETW is down. `owner_module/` reads socket owners from the IP Helper tables. `windivert_package.rs` and `windivert_handle.rs` load WinDivert, which only `dns_divert/` uses. `process_image.rs` resolves executables, `device_path.rs` gives their images as Win32 paths, `session_names.rs` names the ETW session. |
 | `netmetrics-linux` | `linux/ebpf` is the Aya loader, `linux/procfs` the fallback, `linux/process` the process lookups, `dns_sniffer.rs` the AF_PACKET UDP/53 capture, `dns_divert.rs` the divert. The kernel programs are in `ebpf/`. |
 | `netmetrics-macos` | `pktap.rs` and `bpf_records.rs` read PKTAP through a BPF device; `macos.rs` is the backend and its netstat2 fallback; `dns_divert.rs` the divert. |
 
@@ -148,17 +147,19 @@ loader.
 
 ## ETW sessions outlive their process
 
-The `netmetrics` and `netmetrics-dns` sessions are kernel-owned and survive the process that
-started them. A stale session makes every later start fail with `ERROR_ALREADY_EXISTS`, which
-once caused a silent fallback with no byte accounting. The backend now clears a stale session
-and retries once. **Running an elevated collector test stops the session a running daemon is
-using**; restart the daemon afterwards.
+An ETW session belongs to the system and keeps running when its process exits without stopping
+it. So each collector names its session after its own process and run (`session_names.rs`), and
+one that starts stops the sessions named that way whose process has exited (`orphan_sweep.rs`).
+It leaves every other session alone, so an elevated collector test does not disturb a running
+daemon. Windows allows eight system loggers at once, and each collector uses one.
+
+**Keep one session.** A flow is named as it opens because a process's start is delivered before
+its connections. A second session delivers in its own time, and loses that order.
 
 ## Elevated tests
 
 All are `#[ignore]`d. Run them with the
-[Windows procedure](../../AGENTS.md#on-windows), building in this workspace, so `$exe` comes from
-`target\debug\deps\` here. For a unit test inside a crate, pass its name before `--ignored`.
+[Windows procedure](../../AGENTS.md#on-windows), building in this workspace. For a unit test inside a crate, pass its name before `--ignored`.
 `scripts/run-elevated-windows-tests.ps1` runs `native_windows` from a shell that is already
 elevated.
 
@@ -167,9 +168,14 @@ elevated.
 | `netmetrics/tests/attribution.rs` | An elevated Windows shell or root on Linux; scores how often flows and DNS questions are named for the process that made them |
 | `netmetrics/tests/native_windows.rs` | Kernel ETW, plus DNS access for one case |
 | `netmetrics/tests/native_linux.rs` | Linux BTF plus `CAP_BPF`/`CAP_PERFMON` (or `CAP_SYS_ADMIN`) and `CAP_NET_RAW` |
+| `netmetrics/tests/native_unix.rs` | root with working eBPF on Linux, or `NETMETRICS_PKTAP_INTERFACE` on macOS |
+| `netmetrics/tests/pktap_fallback.rs` | macOS, with `NETMETRICS_PKTAP_INTERFACE` naming an interface that cannot be created |
+| `netmetrics/tests/dns_divert.rs` | root; installs the port-53 divert and binds ports 53 and 853 on loopback |
 | `netmetrics/tests/endpoint_owner.rs` | root with working eBPF on Linux, or `NETMETRICS_PKTAP_INTERFACE` on macOS |
+| `netmetrics` `client_socket::live` tests | Administrator; each starts a collector and checks who sent requests over loopback |
 | `netmetrics-windows` `owner_module` live test | Enumerates the live TCP table |
-| `netmetrics-windows` `process_trace` tests | Administrator; each starts its own process-image ETW session |
+| `netmetrics-windows` `windows::` tests | Administrator; each starts ETW sessions of its own |
+| `netmetrics-windows` `dns_block` live tests | Administrator; one asks public resolvers and **refuses direct DNS for every other program** for a few seconds |
 | `netmetrics-windows` `dns_divert` live tests | Administrator; open the WinDivert driver and bind the local DNS port |
 
 `attribution.rs` is a diagnostic, not an assertion. Read the numbers it prints, not the pass

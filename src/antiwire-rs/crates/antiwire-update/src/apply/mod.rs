@@ -1,6 +1,6 @@
 //! The swap, run by the one-shot helper process.
 //!
-//! Steps, from `tasks/update-plan.md`:
+//! Steps:
 //!
 //! 1. Accept only a `pending` request in phase `Requested` with a matching id;
 //!    move it to `Swapping` and store before touching the service.

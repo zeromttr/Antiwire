@@ -6,7 +6,7 @@ it must not depend on any `antiwire-*` crate.
 
 Project-wide rules are in the [root guide](../../../../AGENTS.md); elevation and the Docker
 images are in the [antiwire-rs guide](../../AGENTS.md#elevated-tests). `README.md` documents the
-public API, and `docs/architecture.md` the ownership markers and lifecycle.
+public API and rule ownership.
 
 ## Workspace
 
@@ -114,5 +114,4 @@ All are `#[ignore]`d. They create rules in dedicated test namespaces and remove 
 | `firew-macos/tests/live_macos.rs` | root; changes live PF state in its own anchor | `sudo cargo test -p firew-macos --test live_macos -- --ignored --test-threads=1 --nocapture` |
 
 `live_inetfw_address_set_ceiling` is a slow measurement, not a check; the wrapper skips it, and
-`scripts/measure-inetfw-address-ceiling.ps1` runs it on its own. `docs/testing.md` has the full
-tiers, including the feature-matrix checks.
+`scripts/measure-inetfw-address-ceiling.ps1` runs it on its own.
