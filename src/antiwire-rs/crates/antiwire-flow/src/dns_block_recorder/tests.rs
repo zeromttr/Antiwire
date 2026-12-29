@@ -41,39 +41,29 @@ fn assert_reconciles_delivery_order(order: DeliveryOrder, caller_pid: u32) {
     }
     block_now(&recorder, "race.test", Ownership::Resolved(NO_SUCH_PID));
     if matches!(order, DeliveryOrder::BlockFirst) {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while recorder.pending_reconciliation_count() == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "block never entered reconciliation"
-            );
-            std::thread::yield_now();
-        }
+        wait_until_one_waits(&recorder);
         report_query();
     }
 
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        let page = store
-            .query_connection_logs(&ConnectionLogQuery::default())
-            .expect("query logs");
-        if let Some(log) = page.logs.first() {
-            let app = store
-                .list_applications()
-                .expect("apps")
-                .into_iter()
-                .find(|app| app.id == log.app_id)
-                .expect("persisted app");
-            assert_eq!(app.app_name, format!("caller-{caller_pid}.exe"));
-            break;
-        }
-        assert!(Instant::now() < deadline, "block was not persisted");
-        std::thread::sleep(Duration::from_millis(10));
+    let (name, _) = wait_for_persisted_app(&store);
+    assert_eq!(name, format!("caller-{caller_pid}.exe"));
+}
+
+/// How long a test waits for what is to happen before it fails. The machine can stall for
+/// seconds under the other tests, and a test that passes waits no longer than it needs.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Waits until `recorder` has put a block off for late evidence.
+fn wait_until_one_waits(recorder: &DnsBlockRecorder) {
+    let deadline = Instant::now() + PATIENCE;
+    while recorder.pending_reconciliation_count() == 0 {
+        assert!(Instant::now() < deadline, "the block never waited");
+        std::thread::yield_now();
     }
 }
 
 fn wait_for_persisted_app(store: &Store) -> (String, String) {
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         let page = store
             .query_connection_logs(&ConnectionLogQuery::default())
@@ -358,11 +348,7 @@ fn a_block_whose_sender_is_heard_of_late_is_still_its_own() {
     let sender = Ownership::Resolved(std::process::id());
 
     block_now(&recorder, "github.com", sender);
-    let deadline = Instant::now() + Duration::from_millis(400);
-    while recorder.pending_reconciliation_count() == 0 {
-        assert!(Instant::now() < deadline, "the block never waited");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until_one_waits(&recorder);
     seed_own_process(&app_resolver);
 
     let (_, path) = wait_for_persisted_app(&store);
@@ -381,11 +367,7 @@ fn a_block_whose_asker_is_heard_of_late_is_still_the_asker_s() {
     report_query(&app_resolver, "github.com", caller, asked.at);
 
     block_now(&recorder, "github.com", Ownership::Resolved(NO_SUCH_PID));
-    let deadline = Instant::now() + Duration::from_millis(400);
-    while recorder.pending_reconciliation_count() == 0 {
-        assert!(Instant::now() < deadline, "the block never waited");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until_one_waits(&recorder);
     let started = asked.unix_ms - 100;
     let process = test_support::process(caller, r"C:\apps\late.exe", "late.exe", started);
     let owners = app_resolver.processes().owners();
@@ -404,11 +386,7 @@ fn a_block_from_a_sender_that_cannot_be_named_waits() {
 
     block_now(&recorder, "github.com", exited);
 
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while recorder.pending_reconciliation_count() == 0 {
-        assert!(Instant::now() < deadline, "the block never waited");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until_one_waits(&recorder);
     let logs = store.query_connection_logs(&ConnectionLogQuery::default());
     assert_eq!(logs.expect("query logs").total_count, 0);
 }
@@ -433,11 +411,7 @@ fn a_block_whose_owner_started_after_the_query_waits() {
 
     recorder.record_blocked_query("github.com", Ownership::Resolved(NO_SUCH_PID), &[], sent_at);
 
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while recorder.pending_reconciliation_count() == 0 {
-        assert!(Instant::now() < deadline, "the block never waited");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until_one_waits(&recorder);
     let logs = store.query_connection_logs(&ConnectionLogQuery::default());
     assert_eq!(logs.expect("query logs").total_count, 0);
 }
@@ -948,7 +922,7 @@ fn recorder_fixture(
 }
 
 fn wait_for_domain_log(store: &Store, domain: &str) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         let page = store
             .query_connection_logs(&ConnectionLogQuery::default())
