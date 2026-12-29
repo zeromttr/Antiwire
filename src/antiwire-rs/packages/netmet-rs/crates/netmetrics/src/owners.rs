@@ -147,12 +147,6 @@ impl Owners {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether `start_key` settles which process of `pid` is meant
-    /// ([`StartKeyMatch::settled`](netmetrics_core::StartKeyMatch::settled)).
-    pub(crate) fn settled_by_key(&self, pid: u32, start_key: u64) -> Option<bool> {
-        self.processes().with_start_key(pid, start_key).settled()
-    }
-
     /// Records a process reported at `seen`, a moment it ran at.
     pub(crate) fn started(&self, process: ProcessInfo, seen: Timestamp) {
         self.record().started(process, seen);

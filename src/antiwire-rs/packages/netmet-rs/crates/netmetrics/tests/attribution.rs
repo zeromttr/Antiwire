@@ -8,9 +8,9 @@
 //! The lines are joined with the collector's events and scored Correct, Partial, Unknown or
 //! Wrong, and the bytes are compared with those the collector counted for the helper. The
 //! table is printed; nothing is asserted yet. A DNS question is scored by whom the
-//! collector's [`Owners`] put it down to a moment after it was asked. Under each case are the holds it released
-//! (Windows), and under each Wrong, Unknown or Partial line how its flow's holds were
-//! released, from the collector's hold journal.
+//! collector's [`Owners`] put it down to a moment after it was asked. Under each case is how
+//! many of its flows were renamed after they opened, and the first of its lines that scored
+//! Wrong, Unknown or Partial, with each owner their flows were given.
 //!
 //! - `NETMETRICS_ATTRIBUTION_QUOTA`: the events per case, 200 by default.
 //! - `NETMETRICS_ATTRIBUTION_PEER`: the `address:port` of a TCP server on another host for
@@ -23,9 +23,8 @@
 
 use netmetrics::DegradeReason::{BufferOverflow, SnapshotOnly};
 use netmetrics::{
-    Collector, FlowEvent, FlowKey, FlowMeta, HoldCounts, HoldJournal, HoldReason, HoldRelease,
-    Owner, Owners, Ownership, ProcessInfo, Protocol, UnknownCause, attribution_stats, hold_counts,
-    start_hold_journal, take_hold_journal,
+    Collector, FlowEvent, FlowKey, FlowMeta, Owner, Owners, Ownership, ProcessInfo, Protocol,
+    UnknownCause, attribution_stats,
 };
 use netmetrics_core::test_support::moment;
 use netmetrics_core::{Timestamp, unix_now_ms};
@@ -65,7 +64,7 @@ const PER_HELPER: usize = 20;
 /// The helpers that ask DNS questions before the collector is asked about them: `Owners` keeps
 /// the last 4,096 reports of queries, and each name asked gives about 15 on Windows.
 const ASKING: usize = 8;
-/// How long reports of a DNS query can take to arrive: the DNS-Client session delivers what
+/// How long reports of a DNS query can take to arrive: the ETW session delivers what
 /// it has once a second.
 const QUERIES_ARRIVE_WITHIN: Duration = Duration::from_millis(1_500);
 /// The group H12's helpers join, on the loopback interface: one of the addresses for use
@@ -95,66 +94,8 @@ enum Observed {
 /// What a helper made, when it first and last used it, and the bytes it moved.
 type Use = (Observed, u64, u64, u64);
 
-/// The holds released while a case ran, flows and DNS answers apart, by why; the flows
-/// renamed late, and the flows held to wait for their start key, with those settled,
-/// those released at the limit, those that stopped waiting otherwise, and those asked for
-/// again halfway; the UDP flows opened with a start key, opened without one, and keyed
-/// later, the TCPIP flushes asked for UDP binds not yet recorded, and TCPIP's closes of UDP
-/// sockets with no address, unbound and bound. A release up to 300 ms after a case's last
-/// helper is counted under the next case.
-type Holds = (HoldCounts, [u64; 6], [u64; 6]);
-
-/// A case's name, its truth lines, and the holds released while it ran.
-type Case = (&'static str, Vec<Truth>, Holds);
-
-/// The holds released so far: the hold journal's counts, the flows renamed late and those
-/// that waited for their key, and the UDP flows by when they were keyed, with the flushes
-/// asked for their binds and the closes of sockets with no address.
-fn holds() -> Holds {
-    let stats = attribution_stats();
-    let tcp = [
-        stats.holds_corrected_late,
-        stats.holds_awaited_key,
-        stats.holds_awaited_key_settled,
-        stats.holds_awaited_key_expired,
-        stats.holds_awaited_key_other,
-        stats.holds_awaited_key_asked_again,
-    ];
-    let udp = [
-        stats.udp_opened_keyed,
-        stats.udp_opened_keyless,
-        stats.udp_keyed_late,
-        stats.udp_bind_flushes,
-        stats.udp_closes_unbound,
-        stats.udp_bound_closes_unbound,
-    ];
-    (hold_counts(), tcp, udp)
-}
-
-/// The holds released between `before` and `after`.
-fn released_between(before: Holds, after: Holds) -> Holds {
-    let ((before, tcp_before, udp_before), (after, tcp_after, udp_after)) = (before, after);
-    let between =
-        |after: [u64; 6], before: [u64; 6]| std::array::from_fn(|at| after[at] - before[at]);
-    let counts = HoldCounts {
-        flows: between(after.flows, before.flows),
-        dns: between(after.dns, before.dns),
-    };
-    let tcp = std::array::from_fn(|at| tcp_after[at] - tcp_before[at]);
-    let udp = std::array::from_fn(|at| udp_after[at] - udp_before[at]);
-    (counts, tcp, udp)
-}
-
-/// The nonzero counts of `released`, each named by its reason, or `None` when all are zero.
-fn by_reason(released: [u64; 6]) -> Option<String> {
-    let named: Vec<_> = HoldReason::ALL
-        .iter()
-        .zip(released)
-        .filter(|&(_, count)| count > 0)
-        .map(|(why, count)| format!("{count} {why:?}"))
-        .collect();
-    (!named.is_empty()).then(|| named.join(", "))
-}
+/// A case's name and its truth lines.
+type Case = (&'static str, Vec<Truth>);
 
 /// One flow or DNS question as its helper saw it. Times are Unix epoch milliseconds:
 /// `started` is the helper's first clock reading, `first` and `last` bound its use. `bytes`
@@ -323,21 +264,19 @@ fn slice<T>(list: Option<&Vec<T>>) -> &[T] {
 
 /// The collector's events and the truth lines, indexed for the join.
 #[derive(Default)]
-struct Index<'a> {
+struct Index {
     /// Each owner named for a flow, and whether the flow had opened with another.
     owners: HashMap<Join, Vec<(bool, FlowMeta)>>,
     /// Each helper's use of the endpoints: its PID, and when the use began and ended.
     uses: HashMap<Join, Vec<(u32, u64, u64)>>,
     /// The helpers that asked each name.
     askers: HashMap<String, Vec<u32>>,
-    /// How each held flow on the endpoints was released.
-    releases: HashMap<Join, Vec<&'a HoldRelease>>,
     /// The bytes counted on the endpoints for each process, by its PID.
     counted: HashMap<(Join, Option<u32>), u64>,
 }
 
-impl<'a> Index<'a> {
-    fn new<'t>(events: &'a [FlowEvent], truths: impl IntoIterator<Item = &'t Truth>) -> Self {
+impl Index {
+    fn new<'t>(events: &[FlowEvent], truths: impl IntoIterator<Item = &'t Truth>) -> Self {
         let mut index = Self::default();
         // The bytes of each open flow, and its last owner.
         let mut open: HashMap<FlowKey, (u64, FlowMeta)> = HashMap::new();
@@ -456,19 +395,18 @@ impl<'a> Index<'a> {
             format!("{mark}{event} {owner} open {}", meta.opened.unix_ms)
         };
         let owners: Vec<_> = slice(self.owners.get(&key)).iter().map(owner).collect();
-        let (low, high) = (
-            truth.first.saturating_sub(OPEN_BEFORE_MS),
-            truth.last.saturating_add(OPEN_AFTER_MS),
-        );
-        let releases = slice(self.releases.get(&key)).iter();
-        let releases = releases.filter(|release| (low..=high).contains(&release.open_ts));
-        let releases: Vec<_> = releases.map(|release| describe(release)).collect();
-        let held = if releases.is_empty() {
-            "not held (named at its open)".to_owned()
-        } else {
-            releases.join("; ")
+        format!("{truth} <- {}", owners.join("; "))
+    }
+
+    /// Whether the flow of `truth` was renamed after it opened.
+    fn renamed(&self, truth: &Truth) -> bool {
+        let Observed::Flow(key) = &truth.observed else {
+            return false;
         };
-        format!("{truth} <- {} | {held}", owners.join("; "))
+        let key = join(*key);
+        slice(self.owners.get(&key))
+            .iter()
+            .any(|(renamed, meta)| *renamed && self.counts(key, truth, meta))
     }
 
     /// Whether an owner reported for `key` counts for `truth`'s use of it. One that names
@@ -486,24 +424,6 @@ impl<'a> Index<'a> {
         }
         claims(uses, truth.pid, truth.first, truth.last, meta)
     }
-}
-
-/// A held flow's release: its PID and open time, whether it had a start key, what the
-/// process table said of that key, why it was released, and after how long.
-fn describe(release: &HoldRelease) -> String {
-    let key = if release.start_key == 0 { "0" } else { "set" };
-    let table = match release.key_settled {
-        Some(true) => "held",
-        Some(false) => "other",
-        None => "time",
-    };
-    let after = release
-        .held_ms
-        .map_or_else(|| "-".to_owned(), |ms| format!("{ms} ms"));
-    let HoldRelease {
-        pid, open_ts, why, ..
-    } = release;
-    format!("held pid {pid} open {open_ts} key {key} table {table} {why:?} after {after}")
 }
 
 /// Whether `meta` opened during `pid`'s use of the endpoints from `first` to `last` (see
@@ -971,12 +891,8 @@ impl Run {
                 spec.target = shared.to_string();
             }
         }
-        let (mut cases, mut before) = (Vec::new(), holds());
-        let mut measured = |name, truths| {
-            let after = holds();
-            cases.push((name, truths, released_between(before, after)));
-            before = after;
-        };
+        let mut cases = Vec::new();
+        let mut measured = |name, truths| cases.push((name, truths));
         measured("H1 long-lived TCP", run("h1", "tcp:2000", each));
         measured("H2 short TCP, exit 10 ms after", run("h2", "tcp:0", quota));
         measured("H3 unconnected UDP sendto", run("h3", "udp", each));
@@ -1050,8 +966,8 @@ fn discard_server(address: SocketAddr) -> SocketAddr {
 }
 
 /// Waits, 8 s at most, until the collector reports one of the loopback connections this makes
-/// every 250 ms, or a fallback to snapshots. Windows starts its process and DNS sessions later,
-/// so there it then waits for one name's question too, or a report that a session failed.
+/// every 250 ms, or a fallback to snapshots. Windows enables its process and DNS events later,
+/// so there it then waits for one name's question too, or a report that a source failed.
 fn wait_until_collecting(events: &Mutex<Vec<FlowEvent>>, owners: &Owners) {
     let any = |found: &dyn Fn(&FlowEvent) -> bool| events.lock().expect("events").iter().any(found);
     // Without ports, whether it fell back to snapshots.
@@ -1082,7 +998,7 @@ fn wait_until_collecting(events: &Mutex<Vec<FlowEvent>>, owners: &Owners) {
         asked.owner.pid().is_some()
     };
     let ready = || heard() || any(&failed);
-    // Asks again each second: a question asked before the DNS session started is never seen.
+    // Asks again each second: a question asked before DNS-Client was enabled is never seen.
     while cfg!(windows) && !opened(&[]) && !ready() && Instant::now() < deadline {
         let _ = (warmup, 443).to_socket_addrs();
         let left = deadline.saturating_duration_since(Instant::now());
@@ -1125,7 +1041,7 @@ fn percent(part: u64, whole: u64) -> String {
 
 /// Prints each `Degraded` event, those of lost events as one, then each case's counts, each
 /// under its first Wrong and Unknown lines explained.
-fn print_table(cases: &[Case], events: &[FlowEvent], journal: &HoldJournal) {
+fn print_table(cases: &[Case], events: &[FlowEvent]) {
     let mut lost = 0;
     for event in events {
         match event {
@@ -1140,21 +1056,11 @@ fn print_table(cases: &[Case], events: &[FlowEvent], journal: &HoldJournal) {
         "native events lost: {lost}, of them openings, closes and the like by the queue: {}",
         attribution_stats().lifecycle_events_lost
     );
-    let mut index = Index::new(events, cases.iter().flat_map(|(_, truths, _)| truths));
-    if journal.dropped > 0 {
-        println!(
-            "hold journal: {} flow releases past its bound",
-            journal.dropped
-        );
-    }
-    for release in &journal.releases {
-        let held = index.releases.entry(join(release.key)).or_default();
-        held.push(release);
-    }
+    let index = Index::new(events, cases.iter().flat_map(|(_, truths)| truths));
     let header = ["events", "correct", "partial", "unknown", "wrong", "bytes"];
     let header = header.map(|c| format!("{c:>9}"));
     println!("{:<34}{}", "case", header.concat());
-    for (name, truths, released) in cases {
+    for (name, truths) in cases {
         let mut counts = [0_usize; 4];
         let mut explained = Vec::new();
         for truth in truths {
@@ -1177,48 +1083,9 @@ fn print_table(cases: &[Case], events: &[FlowEvent], journal: &HoldJournal) {
         if beyond > 0 {
             println!("  bytes counted for a process that did not move them: {beyond}");
         }
-        let (
-            counts,
-            [
-                late,
-                awaited,
-                awaited_settled,
-                awaited_expired,
-                awaited_other,
-                asked_again,
-            ],
-            [
-                keyed,
-                keyless,
-                keyed_late,
-                flushes,
-                unbound_closes,
-                bound_unbound_closes,
-            ],
-        ) = released;
-        for (kind, released) in [("flow", counts.flows), ("DNS", counts.dns)] {
-            if let Some(reasons) = by_reason(released) {
-                println!("  {kind} holds: {reasons}");
-            }
-        }
-        if *late > 0 {
-            println!("  flows renamed late: {late}");
-        }
-        if *awaited > 0 {
-            println!(
-                "  TCP flows held for their key: {awaited}, settled {awaited_settled}, released at the limit {awaited_expired}, otherwise {awaited_other}; asked for again halfway {asked_again}"
-            );
-        }
-        if keyed + keyless > 0 {
-            let never = keyless.saturating_sub(*keyed_late);
-            println!(
-                "  UDP flows: keyed at open {keyed}, keyed late {keyed_late}, never keyed {never}; TCPIP flushes for their binds {flushes}"
-            );
-        }
-        if unbound_closes + bound_unbound_closes > 0 {
-            println!(
-                "  TCPIP closes with no address: unbound {unbound_closes}, bound {bound_unbound_closes}"
-            );
+        let renamed = truths.iter().filter(|truth| index.renamed(truth)).count();
+        if renamed > 0 {
+            println!("  flows renamed after they opened: {renamed}");
         }
         for line in explained {
             println!("{line}");
@@ -1244,7 +1111,6 @@ fn attribution() {
     // H10's helpers start, and report ready, before the collector does.
     let prestarted = run.plan("h10", "tcp:0", 10, false);
     let prestarted = prestarted.iter().map(Spec::start).collect();
-    start_hold_journal();
     let (mut collector, events) = common::start(
         Collector::builder()
             .owners(&run.owners)
@@ -1266,8 +1132,7 @@ fn attribution() {
     let loading: Vec<_> = loaders.iter().map(Spec::start).collect();
     let mut cases = run.cases(prestarted);
     if !loading.is_empty() {
-        let none = released_between(holds(), holds());
-        cases.push(("background load", release(loading), none));
+        cases.push(("background load", release(loading)));
     }
     match wait_until_caught_up(&events) {
         Some(after) => println!("caught up {} ms after the cases", after.as_millis()),
@@ -1276,9 +1141,8 @@ fn attribution() {
     // Let closes and the last ETW buffers arrive.
     thread::sleep(Duration::from_secs(3));
     collector.stop().expect("stop");
-    let journal = take_hold_journal();
     let events = events.lock().expect("events");
-    print_table(&cases, &events, &journal);
+    print_table(&cases, &events);
 }
 
 /// PID 40, started at 1 000 000 from `C:\t\h1.exe` (or `/t/h1`), with a TCP flow from
@@ -1468,40 +1332,30 @@ fn bytes_are_compared_by_process() {
     assert_eq!(percent(0, 0), "-");
 }
 
-/// A badly scored flow is explained with each owner reported for it, and how each of its
-/// holds during its use was released, or that it was not held. Hold counts are shown by
-/// reason, the zero ones left out.
+/// A badly scored flow is explained with each owner reported for it. An owner given during
+/// another use of its endpoints is not marked as counting for it, nor is the flow then one
+/// that was renamed.
 #[test]
-fn a_flow_is_explained_with_its_holds() {
+fn a_flow_is_explained_with_its_owners() {
     let (key, truth, _) = recorded_flow();
-    let events = [FlowEvent::Opened(key, owner(41, "/t/other", "", 999_900))];
-    let mut index = Index::new(&events, [&truth]);
-    assert!(
-        index
-            .explain(&truth)
-            .ends_with("| not held (named at its open)")
-    );
-    let release = HoldRelease {
-        key,
-        pid: 41,
-        open_ts: 1_000_150,
-        start_key: 7,
-        why: HoldReason::Expired,
-        key_settled: Some(false),
-        held_ms: Some(300),
+    let opened = |opened, pid| {
+        let meta = FlowMeta {
+            opened: moment(opened),
+            ..owner(pid, "/t/other", "", 999_900)
+        };
+        FlowEvent::Opened(key, meta)
     };
-    // A release of another use of the endpoints, long before, is not this flow's.
-    let earlier = HoldRelease {
-        open_ts: 990_000,
-        ..release.clone()
-    };
-    index.releases.insert(join(key), vec![&earlier, &release]);
+    let renamed = FlowEvent::OwnerChanged(key, owner(42, "/t/other", "", 999_900).owner);
+    let events = [opened(990_000, 7), renamed.clone(), opened(1_000_150, 41)];
+    let index = Index::new(&events, [&truth]);
     let explained = index.explain(&truth);
-    let held = " | held pid 41 open 1000150 key set table other Expired after 300 ms";
-    assert!(explained.ends_with(held), "{explained}");
-    assert_eq!(by_reason([0; 6]), None);
-    let counts = by_reason([2, 0, 0, 1, 0, 0]);
-    assert_eq!(counts.as_deref(), Some("2 Settled, 1 DnsFull"));
+    let owners = " <- opened pid 7 /t/other started 999900 key 0 open 990000; \
+                  renamed pid 42 /t/other started 999900 key 0 open 990000; \
+                  *opened pid 41 /t/other started 999900 key 0 open 1000150";
+    assert!(explained.ends_with(owners), "{explained}");
+    assert!(!index.renamed(&truth));
+    let events = [opened(1_000_150, 41), renamed];
+    assert!(Index::new(&events, [&truth]).renamed(&truth));
 }
 
 /// The DNS scorer through the index: a name PIDs 40 and 41 asked, scored for 40.

@@ -1,42 +1,35 @@
-//! Microsoft-Windows-TCPIP in a session of its own: the process behind each socket (D1).
+//! Microsoft-Windows-TCPIP: the process behind each socket (D1).
 //!
 //! The provider's events carry the PID and the process start key of the process that
 //! connected, accepted or bound a socket. They are undocumented, so the source reads only
 //! the events and versions AT0 verified on build 26300, reads every field by name, and
-//! starts only from build 26100 (D27). Its session decodes from the moment it starts; a
-//! self-test then checks that it names this process's own loopback sockets. When the
-//! self-test fails, the session is stopped and the source is reported unavailable. A
-//! session that fails, fails to start or ends is started again later, and every start is
-//! tested again.
-//!
-//! The session is apart from the process session, so a TCPIP provider that cannot be
-//! enabled (Windows allows eight sessions per provider) or that logs a great deal costs
-//! the process session nothing. It shares a buffer across CPUs so a progress
-//! marker follows the events already logged. Keep claims in event-time order.
+//! starts only from build 26100 (D27). Once the provider is enabled in the collector's
+//! session, a self-test checks that it names this process's own loopback sockets. When the
+//! provider cannot be enabled (Windows allows eight sessions per provider) or the self-test
+//! fails, it is disabled and the source is reported unavailable, and both are tried again
+//! later.
 
-mod progress;
+pub(super) mod progress;
 
-use super::flush::{FlushedTrace, TCPIP_EVENTS};
-use super::orphan_sweep::start_sweeping_orphans;
+use super::Providers;
+use super::flush::request_owner_flush;
+use super::marker::MARKERS;
 use super::process_trace::start_key;
-use super::session::{SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
+use super::session::{ManifestProvider, report_decode_error_once};
 use super::session_clock::{EventTime, SessionClock};
-use super::{SideSession, SideTrace, SideTraceKind};
 use crate::flow_owner::{FlowOwner, FlowOwnerCache};
 use crate::retry::RetrySchedule;
 use arc_swap::ArcSwap;
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
-use ferrisetw::provider::{EventFilter, Provider};
+use ferrisetw::provider::Provider;
 use ferrisetw::schema_locator::SchemaLocator;
-use ferrisetw::trace::UserTrace;
 use netmetrics_core::endpoint_owner::{EndpointOwnerFeed, SocketClaim, publish, withdraw};
-use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{
     ATTRIBUTION, AttributionCounters, ClosedUdpSocket, DegradeReason, FlowKey, LocalEndpoint,
     Protocol,
 };
-use netmetrics_sys::{BackendError, BackendEvent, EventSink};
+use netmetrics_sys::{BackendEvent, EventSink};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,10 +40,15 @@ use std::time::{Duration, Instant};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows::core::GUID;
 
-const TCPIP_GUID: &str = "2f07e2ee-15db-40f1-90ef-9d7ba282188a";
-/// `ut:Endpoint`, the keyword that enables the events below.
-const ENDPOINT_KEYWORD: u64 = 0x400;
+/// Microsoft-Windows-TCPIP: [`READ_EVENTS`], informational and with the keyword `ut:Endpoint`.
+pub(super) const TCPIP: ManifestProvider = ManifestProvider::new(
+    GUID::from_u128(0x2f07_e2ee_15db_40f1_90ef_9d7b_a282_188a),
+    4,
+    0x400,
+    &READ_EVENTS,
+);
 /// `TcpAcceptListenerComplete`.
 const TCP_ACCEPT: u16 = 1017;
 /// `TcpConnectTcbComplete`. `TcpConnectTcbProceeding` (1031) names PID 0 in every case
@@ -65,7 +63,7 @@ const UDP_CLOSE_UNBOUND: u16 = 1398;
 /// The UDP closes, each naming its socket by its local address and its endpoint, not its
 /// process.
 const UDP_CLOSES: [u16; 2] = [UDP_CLOSE_BOUND, UDP_CLOSE_UNBOUND];
-/// The events the source reads, and the only ones its session asks for.
+/// The events the source reads, and the only ones the session asks for.
 const READ_EVENTS: [u16; 5] = [
     TCP_ACCEPT,
     TCP_CONNECT,
@@ -77,28 +75,20 @@ const READ_EVENTS: [u16; 5] = [
 /// (D27). AT0 verified the events on 26300; on older builds from 26100 the self-test checks
 /// them.
 const OLDEST_BUILD: u32 = 26_100;
-/// The source the TCPIP session is reported under.
+/// The source TCPIP is reported under.
 const SOURCE: &str = "windows-tcpip";
 /// How long each of the self-test's socket calls may take.
 const PROBE_SOCKET_WAIT: Duration = Duration::from_millis(500);
 /// How long the self-test waits for TCPIP to name its sockets. Long enough for a session
-/// that lags while the system starts many processes, as at boot.
+/// that lags while the system is busy, as at boot.
 const SELF_TEST_WAIT: Duration = Duration::from_secs(5);
 /// How often the self-test flushes the session and looks for its sockets meanwhile.
 const SELF_TEST_STEP: Duration = Duration::from_millis(25);
-/// When to start the session and run the self-test again after the self-test failed, or the
-/// session failed to start or ended: a minute after, then twice as long after each further
-/// failure, up to an hour. A self-test that passes starts the schedule over.
+/// When to enable the provider and run the self-test again after either failed: a minute after,
+/// then twice as long after each further failure, up to an hour.
 fn self_test_retry() -> RetrySchedule {
     RetrySchedule::new(Duration::from_secs(60), Duration::from_secs(60 * 60))
 }
-
-const TCPIP: SideTraceKind = SideTraceKind {
-    label: "TCPIP ETW",
-    source: SOURCE,
-    backend: SOURCE,
-    report_failed_restarts: false,
-};
 
 /// What a process did to a socket, as a TCPIP event names it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -300,11 +290,6 @@ fn windows_build() -> Option<u32> {
     status.is_ok().then_some(info.dwBuildNumber)
 }
 
-/// Whether the source starts on this system: its build is [`OLDEST_BUILD`] or later.
-pub(super) fn runs_on_this_system() -> bool {
-    supported(windows_build())
-}
-
 /// Whether a system of build `build`, if it could be read, starts the source.
 fn supported(build: Option<u32>) -> bool {
     build.is_some_and(|build| build >= OLDEST_BUILD)
@@ -322,22 +307,24 @@ fn unavailable(detail: String) -> BackendEvent {
 #[derive(Clone, Debug)]
 pub(super) struct Readers {
     watch: Arc<SelfTestWatch>,
-    feed: Arc<OwnerFeed>,
+    pub(super) feed: Arc<OwnerFeed>,
 }
 
-/// How long a port whose datagrams' socket had no recorded bind asks for no other flush:
-/// one flush delivers a bind TCPIP has logged, and a socket bound before TCPIP was read
-/// gets none.
-const MISSED_BIND: Duration = Duration::from_secs(5);
-/// Bound on the ports remembered that way.
-const MISSED_BIND_PORTS: usize = 1_024;
+impl Readers {
+    /// Readers of a self-test run by the process `pid`.
+    pub(super) fn new(pid: u32) -> Self {
+        Self {
+            watch: Arc::new(SelfTestWatch::new(pid)),
+            feed: Arc::default(),
+        }
+    }
+}
 
-/// What TCPIP's events tell the kernel session, while the self-test of the session's
-/// latest start has passed.
+/// What TCPIP's events tell the kernel's network events, while the latest self-test has passed.
 #[derive(Debug)]
 pub(super) struct TcpipOwners {
-    /// Set while the self-test of the session's latest start has passed: until then, a
-    /// flow no source names is in fallback mode.
+    /// Set while the latest self-test has passed: until then, a flow no source names is in
+    /// fallback mode.
     verified: AtomicBool,
     /// The collector consumes these at its normal tick. Callbacks only
     /// mark activity, never wait for a table or initiate a scan.
@@ -348,11 +335,7 @@ pub(super) struct TcpipOwners {
     /// claim, superseded by the next connect on that endpoint. Only markers
     /// advance the reader past a batch of queries.
     endpoints: ArcSwap<EndpointOwnerFeed>,
-    /// The ports whose datagrams' socket had no recorded bind, each until [`MISSED_BIND`]
-    /// after the flush that asked for it, or a bind on it. By port alone, since a bind on a
-    /// wildcard address answers for every address.
-    missed_binds: Mutex<ExpiringMap<u16, ()>>,
-    /// Where the flushes asked for are counted: [`ATTRIBUTION`], or a test's own.
+    /// Where the closes that name no address are counted: [`ATTRIBUTION`], or a test's own.
     counters: &'static AttributionCounters,
 }
 
@@ -363,7 +346,6 @@ impl Default for TcpipOwners {
             tcp_active: AtomicBool::default(),
             udp_active: AtomicBool::default(),
             endpoints: ArcSwap::default(),
-            missed_binds: Mutex::new(ExpiringMap::new(MISSED_BIND_PORTS)),
             counters: &ATTRIBUTION,
         }
     }
@@ -393,49 +375,23 @@ impl TcpipOwners {
         self.verified.load(Ordering::Acquire)
     }
 
-    /// Publish a fresh history only once the session has passed its self-test. Returns when
-    /// that was: what TCPIP logs from then on is read, and what it delivered before is not.
-    fn start_reading(&self) -> Instant {
+    /// Publish a fresh history only once a self-test has passed: what TCPIP logs from then on
+    /// is read, and what it delivered before is not.
+    fn start_reading(&self) {
         self.verified.store(true, Ordering::Release);
-        let since = Instant::now();
         self.reset_endpoints();
-        since
     }
 
-    /// A lost event may have replaced an owner. Invalidate both protocols,
-    /// including the history held by lookups still waiting for delivery.
-    fn reset_endpoints(&self) {
-        let feed = Arc::new(EndpointOwnerFeed::default().with_hurry(|| TCPIP_EVENTS.request()));
+    /// A lost event may have replaced an owner: a UDP close or a TCP connect. Invalidate both
+    /// protocols, including the history held by lookups still waiting for delivery.
+    pub(super) fn reset_endpoints(&self) {
+        let feed = Arc::new(EndpointOwnerFeed::default().with_hurry(request_owner_flush));
         let replaced = self.endpoints.swap(Arc::clone(&feed));
         if self.verified() {
             publish(&feed);
         }
         replaced.forget();
         withdraw(&replaced);
-    }
-
-    /// The missed binds, whatever a panic holding them left.
-    fn missed_binds(&self) -> MutexGuard<'_, ExpiringMap<u16, ()>> {
-        self.missed_binds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Asks for TCPIP's events to be delivered now, when a datagram on `port` found no
-    /// recorded bind, unless the port asked within [`MISSED_BIND`] and has had no bind
-    /// since: a bind still in TCPIP's buffers is then delivered while the flows its socket
-    /// opened are held. Requests a flush delay apart share one flush.
-    fn bind_missed(&self, port: u16) {
-        let now = Instant::now();
-        let mut missed = self.missed_binds();
-        missed.expire(now);
-        if missed.contains_key(&port) {
-            return;
-        }
-        missed.insert(port, (), now.checked_add(MISSED_BIND).unwrap_or(now));
-        drop(missed);
-        AttributionCounters::count(&self.counters.udp_bind_flushes);
-        TCPIP_EVENTS.request();
     }
 
     /// Stops reading TCPIP's owners, and withdraws its endpoint owners from lookups.
@@ -451,21 +407,13 @@ impl TcpipOwners {
         if !self.verified() {
             return None;
         }
-        let owner = self
-            .endpoints
+        self.endpoints
             .load()
-            .recorded_owner_at(Protocol::Udp, local, at);
-        if owner.is_none() {
-            self.bind_missed(local.port);
-        }
-        owner
+            .recorded_owner_at(Protocol::Udp, local, at)
     }
 
-    /// Records that `owner` bound the UDP socket at `local`, at `time`, and tells the
-    /// collector, which keys the held flows the socket's first datagrams opened before the
-    /// bind was delivered.
-    fn udp_bound(&self, owner: &SocketOwner, local: SocketAddr, time: EventTime, sink: &EventSink) {
-        self.missed_binds().remove(&local.port());
+    /// Records that `owner` bound the UDP socket at `local`, at `time`.
+    fn udp_bound(&self, owner: &SocketOwner, local: SocketAddr, time: EventTime) {
         let claim = endpoint_claim(
             Protocol::Udp,
             local,
@@ -474,13 +422,6 @@ impl TcpipOwners {
             owner.start_key,
         );
         self.endpoints.load().bound(time.at, claim, Instant::now());
-        sink.emit(BackendEvent::UdpBound {
-            local_addr: local.ip(),
-            local_port: local.port(),
-            pid: owner.pid,
-            start_key: owner.start_key,
-            at: time.at,
-        });
     }
 
     /// Counts, while TCPIP is read, a UDP close that named no local address: apart when it
@@ -540,26 +481,20 @@ fn endpoint_claim(
     }
 }
 
-/// Where the TCPIP callback puts the owners it reads, while the self-test of the session's
-/// latest start has passed: the client endpoints in [`TcpipOwners`], and the owners of TCP
-/// connections in the flow owner cache the kernel session reads and, as each flow's start
-/// key, in the collector.
-#[derive(Debug)]
+/// Where the TCPIP callback puts the owners it reads, while the latest self-test has passed: the
+/// client endpoints in [`TcpipOwners`], and the owners of TCP connections in the flow owner
+/// cache, both read by the kernel's network events.
+#[derive(Debug, Default)]
 pub(super) struct OwnerFeed {
-    owners: Arc<TcpipOwners>,
-    flow_owners: Arc<Mutex<FlowOwnerCache>>,
+    pub(super) owners: Arc<TcpipOwners>,
+    pub(super) flow_owners: Arc<Mutex<FlowOwnerCache>>,
 }
 
 impl OwnerFeed {
-    pub(super) fn new(owners: Arc<TcpipOwners>, flow_owners: Arc<Mutex<FlowOwnerCache>>) -> Self {
-        Self {
-            owners,
-            flow_owners,
-        }
-    }
-
     /// Records, while verified, the owner `owner` names, which TCPIP logged at `time`: of a
-    /// UDP bind, or of a TCP connection, whose start key it tells the collector.
+    /// UDP bind, or of a TCP connection. TCPIP logs a connect before the kernel logs the
+    /// connection, whose event then carries the process's start key. It logs an accept just
+    /// after, so that key is told to the collector for the flow already opened.
     fn feed(&self, owner: &SocketOwner, time: EventTime, sink: &EventSink) {
         if !self.owners.verified() {
             return;
@@ -567,8 +502,7 @@ impl OwnerFeed {
         let (local, remote) = match owner.action {
             SocketAction::Connected { local, remote } => {
                 // Record the caller, never the listener on the other end of a
-                // loopback connection. Keep even a late connect that the flow
-                // cache below will discard: it can answer an earlier query.
+                // loopback connection.
                 let claim = endpoint_claim(Protocol::Tcp, local, owner.pid, None, owner.start_key);
                 self.owners
                     .endpoints
@@ -578,7 +512,7 @@ impl OwnerFeed {
             }
             SocketAction::Accepted { local, remote } => (local, remote),
             SocketAction::UdpBound { local } => {
-                self.owners.udp_bound(owner, local, time, sink);
+                self.owners.udp_bound(owner, local, time);
                 return;
             }
         };
@@ -597,63 +531,32 @@ impl OwnerFeed {
             start_key: owner.start_key,
             logged_at: time.at,
         };
-        let kept = self
-            .flow_owners
+        self.flow_owners
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, recorded, Instant::now());
-        // A record logged before another process's for the same addresses names a socket
-        // that is gone, and keys no flow.
-        if !kept {
-            return;
+        if matches!(owner.action, SocketAction::Accepted { .. }) {
+            sink.emit(BackendEvent::OwnerKeyed {
+                key,
+                pid: owner.pid,
+                start_key: owner.start_key,
+                at: time.at,
+            });
         }
-        sink.emit(BackendEvent::OwnerKeyed {
-            key,
-            pid: owner.pid,
-            start_key: owner.start_key,
-            at: time.at,
-        });
     }
 }
 
-/// Starts the TCPIP session named `name`, flushed on request, its events shown to
-/// `readers`. When no more sessions can enable the provider, it stops the sessions dead
-/// collectors left behind and tries once more.
-fn start(name: &str, sink: &EventSink, readers: &Readers) -> Result<FlushedTrace, BackendError> {
-    let (reader, markers) = progress::channel();
-    let trace = start_sweeping_orphans("TCPIP ETW", || {
-        start_trace(
-            |clock| {
-                UserTrace::new()
-                    .enable(provider(sink, clock, readers))
-                    .enable(reader.provider())
-            },
-            name,
-            SIDE_TRACE_BUFFER_MB,
-            "netmetrics-etw-tcpip",
-        )
-    })?;
-    Ok(FlushedTrace::with_flusher(
-        trace,
-        markers.start(name, Arc::clone(&readers.feed.owners)),
-    ))
-}
-
-/// The TCPIP provider, with a callback that decodes its events, timed by `clock`, and shows
-/// them to `readers`. A decode error is reported once per session start, as the other sessions
-/// report theirs.
-fn provider(sink: &EventSink, clock: &Arc<SessionClock>, readers: &Readers) -> Provider {
+/// The callback of [`TCPIP`], which decodes its events, timed by `clock`, and shows them to
+/// `readers`. A decode error is reported once per session, as the other providers' are.
+pub(super) fn provider(sink: &EventSink, clock: &Arc<SessionClock>, readers: &Readers) -> Provider {
     let sink = sink.clone();
     let clock = Arc::clone(clock);
     let Readers { watch, feed } = readers.clone();
     let mut reported = false;
-    Provider::by_guid(TCPIP_GUID)
-        .any(ENDPOINT_KEYWORD)
-        .level(4)
-        .add_filter(EventFilter::ByEventIds(READ_EVENTS.to_vec()))
+    Provider::by_guid(TCPIP.guid())
         .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
             // Should Windows not apply the filter, other events cost no schema lookup.
-            if !READ_EVENTS.contains(&record.event_id()) {
+            if !TCPIP.reads(record.event_id()) {
                 return;
             }
             feed.owners.mark_active(match record.event_id() {
@@ -701,159 +604,100 @@ fn provider(sink: &EventSink, clock: &Arc<SessionClock>, readers: &Readers) -> P
         .build()
 }
 
-/// The TCPIP source of one backend run: its session, its self-test, and when to try both
+/// The TCPIP source of one backend run: its provider, its self-test, and when to try both
 /// again after either failed.
-pub(super) struct TcpipSource<T = FlushedTrace> {
+pub(super) struct TcpipSource {
     readers: Readers,
     /// How long each self-test waits for TCPIP to name its sockets.
     self_test_wait: Duration,
-    /// The session, from its start while it runs; `None` from a failed start, a failed
-    /// self-test or the session's end until the retry.
-    trace: Option<SideTrace<T>>,
-    /// The self-test of the session's last start, cancelled when the session stops.
-    self_test: SelfTest,
+    /// The self-test of the provider, from when it was enabled; `None` while it is not, from a
+    /// failure of either until the retry.
+    self_test: Option<SelfTest>,
     retry: RetrySchedule,
-    /// From when TCPIP's owners are read, while they are.
-    reading_since: Option<Instant>,
-    /// What the collector was last told of that, by a word it received
-    /// ([`BackendEvent::StartKeys`]).
-    keys_told: Option<Instant>,
 }
 
 impl TcpipSource {
-    /// Starts the session named `name` at `now`, its owners put in `feed`, on a build from
-    /// [`OLDEST_BUILD`]. `None` on an older build or one that cannot be read, where the
+    /// Enables the provider with `providers` at `now`, its owners shown to `readers`, on a build
+    /// from [`OLDEST_BUILD`]. `None` on an older build or one that cannot be read, where the
     /// source never starts.
     pub(super) fn for_this_system(
-        name: &str,
+        readers: Readers,
+        providers: &impl Providers,
         sink: &EventSink,
         now: Instant,
-        feed: OwnerFeed,
     ) -> Option<Self> {
-        if !runs_on_this_system() {
-            return None;
-        }
-        let readers = Readers {
-            watch: Arc::new(SelfTestWatch::new(std::process::id())),
-            feed: Arc::new(feed),
-        };
-        let shown = readers.clone();
-        Some(Self::start(readers, SELF_TEST_WAIT, sink, now, || {
-            start(name, sink, &shown)
-        }))
+        supported(windows_build())
+            .then(|| Self::start(readers, SELF_TEST_WAIT, providers, sink, now))
     }
 
-    /// Starts the session named `name` again when a retry is due at `now`, and moves the
-    /// self-test on.
-    pub(super) fn poll(&mut self, name: &str, sink: &EventSink, now: Instant) {
-        let readers = self.readers.clone();
-        self.poll_with(sink, now, || start(name, sink, &readers));
-    }
-}
-
-impl<T: SideSession> TcpipSource<T> {
-    /// Starts the session with `start` at `now`, and the self-test once it runs.
     fn start(
         readers: Readers,
         self_test_wait: Duration,
+        providers: &impl Providers,
         sink: &EventSink,
         now: Instant,
-        start: impl FnOnce() -> Result<T, BackendError>,
     ) -> Self {
-        Self {
-            trace: Some(SideTrace::start(&TCPIP, sink, now, start)),
-            self_test: SelfTest::new(Arc::clone(&readers.watch), self_test_wait),
+        let mut source = Self {
             readers,
             self_test_wait,
+            self_test: None,
             retry: self_test_retry(),
-            reading_since: None,
-            keys_told: None,
-        }
+        };
+        source.enable(providers, sink, now);
+        source
     }
 
-    /// [`Self::poll`], starting the session with `start`. A session that failed to start
-    /// or ended (each reported by [`SideTrace`]) waits for the retry, and so does one whose
-    /// self-test failed, which is stopped and reported unavailable. The collector is told
-    /// whenever TCPIP's owners start or stop being read, which is when it is given start
-    /// keys ([`BackendEvent::StartKeys`]).
-    fn poll_with(
-        &mut self,
-        sink: &EventSink,
-        now: Instant,
-        start: impl FnOnce() -> Result<T, BackendError>,
-    ) {
-        self.poll_session(sink, now, start);
-        // Told only once the collector has it: a word the full queue dropped is sent again
-        // at the next poll.
-        let since = self.reading_since;
-        if since != self.keys_told && sink.emit(BackendEvent::StartKeys { since }) {
-            self.keys_told = since;
-        }
-    }
-
-    /// Polls the session and its self-test, and starts or stops reading TCPIP's owners as
-    /// the self-test or the session says.
-    fn poll_session(
-        &mut self,
-        sink: &EventSink,
-        now: Instant,
-        start: impl FnOnce() -> Result<T, BackendError>,
-    ) {
-        let Some(trace) = self.trace.as_mut() else {
+    /// Moves the self-test on, and enables the provider again when a retry is due at `now`. A
+    /// provider whose self-test failed is disabled until then, and reported unavailable.
+    pub(super) fn poll(&mut self, providers: &impl Providers, sink: &EventSink, now: Instant) {
+        let Some(self_test) = self.self_test.as_mut() else {
             if self.retry.due(now) {
-                self.trace = Some(SideTrace::start(&TCPIP, sink, now, start));
-                self.self_test =
-                    SelfTest::new(Arc::clone(&self.readers.watch), self.self_test_wait);
+                self.enable(providers, sink, now);
             }
             return;
         };
-        if !trace.is_running() {
-            self.stop_until_retry(now);
-            return;
-        }
-        trace.poll(sink, now, start);
-        match self.self_test.poll(trace.is_running()) {
-            Some(Ok(())) => {
-                self.retry = self_test_retry();
-                self.start_reading();
-            }
+        match self_test.poll() {
+            Some(Ok(())) => self.readers.feed.owners.start_reading(),
             Some(Err(detail)) => {
-                self.stop_until_retry(now);
+                self.disable(providers, now);
                 sink.emit(unavailable(format!(
-                    "{detail}; the TCPIP session is stopped, and started and tested again later"
+                    "{detail}; the provider is disabled, and enabled and tested again later"
                 )));
             }
             None => {}
         }
     }
 
-    /// Starts reading TCPIP's owners, once the self-test passed.
-    fn start_reading(&mut self) {
-        self.reading_since = Some(self.readers.feed.owners.start_reading());
-    }
-
-    /// Stops the session and its self-test at `now` until the retry.
-    fn stop_until_retry(&mut self, now: Instant) {
-        self.readers.feed.owners.stop_reading();
-        self.reading_since = None;
-        self.trace = None;
-        self.self_test.cancel();
-        self.retry.failed(now);
-    }
-
-    /// A lost UDP close or TCP connect could leave an obsolete owner.
-    pub(super) fn report_losses(&mut self, sink: &EventSink) -> bool {
-        if let Some(trace) = self.trace.as_mut()
-            && trace.report_losses(sink)
-        {
-            self.readers.feed.owners.reset_endpoints();
-            return true;
+    /// Enables the provider and that of the markers that say how far its events have come, and
+    /// starts the self-test. A failure is reported, and retried later.
+    fn enable(&mut self, providers: &impl Providers, sink: &EventSink, now: Instant) {
+        let enabled = [&TCPIP, &MARKERS]
+            .into_iter()
+            .try_for_each(|provider| providers.enable("TCPIP ETW", provider));
+        match enabled {
+            Ok(()) => {
+                self.self_test = Some(SelfTest::start(
+                    Arc::clone(&self.readers.watch),
+                    self.self_test_wait,
+                ));
+            }
+            Err(error) => {
+                sink.emit(BackendEvent::Degraded(error.degrade_reason(SOURCE)));
+                self.disable(providers, now);
+            }
         }
-        false
+    }
+
+    /// Disables both providers at `now` until the retry, and stops the self-test.
+    fn disable(&mut self, providers: &impl Providers, now: Instant) {
+        self.self_test = None;
+        providers.disable(&TCPIP);
+        providers.disable(&MARKERS);
+        self.retry.failed(now);
     }
 }
 
-impl<T> Drop for TcpipSource<T> {
+impl Drop for TcpipSource {
     /// Withdraw both protocols when the session stops.
     fn drop(&mut self) {
         self.readers.feed.owners.stop_reading();
@@ -962,10 +806,17 @@ fn accept_by(listener: &TcpListener, deadline: Instant) -> io::Result<(TcpStream
 /// accepts. Each socket call gives up after [`PROBE_SOCKET_WAIT`]. Returns the actions
 /// TCPIP should name. TCPIP logs each action as it completes, so the sockets are closed at
 /// once. The watch must know the UDP address before the bind it watches ([`probe_udp`]).
+///
+/// The UDP socket sends itself a datagram before the connection. Windows takes about a tenth
+/// of a second to look up the layout of the kernel's UDP events, and as long for its TCP
+/// events, when the first of each is decoded, and all the session logged after that one waits.
+/// The accept is named after both, so no lookup that relies on the session waits for them.
 fn open_probe(watch: &SelfTestWatch) -> io::Result<[SocketAction; 3]> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let listening = listener.local_addr()?;
     let udp = probe_udp(watch, listening)?;
+    // Nothing the test checks: without it a later datagram is the first.
+    let _ = udp.send_to(&[0], udp.local_addr()?);
     listener.set_nonblocking(true)?;
     let client = TcpStream::connect_timeout(&listening, PROBE_SOCKET_WAIT)?;
     let (_accepted, peer) = accept_by(&listener, Instant::now() + PROBE_SOCKET_WAIT)?;
@@ -1025,7 +876,7 @@ fn await_actions(
                  {wait:?}: {missing:?} were missing"
             ));
         }
-        TCPIP_EVENTS.request();
+        request_owner_flush();
         std::thread::sleep(SELF_TEST_STEP);
     }
 }
@@ -1044,90 +895,54 @@ fn run_self_test(
     result
 }
 
-/// Where a self-test is.
-enum SelfTestRun {
-    /// Waiting for the session to run.
-    Waiting,
-    /// On its thread, its verdict to come.
-    Running(Receiver<Result<(), String>>),
-    /// Its verdict given.
-    Done,
-}
-
-/// The self-test of one session start, run on a thread of its own so the backend's loop
-/// never waits on its sockets. Dropping it cancels the thread and waits for it, at most a
-/// socket call and a step.
+/// A self-test, run on a thread of its own so the backend's loop never waits on its sockets.
+/// Dropping it cancels the thread and waits for it, at most a socket call and a step.
 struct SelfTest {
-    watch: Arc<SelfTestWatch>,
-    wait: Duration,
-    run: SelfTestRun,
+    /// Where its verdict comes, until it is given.
+    verdict: Option<Receiver<Result<(), String>>>,
     cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl SelfTest {
-    fn new(watch: Arc<SelfTestWatch>, wait: Duration) -> Self {
+    /// Starts the self-test, which waits up to `wait` for TCPIP to name its sockets to `watch`,
+    /// and returns at once.
+    fn start(watch: Arc<SelfTestWatch>, wait: Duration) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        // A thread that does not start drops the sender, and gives no verdict.
+        let thread = std::thread::Builder::new()
+            .name("netmetrics-tcpip-self-test".to_owned())
+            .spawn(move || {
+                // The receiver is gone only when the self-test was cancelled.
+                let _ = sender.send(run_self_test(&watch, wait, &stop));
+            })
+            .ok();
         Self {
-            watch,
-            wait,
-            run: SelfTestRun::Waiting,
-            cancelled: Arc::default(),
-            thread: None,
+            verdict: Some(receiver),
+            cancelled,
+            thread,
         }
     }
 
-    /// Tells its thread to stop waiting, and never starts one.
-    fn cancel(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.run = SelfTestRun::Done;
-    }
-
-    /// Starts the self-test once the session is `running`, and returns at once. Returns its
-    /// verdict once, when it has one; `None` meanwhile and after.
-    fn poll(&mut self, running: bool) -> Option<Result<(), String>> {
-        match &self.run {
-            SelfTestRun::Waiting if running => {
-                let (sender, receiver) = mpsc::channel();
-                let watch = Arc::clone(&self.watch);
-                let wait = self.wait;
-                let cancelled = Arc::clone(&self.cancelled);
-                let spawned = std::thread::Builder::new()
-                    .name("netmetrics-tcpip-self-test".to_owned())
-                    .spawn(move || {
-                        // The receiver is gone only when the self-test was cancelled.
-                        let _ = sender.send(run_self_test(&watch, wait, &cancelled));
-                    });
-                match spawned {
-                    Ok(thread) => {
-                        self.thread = Some(thread);
-                        self.run = SelfTestRun::Running(receiver);
-                        None
-                    }
-                    Err(error) => {
-                        self.run = SelfTestRun::Done;
-                        Some(Err(format!("the self-test could not start: {error}")))
-                    }
-                }
+    /// Its verdict once, when it has one; `None` meanwhile and after.
+    fn poll(&mut self) -> Option<Result<(), String>> {
+        let verdict = match self.verdict.as_ref()?.try_recv() {
+            Ok(verdict) => verdict,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
+                Err("the self-test ended without a verdict".to_owned())
             }
-            SelfTestRun::Running(verdict) => {
-                let verdict = match verdict.try_recv() {
-                    Ok(verdict) => verdict,
-                    Err(TryRecvError::Empty) => return None,
-                    Err(TryRecvError::Disconnected) => {
-                        Err("the self-test ended without a verdict".to_owned())
-                    }
-                };
-                self.run = SelfTestRun::Done;
-                Some(verdict)
-            }
-            SelfTestRun::Waiting | SelfTestRun::Done => None,
-        }
+        };
+        self.verdict = None;
+        Some(verdict)
     }
 }
 
 impl Drop for SelfTest {
     fn drop(&mut self) {
-        self.cancel();
+        self.cancelled.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             // A thread that panicked has nothing left to stop.
             let _ = thread.join();

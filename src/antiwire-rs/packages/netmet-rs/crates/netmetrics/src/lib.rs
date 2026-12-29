@@ -31,11 +31,6 @@ pub use attribution::{
     attribution_stats, dns_event_flush_stats, event_clock_lag, request_dns_event_flush,
 };
 pub use client_socket::{ClientSocket, OwnerLookup, TableRead, TableUse};
-#[cfg(feature = "test-support")]
-pub use collector::journal::{
-    HoldCounts, HoldJournal, HoldRelease, Release as HoldReason, hold_counts, start_hold_journal,
-    take_hold_journal,
-};
 pub use collector::{Collector, FlowConsumer};
 pub use config::CollectorBuilder;
 pub use dns_hints::{DnsHints, HintedName, Opener};

@@ -1,12 +1,12 @@
-//! Confirms how far the TCPIP session has delivered, with one marker
-//! ([`super::super::marker`]) per batch of requests. Its callback only acknowledges
+//! Confirms how far the session has delivered TCPIP's events, with one marker
+//! ([`super::super::marker`]) per batch of lookups. Its callback only acknowledges
 //! delivery. The flush thread checks loss and publishes progress through the instant
 //! *before* the write.
 
-use super::super::flush::{SessionFlusher, flush_session};
-use super::super::marker::TCPIP_MARKERS;
+use super::super::flush::flush_session;
+use super::super::marker::{self, MarkerWriter};
 use super::super::session::{SessionLosses, session_losses};
-use super::{EndpointOwnerFeed, TCPIP_EVENTS, TcpipOwners};
+use super::{EndpointOwnerFeed, TcpipOwners};
 use ferrisetw::provider::Provider;
 use netmetrics_core::{ATTRIBUTION, AttributionCounters};
 use std::sync::{
@@ -17,26 +17,30 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use windows::core::GUID;
 
-// Concurrent traces in this process enable the same provider.
+// Concurrent sessions of this process enable the same provider.
 static NEXT: AtomicU64 = AtomicU64::new(1);
-// A connect or bind precedes the client's send. Coalesce nearby lookups,
-// independently of the longer delay for DNS-Client and process events.
-const BATCH: Duration = Duration::from_millis(5);
-// Bound the flusher's wait even when the trace has stopped consuming.
+// Bound the flusher's wait even when the session has stopped being consumed. A marker also
+// waits behind the network events logged before it, which a busy host can have many of.
 const ACK_LIMIT: Duration = Duration::from_millis(50);
 
-#[derive(Clone)]
-pub(super) struct Reader {
+/// Acknowledges the markers the session delivers.
+pub(in super::super) struct Reader {
     expected: Arc<AtomicU64>,
     ack: mpsc::SyncSender<GUID>,
 }
 
-pub(super) struct Writer {
+/// Flushes the session behind a marker, and publishes how far it has delivered.
+pub(in super::super) struct Writer {
     expected: Arc<AtomicU64>,
     acks: mpsc::Receiver<GUID>,
+    /// `None` when ETW does not let this process write markers: nothing is confirmed then.
+    markers: Option<MarkerWriter>,
+    previous: SessionLosses,
+    owners: Arc<TcpipOwners>,
 }
 
-pub(super) fn channel() -> (Reader, Writer) {
+/// The two halves of what confirms the events of one session, told to `owners`.
+pub(in super::super) fn channel(owners: Arc<TcpipOwners>) -> (Reader, Writer) {
     let (tx, rx) = mpsc::sync_channel(1);
     let expected = Arc::new(AtomicU64::new(0));
     (
@@ -44,61 +48,69 @@ pub(super) fn channel() -> (Reader, Writer) {
             expected: expected.clone(),
             ack: tx,
         },
-        Writer { expected, acks: rx },
+        Writer {
+            expected,
+            acks: rx,
+            markers: MarkerWriter::register(),
+            previous: SessionLosses::default(),
+            owners,
+        },
     )
 }
 
 impl Reader {
     fn acknowledge(&self, activity: GUID) {
         if activity.to_u128() == u128::from(self.expected.load(Ordering::Acquire)) {
+            // A full or disconnected channel can only delay confirmation.
             let _ = self.ack.try_send(activity);
         }
     }
 
-    pub(super) fn provider(&self) -> Provider {
-        let reader = self.clone();
-        // A full or disconnected channel can only delay confirmation.
-        TCPIP_MARKERS.provider(move |marker| reader.acknowledge(marker.activity_id()))
+    /// The callback of the session's markers.
+    pub(in super::super) fn provider(self) -> Provider {
+        marker::provider(move |marker| self.acknowledge(marker.activity_id()))
     }
 }
 
 impl Writer {
-    pub(super) fn start(self, name: &str, owners: Arc<TcpipOwners>) -> Option<SessionFlusher> {
-        let session = name.to_owned();
-        let markers = TCPIP_MARKERS.writer();
-        let mut previous = SessionLosses::default();
-        SessionFlusher::register(&TCPIP_EVENTS, BATCH, move || {
-            let feed = owners.endpoints.load_full();
-            let through = Instant::now();
-            let batch = NEXT.fetch_add(1, Ordering::Relaxed);
-            self.expected.store(batch, Ordering::Release);
-            let activity = GUID::from_u128(u128::from(batch));
-            let marked = owners.verified() && markers.as_ref().is_some_and(|m| m.write(activity));
-            let flushed = flush_session(&session);
-            AttributionCounters::count(&ATTRIBUTION.tcpip_flushes);
-            if !flushed {
-                AttributionCounters::count(&ATTRIBUTION.tcpip_flush_failures);
-            }
-            if owners.verified() {
-                let delivered = marked && flushed && self.delivered(activity, through);
-                if confirm(
-                    &owners,
-                    &feed,
-                    delivered.then_some(through),
-                    &mut previous,
-                    session_losses(&session),
-                ) {
-                    AttributionCounters::count(&ATTRIBUTION.tcpip_markers);
-                    let us = u64::try_from(through.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    ATTRIBUTION
-                        .tcpip_marker_max_us
-                        .fetch_max(us, Ordering::Relaxed);
-                    return flushed;
-                }
+    /// Flushes the session named `session`, and while TCPIP's owners are read, waits for the
+    /// marker written before the flush and tells them how far the session has come. Returns
+    /// whether ETW flushed.
+    pub(in super::super) fn flush(&mut self, session: &str) -> bool {
+        let feed = self.owners.endpoints.load_full();
+        let through = Instant::now();
+        let batch = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.expected.store(batch, Ordering::Release);
+        let activity = GUID::from_u128(u128::from(batch));
+        let marked = self.owners.verified()
+            && self
+                .markers
+                .as_ref()
+                .is_some_and(|markers| markers.write(activity));
+        let flushed = flush_session(session);
+        AttributionCounters::count(&ATTRIBUTION.tcpip_flushes);
+        if !flushed {
+            AttributionCounters::count(&ATTRIBUTION.tcpip_flush_failures);
+        }
+        if self.owners.verified() {
+            let delivered = marked && flushed && self.delivered(activity, through);
+            if confirm(
+                &self.owners,
+                &feed,
+                delivered.then_some(through),
+                &mut self.previous,
+                session_losses(session),
+            ) {
+                AttributionCounters::count(&ATTRIBUTION.tcpip_markers);
+                let us = u64::try_from(through.elapsed().as_micros()).unwrap_or(u64::MAX);
+                ATTRIBUTION
+                    .tcpip_marker_max_us
+                    .fetch_max(us, Ordering::Relaxed);
+            } else {
                 AttributionCounters::count(&ATTRIBUTION.tcpip_marker_failures);
             }
-            flushed
-        })
+        }
+        flushed
     }
 
     fn delivered(&self, activity: GUID, started: Instant) -> bool {
@@ -144,7 +156,7 @@ mod tests {
 
     #[test]
     fn stale_or_missing_ack_cannot_confirm_the_next_batch() {
-        let (reader, writer) = channel();
+        let (reader, writer) = channel(Arc::default());
         let id = GUID::from_u128(7);
         writer.expected.store(7, Ordering::Release);
         reader.acknowledge(GUID::from_u128(6));

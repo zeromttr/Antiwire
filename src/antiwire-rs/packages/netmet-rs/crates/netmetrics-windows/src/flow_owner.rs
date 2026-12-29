@@ -7,7 +7,7 @@
 use std::time::Duration;
 use std::time::Instant;
 
-use netmetrics_core::{FlowKey, expiring_map::ExpiringMap, start_keys_agree};
+use netmetrics_core::{FlowKey, expiring_map::ExpiringMap};
 
 /// How long an established flow's owner stays usable after its last observation.
 const RETENTION: Duration = Duration::from_secs(30);
@@ -23,28 +23,6 @@ pub(crate) struct FlowOwner {
     pub(crate) start_key: u64,
     /// When TCPIP logged the action it was recorded from.
     pub(crate) logged_at: Instant,
-}
-
-impl FlowOwner {
-    /// Whether this record and `held` can be of one process: the same PID and no two
-    /// different start keys.
-    fn same_process(&self, held: &Self) -> bool {
-        self.pid == held.pid && start_keys_agree(self.start_key, held.start_key)
-    }
-
-    /// This owner, recorded again for a flow `held` was recorded for by the same process
-    /// ([`Self::same_process`]): the key either record had, and the later log time.
-    fn merged_with(self, held: &Self) -> Self {
-        Self {
-            pid: self.pid,
-            start_key: if self.start_key == 0 {
-                held.start_key
-            } else {
-                self.start_key
-            },
-            logged_at: self.logged_at.max(held.logged_at),
-        }
-    }
 }
 
 /// Bounded `5-tuple -> owner` memory that TCPIP's callback writes and kernel ETW's decode
@@ -63,25 +41,12 @@ impl Default for FlowOwnerCache {
 }
 
 impl FlowOwnerCache {
-    /// Records the owner of `key` until it expires, and returns whether it did. A record
-    /// of the same process there is merged with it. A record of another process, or of
-    /// another process with the same PID, logged before the one held is dropped: TCPIP's
-    /// session delivers the events of two CPUs in either order, so the later arrival is
-    /// not always the later action. Any other record there is a new socket on the same
-    /// addresses.
-    pub(crate) fn insert(&mut self, key: FlowKey, owner: FlowOwner, now: Instant) -> bool {
-        if owner.pid == 0 {
-            return false;
-        }
+    /// Records the owner of `key` until it expires, in place of any other: that one's socket was
+    /// an earlier one on the same addresses.
+    pub(crate) fn insert(&mut self, key: FlowKey, owner: FlowOwner, now: Instant) {
         self.entries.expire(now);
-        let owner = match self.entries.get(&key) {
-            Some(held) if owner.same_process(held) => owner.merged_with(held),
-            Some(held) if owner.logged_at < held.logged_at => return false,
-            _ => owner,
-        };
         let expires_at = now.checked_add(RETENTION).unwrap_or(now);
         self.entries.insert(key, owner, expires_at);
-        true
     }
 
     /// The owner of `key`.
@@ -117,68 +82,21 @@ mod tests {
         }
     }
 
-    /// A record with a start key and one without, for the same PID, are kept together, in
-    /// whichever order they come; another PID's record replaces both.
     #[test]
-    fn records_of_one_process_are_merged() {
-        let now = Instant::now();
-        for records in [
-            [keyed(42, 7, 60), keyed(42, 0, 50)],
-            [keyed(42, 0, 50), keyed(42, 7, 60)],
-        ] {
-            let mut cache = FlowOwnerCache::default();
-            for record in records {
-                assert!(cache.insert(key(40_004), record, now));
-            }
-            assert_eq!(cache.find(&key(40_004), now), Some(keyed(42, 7, 60)));
-        }
+    fn a_new_socket_on_the_same_addresses_replaces_the_owner() {
         let mut cache = FlowOwnerCache::default();
-        cache.insert(key(40_005), keyed(42, 7, 0), now);
-        cache.insert(key(40_005), keyed(43, 0, 0), now);
-        assert_eq!(cache.find(&key(40_005), now), Some(keyed(43, 0, 0)));
-    }
-
-    /// Two processes that had one PID, one after the other, are not merged, and the record
-    /// logged later is kept, in whichever order they arrive.
-    #[test]
-    fn records_of_two_processes_with_one_pid_are_not_merged() {
         let now = Instant::now();
-        for (records, kept) in [
-            ([keyed(42, 8, 200), keyed(42, 7, 100)], [true, false]),
-            ([keyed(42, 7, 100), keyed(42, 8, 200)], [true, true]),
-        ] {
-            let mut cache = FlowOwnerCache::default();
-            let inserted = records.map(|record| cache.insert(key(40_008), record, now));
-            assert_eq!(inserted, kept);
-            assert_eq!(cache.find(&key(40_008), now), Some(keyed(42, 8, 200)));
-        }
-    }
-
-    /// Of two PIDs' records for one connection, the one logged later is kept, in whichever
-    /// order they arrive.
-    #[test]
-    fn the_later_logged_of_two_processes_is_kept() {
-        let now = Instant::now();
-        for records in [
-            [keyed(42, 0, 100), keyed(43, 0, 200)],
-            [keyed(43, 0, 200), keyed(42, 0, 100)],
-        ] {
-            let mut cache = FlowOwnerCache::default();
-            for record in records {
-                cache.insert(key(40_006), record, now);
-            }
-            assert_eq!(cache.find(&key(40_006), now), Some(keyed(43, 0, 200)));
-        }
+        cache.insert(key(40_004), keyed(42, 7, 100), now);
+        cache.insert(key(40_004), keyed(42, 8, 200), now);
+        assert_eq!(cache.find(&key(40_004), now), Some(keyed(42, 8, 200)));
     }
 
     #[test]
-    fn expired_and_zero_pid_owners_are_not_returned() {
+    fn an_expired_owner_is_not_returned() {
         let mut cache = FlowOwnerCache::default();
         let now = Instant::now();
         cache.insert(key(40_001), keyed(7, 0, 0), now);
         let expired = now + RETENTION + Duration::from_millis(1);
         assert!(cache.find(&key(40_001), expired).is_none());
-        assert!(!cache.insert(key(40_002), keyed(0, 0, 0), now));
-        assert!(cache.find(&key(40_002), now).is_none());
     }
 }

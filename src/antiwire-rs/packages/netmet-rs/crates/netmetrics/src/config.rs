@@ -92,7 +92,7 @@ impl CollectorBuilder {
     }
 
     /// Enables or disables DNS hint collection, which is on by default. Turn it off for a
-    /// consumer that wants no DNS capture: it starts no DNS session, thread or socket.
+    /// consumer that wants no DNS capture: it starts no DNS source, thread or socket.
     pub fn dns_hints(mut self, value: bool) -> Self {
         self.config.dns_hints = value;
         self

@@ -329,7 +329,7 @@ impl FlowTable {
     /// A flow without a start key takes the process that had `pid` when it opened when that
     /// names it better ([`Named::taken`]'s rules, which keep a path an exec replaced). A flow
     /// with one is named for what its key and the time give
-    /// ([`ProcessTable::at_with_start_key`]), whatever it was named before: keys exist only
+    /// ([`ProcessTable::match_start_key`]), whatever it was named before: keys exist only
     /// on Windows, where no exec replaces a program. So it is named for the process with its
     /// key, unless the table shows that process stopped before the flow opened (the key is
     /// then an earlier socket's), when it gets its PID alone. Two exceptions keep what the

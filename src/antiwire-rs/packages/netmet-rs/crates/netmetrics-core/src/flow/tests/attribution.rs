@@ -2,8 +2,7 @@ use super::*;
 use crate::{AttributionCounters, ProcessTable};
 
 /// Makes `table` count what it does from now on in counters of its own, which it returns,
-/// so no other test's counts mix in. Unlike `FlowTable::counting_into`, for the crates built
-/// on this one, it can start counting partway through a test.
+/// so no other test's counts mix in. It can start counting partway through a test.
 fn counted(table: &mut FlowTable) -> &'static AttributionCounters {
     let counters = Box::leak(Box::default());
     table.counters = counters;

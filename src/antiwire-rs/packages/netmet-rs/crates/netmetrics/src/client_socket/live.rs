@@ -537,7 +537,7 @@ impl FlowConsumer for Discard {
 /// A separate process connects, sends its PID, and exits. By the time we
 /// finish attribution neither a live socket nor the listener PID can help.
 #[test]
-#[ignore = "requires Administrator; starts a collector with its own TCPIP ETW session"]
+#[ignore = "requires Administrator; starts a collector with its own ETW session"]
 fn closed_loopback_clients_are_named_from_history() {
     let mut collector = recording_collector();
     let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("TCP server");
@@ -621,7 +621,7 @@ fn closed_loopback_clients_are_named_from_history() {
 /// How long after a query its client's bind is in the record, polled every
 /// millisecond: without asking for a flush, and with a lookup that asks for one.
 #[test]
-#[ignore = "requires Administrator; starts a collector with its own TCPIP ETW session"]
+#[ignore = "requires Administrator; starts a collector with its own ETW session"]
 fn bind_delivery_latency() {
     let mut collector = recording_collector();
     let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
@@ -675,7 +675,7 @@ fn bind_delivery_latency() {
 
 /// Exercise the table fallback first, then the verified history.
 #[test]
-#[ignore = "requires Administrator; starts a collector with its own TCPIP ETW session"]
+#[ignore = "requires Administrator; starts a collector with its own ETW session"]
 fn udp_client_attribution() {
     // Bound before the collector starts, so the record never sees them bound.
     let prebound = Arc::new(

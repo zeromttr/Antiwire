@@ -1,11 +1,22 @@
-//! Kernel provider setup and network callback wiring.
+//! The collector's session: one system logger that records the kernel's network events and,
+//! beside them, those of the providers that say whose they are.
+//!
+//! One session puts all of them in the order they were logged (see `etw_trace_properties`). A
+//! process's start is delivered before the connections it makes, a socket's bind before its
+//! datagrams, and its close after the last it sent, so whoever reads a flow's events has already read what
+//! names its owner. A session "with `EVENT_TRACE_SYSTEM_LOGGER_MODE` ... will receive events
+//! from `SystemTraceProvider`"
+//! (<https://learn.microsoft.com/windows/win32/etw/logging-mode-constants>). That it can have
+//! providers with a manifest enabled too is not said in so many words, so each is enabled on
+//! its own once the session runs, and reported when ETW refuses it.
 
+use super::flush::SessionFlusher;
 use super::network::{OwnerSources, SeenOwners, decode_network_event};
-use super::session::{
-    EtwError, KERNEL_TRACE_BUFFER_MB, RunningTrace, report_decode_error_once, start_trace,
-};
+use super::session::{EtwError, RunningTrace, report_decode_error_once, start_trace};
 use super::session_clock::SessionClock;
-use super::tcpip_trace::TcpipOwners;
+use super::tcpip_trace::{self, Readers, progress};
+use super::{dns_trace, process_trace};
+use crate::device_path::DevicePaths;
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
 use arc_swap::ArcSwap;
 use ferrisetw::provider::{Provider, kernel_providers};
@@ -14,31 +25,46 @@ use ferrisetw::trace::KernelTrace;
 use ferrisetw::{EventRecord, GUID};
 use netmetrics_core::Protocol;
 use netmetrics_sys::EventSink;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const UDP_IP_GUID: &str = "bf3a50c5-a9c9-4988-a005-2df0b7c80f80";
 
-/// The owners the kernel trace's callbacks share with the rest of the backend.
-pub(super) struct KernelTraceOwners<'a> {
-    pub(super) tcp: &'a Arc<ArcSwap<TcpOwnerSnapshot>>,
-    pub(super) udp: &'a Arc<ArcSwap<UdpOwnerSnapshot>>,
-    pub(super) flows: &'a Arc<Mutex<crate::flow_owner::FlowOwnerCache>>,
-    /// What the TCPIP source tells the kernel session.
-    pub(super) tcpip: &'a Arc<TcpipOwners>,
+/// The owners the session's callbacks share with the rest of the backend.
+#[derive(Clone)]
+pub(super) struct SessionOwners {
+    pub(super) tcp: Arc<ArcSwap<TcpOwnerSnapshot>>,
+    pub(super) udp: Arc<ArcSwap<UdpOwnerSnapshot>>,
+    /// What TCPIP's events are shown to, and tell the network events.
+    pub(super) tcpip: Readers,
 }
 
-/// Builds the kernel providers and starts the trace, which drops the events of flows that
-/// stay on this host when `ignore_loopback`.
+impl SessionOwners {
+    pub(super) fn new() -> Self {
+        Self {
+            tcp: Arc::default(),
+            udp: Arc::default(),
+            tcpip: Readers::new(std::process::id()),
+        }
+    }
+}
+
+/// Starts the session named `name`, which drops the events of flows that stay on this host when
+/// `ignore_loopback`, and the thread that flushes it on request. It records the kernel's
+/// network events. The other providers have their callbacks here, and record nothing until they
+/// are enabled.
 ///
-/// Separated from `run` so a retry can construct a fresh set of providers: the builder
-/// consumes them, so the first attempt cannot be replayed.
-pub(super) fn start_kernel_trace(
-    logger_name: &str,
+/// The builder consumes the callbacks, so a retry makes a fresh set.
+pub(super) fn start_session(
+    name: &str,
     sink: &EventSink,
-    owners: &KernelTraceOwners<'_>,
+    owners: &SessionOwners,
     ignore_loopback: bool,
-) -> Result<RunningTrace<KernelTrace>, EtwError> {
-    start_trace(
+) -> Result<RunningTrace, EtwError> {
+    // Read before the session starts, so the rundown of running processes finds the volumes
+    // mounted now.
+    let paths = DevicePaths::start();
+    let (markers, mut progress) = progress::channel(Arc::clone(&owners.tcpip.feed.owners));
+    let trace = start_trace(
         |clock| {
             KernelTrace::new()
                 .enable(
@@ -68,11 +94,16 @@ pub(super) fn start_kernel_trace(
                     ))
                     .build(),
                 )
+                .enable(process_trace::provider(sink, clock, paths))
+                .enable(tcpip_trace::provider(sink, clock, &owners.tcpip))
+                .enable(markers.provider())
+                .enable(dns_trace::provider(sink, clock))
         },
-        logger_name,
-        KERNEL_TRACE_BUFFER_MB,
-        "netmetrics-etw-kernel",
-    )
+        name,
+        "netmetrics-etw",
+    )?;
+    let flusher = SessionFlusher::start(name, move |session| progress.flush(session));
+    Ok(trace.flushed_by(flusher))
 }
 
 /// Decodes `protocol`'s kernel network events into `sink`, timed by `clock`, owners taken
@@ -80,17 +111,17 @@ pub(super) fn start_kernel_trace(
 /// `ignore_loopback`.
 fn network_callback(
     protocol: Protocol,
-    owners: &KernelTraceOwners<'_>,
+    owners: &SessionOwners,
     clock: &Arc<SessionClock>,
     sink: &EventSink,
     source: &'static str,
     ignore_loopback: bool,
 ) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
     let owners = OwnerSources {
-        tcp: (protocol == Protocol::Tcp).then(|| Arc::clone(owners.tcp)),
-        udp: (protocol == Protocol::Udp).then(|| Arc::clone(owners.udp)),
-        flows: Arc::clone(owners.flows),
-        tcpip: Arc::clone(owners.tcpip),
+        tcp: (protocol == Protocol::Tcp).then(|| Arc::clone(&owners.tcp)),
+        udp: (protocol == Protocol::Udp).then(|| Arc::clone(&owners.udp)),
+        flows: Arc::clone(&owners.tcpip.feed.flow_owners),
+        tcpip: Arc::clone(&owners.tcpip.feed.owners),
     };
     let clock = Arc::clone(clock);
     let sink = sink.clone();

@@ -1,24 +1,21 @@
-//! Delivers a side session's events ahead of its flush timer.
+//! Delivers the session's events ahead of its flush timer.
 //!
 //! ETW hands a real-time consumer a buffer when it fills or when the session's
-//! flush timer fires, and that timer cannot be set below one second. The
-//! DNS-Client and process sessions carry few events, so they nearly always wait
-//! out the timer:
+//! flush timer fires, and that timer cannot be set below one second. Two kinds of
+//! caller cannot wait it out:
 //!
-//! - A connection is open before the DNS-Client event naming the process that
-//!   asked for its address has arrived, and it is named from weaker evidence. A
-//!   caller that has just answered the query the event describes asks for a
-//!   flush with [`request_dns_event_flush`].
-//! - A new flow arrives before the start of the process that opened it. The
-//!   collector holds the flow, and asks for a flush with
-//!   [`request_process_event_flush`] so the start arrives sooner, or the word
-//!   that there is none: a marker ([`super::marker`]) goes before that flush.
+//! - One that has just answered a DNS query, and waits for the DNS-Client event that
+//!   names the process that asked. It asks with [`request_dns_event_flush`]. The
+//!   connection the answer leads to is logged after that event, so it is never read
+//!   first, and when it opens within [`DNS_DELAY`] the same flush delivers it.
+//! - One that looks up which process a local endpoint belongs to, which TCPIP's
+//!   events answer. It asks with [`request_owner_flush`], and is told how far the
+//!   session has come, so that a socket it finds no event of is known to have none.
 //!
-//! Requests are served by one thread per running trace, so asking never blocks,
-//! and requests close together share a flush.
+//! Requests are served by one thread per running session, so asking never blocks,
+//! and requests of one kind close together share a flush.
 
-use super::session::{RunningTrace, control_session};
-use ferrisetw::trace::UserTrace;
+use super::session::control_session;
 use netmetrics_core::DnsFlushStats;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -26,28 +23,20 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::System::Diagnostics::Etw::EVENT_TRACE_CONTROL_FLUSH;
 
-/// How long a request waits before its flush. What the request is about has
-/// to be logged first, by the DNS Client service or the kernel; a flush that
-/// ran first would deliver nothing and leave it to the timer. Requests in this
-/// window share the flush, which also bounds the flush rate.
-pub(super) const FLUSH_DELAY: Duration = Duration::from_millis(25);
+/// How long a DNS request waits before its flush. The DNS Client service has to log
+/// the event first; a flush that ran before it would deliver nothing and leave it to
+/// the timer. Requests in this window share the flush, which also bounds the flush rate.
+const DNS_DELAY: Duration = Duration::from_millis(25);
+/// How long an owner lookup waits before its flush: only as long as lets lookups close
+/// together share it, since a client connects or binds before it sends what is looked up.
+const OWNERS_DELAY: Duration = Duration::from_millis(5);
 
-/// Requests made, and how the flushes went, for one kind of session.
+/// DNS requests made, and how their flushes went.
 #[derive(Debug)]
 struct FlushCounts {
     requests: AtomicU64,
     flushes: AtomicU64,
     failures: AtomicU64,
-}
-
-/// The sessions of one kind that flush on request: one for each collector in
-/// this process.
-#[derive(Debug)]
-pub(super) struct FlushTarget {
-    active: Mutex<Vec<Arc<Shared>>>,
-    /// Optional request and outcome counters.
-    counts: Option<&'static FlushCounts>,
-    thread_name: &'static str,
 }
 
 static DNS_COUNTS: FlushCounts = FlushCounts {
@@ -56,85 +45,40 @@ static DNS_COUNTS: FlushCounts = FlushCounts {
     failures: AtomicU64::new(0),
 };
 
-/// The running DNS-Client traces.
-pub(super) static DNS_EVENTS: FlushTarget = FlushTarget {
-    active: Mutex::new(Vec::new()),
-    counts: Some(&DNS_COUNTS),
-    thread_name: "netmetrics-etw-dns-flush",
-};
+/// The sessions that flush on request: one for each collector in this process.
+static RUNNING: Mutex<Vec<Arc<Shared>>> = Mutex::new(Vec::new());
 
-/// The running process traces.
-pub(super) static PROCESS_EVENTS: FlushTarget = FlushTarget {
-    active: Mutex::new(Vec::new()),
-    counts: None,
-    thread_name: "netmetrics-etw-process-flush",
-};
-
-/// The running TCPIP traces.
-pub(super) static TCPIP_EVENTS: FlushTarget = FlushTarget {
-    active: Mutex::new(Vec::new()),
-    counts: None,
-    thread_name: "netmetrics-etw-tcpip-flush",
-};
-
-impl FlushTarget {
-    fn active(&self) -> MutexGuard<'_, Vec<Arc<Shared>>> {
-        self.active.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Asks every running trace of this kind to flush. Returns at once; the
-    /// flushes run on other threads shortly after. Does nothing when no trace of
-    /// this kind is running.
-    pub(super) fn request(&self) {
-        // Clone out of the registry so a request never holds it while signalling.
-        let flushers = self.active().clone();
-        if flushers.is_empty() {
-            return;
-        }
-        if let Some(counts) = self.counts {
-            counts.requests.fetch_add(1, Ordering::Relaxed);
-        }
-        for shared in flushers {
-            shared.request();
-        }
-    }
-
-    fn flushed(&self, succeeded: bool) {
-        if let Some(counts) = self.counts {
-            let counter = if succeeded {
-                &counts.flushes
-            } else {
-                &counts.failures
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+fn running() -> MutexGuard<'static, Vec<Arc<Shared>>> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Asks for the DNS-Client events logged so far to be delivered now instead
-/// of on the session's flush timer, by every running DNS trace. Returns at
+/// of on the session's flush timer, by every running session. Returns at
 /// once; the flushes run on other threads shortly after. Does nothing when no
-/// DNS trace is running.
+/// session is running.
 pub fn request_dns_event_flush() {
-    DNS_EVENTS.request();
+    // Cloned out of the registry, so a request never holds it while signalling.
+    let running = running().clone();
+    if running.is_empty() {
+        return;
+    }
+    DNS_COUNTS.requests.fetch_add(1, Ordering::Relaxed);
+    for shared in running {
+        shared.request_dns();
+    }
 }
 
-/// Asks for the process starts and stops logged so far to be delivered now
-/// instead of on the session's flush timer, by every running process trace,
-/// followed by its word of how far it has come, though there were none.
-/// Returns at once, like [`request_dns_event_flush`].
-pub fn request_process_event_flush() {
-    PROCESS_EVENTS.request();
+/// Asks for the socket owners TCPIP logged so far to be delivered now instead of on the
+/// session's flush timer, and for word of how far the session has come, by every running
+/// session. Returns at once, like [`request_dns_event_flush`].
+pub(super) fn request_owner_flush() {
+    let running = running().clone();
+    for shared in running {
+        shared.request_owners();
+    }
 }
 
-/// Asks for the socket owners TCPIP logged so far (its connects, accepts and UDP binds) to
-/// be delivered now instead of on the session's flush timer, by every running TCPIP trace.
-/// Returns at once, like [`request_dns_event_flush`].
-pub fn request_tcpip_event_flush() {
-    TCPIP_EVENTS.request();
-}
-
-/// Cumulative flush requests and their outcomes since the process started.
+/// Cumulative DNS flush requests and their outcomes since the process started.
 #[must_use]
 pub fn dns_event_flush_stats() -> DnsFlushStats {
     DnsFlushStats {
@@ -144,10 +88,35 @@ pub fn dns_event_flush_stats() -> DnsFlushStats {
     }
 }
 
+/// When the flush asked for of each kind is due, if one is.
 #[derive(Debug, Default)]
 struct State {
-    requested: bool,
+    owners: Option<Instant>,
+    dns: Option<Instant>,
     stopped: bool,
+}
+
+/// What a flush is for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Due {
+    owners: bool,
+    dns: bool,
+}
+
+impl State {
+    /// Takes what is due at `now`.
+    fn take_due(&mut self, now: Instant) -> Due {
+        let take = |at: &mut Option<Instant>| at.take_if(|at| *at <= now).is_some();
+        Due {
+            owners: take(&mut self.owners),
+            dns: take(&mut self.dns),
+        }
+    }
+
+    /// When the next flush is due.
+    fn next(&self) -> Option<Instant> {
+        self.owners.into_iter().chain(self.dns).min()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -161,121 +130,99 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn request(&self) {
-        self.lock().requested = true;
+    fn request_owners(&self) {
+        let due = Instant::now() + OWNERS_DELAY;
+        self.lock().owners.get_or_insert(due);
         self.wake.notify_one();
     }
 
-    /// Serves requests until stopped. `flush` reports whether it succeeded.
-    fn run(&self, target: &FlushTarget, delay: Duration, mut flush: impl FnMut() -> bool) {
+    fn request_dns(&self) {
+        let due = Instant::now() + DNS_DELAY;
+        self.lock().dns.get_or_insert(due);
+        self.wake.notify_one();
+    }
+
+    /// Serves requests until stopped. `flush` is told what is due, and returns whether it
+    /// flushed the session. One flush serves whatever is due then, and a request it came too
+    /// early for waits for its own.
+    fn run(&self, mut flush: impl FnMut(Due) -> bool) {
         let mut state = self.lock();
-        loop {
-            while !state.requested && !state.stopped {
-                state = self
+        while !state.stopped {
+            let now = Instant::now();
+            let due = state.take_due(now);
+            if due.owners || due.dns {
+                drop(state);
+                let flushed = flush(due);
+                if due.dns {
+                    let counter = if flushed {
+                        &DNS_COUNTS.flushes
+                    } else {
+                        &DNS_COUNTS.failures
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                state = self.lock();
+                continue;
+            }
+            state = match state.next() {
+                Some(at) => {
+                    self.wake
+                        .wait_timeout(state, at.saturating_duration_since(now))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
                     .wake
                     .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-            // Wait out the delay even though later requests wake the thread.
-            let flush_at = Instant::now().checked_add(delay);
-            loop {
-                if state.stopped {
-                    return;
-                }
-                let left = flush_at.map_or(Duration::ZERO, |at| {
-                    at.saturating_duration_since(Instant::now())
-                });
-                if left.is_zero() {
-                    break;
-                }
-                state = self
-                    .wake
-                    .wait_timeout(state, left)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            }
-            state.requested = false;
-            drop(state);
-            target.flushed(flush());
-            state = self.lock();
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
         }
     }
 }
 
+/// Flushes the session named `session`, and returns whether ETW did.
 pub(super) fn flush_session(session: &str) -> bool {
     control_session(session, EVENT_TRACE_CONTROL_FLUSH) == 0
 }
 
-/// A running side trace and the thread that flushes it on request. Dropping it stops both.
-pub(super) struct FlushedTrace {
-    // Declared before `trace` so it stops flushing before the session it names is stopped.
-    _flusher: Option<SessionFlusher>,
-    pub(super) trace: RunningTrace<UserTrace>,
-}
-
-impl FlushedTrace {
-    /// `trace`, the session named `name`, flushed when `target` is asked to.
-    pub(super) fn new(
-        trace: RunningTrace<UserTrace>,
-        name: &str,
-        target: &'static FlushTarget,
-    ) -> Self {
-        Self::with_flusher(trace, SessionFlusher::start(name, target))
-    }
-
-    pub(super) fn with_flusher(
-        trace: RunningTrace<UserTrace>,
-        flusher: Option<SessionFlusher>,
-    ) -> Self {
-        Self {
-            _flusher: flusher,
-            trace,
-        }
-    }
-}
-
-/// Flushes one trace session on request. Dropping it stops the thread.
+/// Flushes one session on request. Dropping it stops the thread.
 #[derive(Debug)]
 pub(super) struct SessionFlusher {
-    target: &'static FlushTarget,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl SessionFlusher {
-    /// Starts flushing the session named `session` on request, and adds it to
-    /// the flushers a request to `target` reaches.
+    /// Starts flushing the session named `session` on request: with [`flush_session`] for a
+    /// DNS request alone, and with `flush_owners`, which returns whether it flushed the
+    /// session, for an owner lookup.
     ///
-    /// `None` when the thread cannot be started. Events then arrive on the
-    /// session's timer, as they did before, so the trace is still worth running.
-    pub(super) fn start(session: &str, target: &'static FlushTarget) -> Option<Self> {
+    /// `None` when the thread cannot be started. Events then arrive on the session's timer
+    /// alone, so the session is still worth running.
+    pub(super) fn start(
+        session: &str,
+        mut flush_owners: impl FnMut(&str) -> bool + Send + 'static,
+    ) -> Option<Self> {
         let session = session.to_owned();
-        Self::register(target, FLUSH_DELAY, move || flush_session(&session))
+        Self::serve(move |due| {
+            if due.owners {
+                flush_owners(&session)
+            } else {
+                flush_session(&session)
+            }
+        })
     }
 
-    pub(super) fn register(
-        target: &'static FlushTarget,
-        delay: Duration,
-        flush: impl FnMut() -> bool + Send + 'static,
-    ) -> Option<Self> {
-        let flusher = Self::spawn(target, delay, flush)?;
-        target.active().push(Arc::clone(&flusher.shared));
-        Some(flusher)
-    }
-
-    fn spawn(
-        target: &'static FlushTarget,
-        delay: Duration,
-        flush: impl FnMut() -> bool + Send + 'static,
-    ) -> Option<Self> {
+    /// Serves the requests made from now on with `flush` (see [`Shared::run`]).
+    fn serve(flush: impl FnMut(Due) -> bool + Send + 'static) -> Option<Self> {
         let shared = Arc::new(Shared::default());
         let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
-            .name(target.thread_name.to_owned())
-            .spawn(move || worker.run(target, delay, flush))
+            .name("netmetrics-etw-flush".to_owned())
+            .spawn(move || worker.run(flush))
             .ok()?;
+        running().push(Arc::clone(&shared));
         Some(Self {
-            target,
             shared,
             thread: Some(thread),
         })
@@ -284,9 +231,7 @@ impl SessionFlusher {
 
 impl Drop for SessionFlusher {
     fn drop(&mut self) {
-        self.target
-            .active()
-            .retain(|shared| !Arc::ptr_eq(shared, &self.shared));
+        running().retain(|shared| !Arc::ptr_eq(shared, &self.shared));
         self.shared.lock().stopped = true;
         self.shared.wake.notify_one();
         if let Some(thread) = self.thread.take() {
@@ -298,77 +243,154 @@ impl Drop for SessionFlusher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
-    const DELAY: Duration = Duration::from_millis(40);
+    const OWNERS: Due = Due {
+        owners: true,
+        dns: false,
+    };
+    const DNS: Due = Due {
+        owners: false,
+        dns: true,
+    };
 
-    fn counting_flusher(target: &'static FlushTarget) -> (SessionFlusher, Arc<AtomicUsize>) {
-        let count = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&count);
-        let flusher = SessionFlusher::spawn(target, DELAY, move || {
-            counted.fetch_add(1, Ordering::SeqCst);
-            true
-        })
-        .expect("flush thread");
-        (flusher, count)
+    /// A flusher that keeps what each of its flushes was for, and when it ran.
+    struct Kept {
+        flusher: SessionFlusher,
+        flushes: Arc<Mutex<Vec<(Due, Instant)>>>,
     }
 
-    fn wait_for(count: &AtomicUsize, wanted: usize) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while count.load(Ordering::SeqCst) < wanted {
-            assert!(Instant::now() < deadline, "no flush within ten seconds");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    #[test]
-    fn requests_close_together_share_one_flush_after_the_delay() {
-        let (flusher, count) = counting_flusher(&DNS_EVENTS);
-        let asked = Instant::now();
-        for _ in 0..50 {
-            flusher.shared.request();
-        }
-        wait_for(&count, 1);
-        assert!(
-            asked.elapsed() >= DELAY,
-            "the flush must leave the events time to be logged"
-        );
-        // Long enough for a second flush, had the burst queued one.
-        std::thread::sleep(DELAY * 4);
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn a_request_after_a_flush_gets_its_own() {
-        let (flusher, count) = counting_flusher(&DNS_EVENTS);
-        flusher.shared.request();
-        wait_for(&count, 1);
-        flusher.shared.request();
-        wait_for(&count, 2);
-    }
-
-    #[test]
-    fn nothing_is_flushed_unasked_and_dropping_stops_a_waiting_flush() {
-        let (flusher, count) = counting_flusher(&DNS_EVENTS);
-        std::thread::sleep(DELAY * 2);
-        assert_eq!(count.load(Ordering::SeqCst), 0);
-
-        let count_after_drop = {
-            let flusher = SessionFlusher::spawn(&DNS_EVENTS, Duration::from_secs(3_600), {
-                let count = Arc::clone(&count);
-                move || {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    true
-                }
+    impl Kept {
+        fn start() -> Self {
+            let ran = Arc::new(Mutex::new(Vec::new()));
+            let kept = Arc::clone(&ran);
+            let flusher = SessionFlusher::serve(move |due| {
+                kept.lock().expect("kept").push((due, Instant::now()));
+                true
             })
             .expect("flush thread");
-            flusher.shared.request();
-            // Dropping joins the thread, which is inside its hour-long delay.
-            drop(flusher);
-            count.load(Ordering::SeqCst)
+            Self {
+                flusher,
+                flushes: ran,
+            }
+        }
+
+        /// Those that were for `kind`, whatever else they were for. Other tests' requests
+        /// reach every running flusher, this one too.
+        fn of(&self, kind: Due) -> Vec<Instant> {
+            let flushes = self.flushes.lock().expect("kept");
+            flushes
+                .iter()
+                .filter(|(due, _)| (due.owners && kind.owners) || (due.dns && kind.dns))
+                .map(|(_, at)| *at)
+                .collect()
+        }
+
+        /// Waits until a flush for `kind` ran at `after` or later, and returns when it did.
+        fn wait_for(&self, kind: Due, after: Instant) -> Instant {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(at) = self.of(kind).into_iter().find(|at| *at >= after) {
+                    return at;
+                }
+                assert!(Instant::now() < deadline, "no flush within ten seconds");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// What is due is taken once, at its time and no sooner, and the earliest is waited for.
+    #[test]
+    fn each_kind_of_flush_is_due_once_at_its_own_time() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let nothing = Due {
+            owners: false,
+            dns: false,
         };
-        assert_eq!(count_after_drop, 0);
-        drop(flusher);
+        let mut state = State {
+            owners: Some(at(5)),
+            dns: Some(at(25)),
+            stopped: false,
+        };
+        assert_eq!(state.next(), Some(at(5)));
+        assert_eq!(state.take_due(at(4)), nothing);
+        assert_eq!(state.take_due(at(5)), OWNERS);
+        assert_eq!(state.next(), Some(at(25)), "the DNS request still waits");
+        assert_eq!(state.take_due(at(24)), nothing);
+        state.owners = Some(at(20));
+        assert_eq!(
+            state.take_due(at(25)),
+            Due {
+                owners: true,
+                dns: true,
+            },
+            "one flush serves both"
+        );
+        assert_eq!(state.next(), None);
+        assert_eq!(state.take_due(at(60)), nothing);
+    }
+
+    /// Requests made while one waits share its flush, which leaves the event time to be
+    /// logged, and one made after it gets its own.
+    #[test]
+    fn requests_close_together_share_one_flush_after_the_delay() {
+        for (kind, delay) in [(DNS, DNS_DELAY), (OWNERS, OWNERS_DELAY)] {
+            let shared = Shared::default();
+            let request = || {
+                if kind == DNS {
+                    shared.request_dns();
+                } else {
+                    shared.request_owners();
+                }
+            };
+            let asked = Instant::now();
+            request();
+            let due = shared.lock().next().expect("a flush is due");
+            assert!(due >= asked + delay);
+            for _ in 0..50 {
+                request();
+            }
+            assert_eq!(shared.lock().next(), Some(due), "they share the first's");
+            assert_eq!(shared.lock().take_due(due), kind);
+            request();
+            assert!(shared.lock().next().is_some(), "one after it gets its own");
+        }
+    }
+
+    /// Dropping a flusher takes it out of those a request reaches, and stops its thread, though
+    /// a flush is waiting: the thread is joined, so this would take an hour otherwise.
+    #[test]
+    fn dropping_stops_a_waiting_flush() {
+        let kept = Kept::start();
+        let shared = Arc::clone(&kept.flusher.shared);
+        shared.lock().dns = Some(Instant::now() + Duration::from_secs(3_600));
+        assert!(running().iter().any(|other| Arc::ptr_eq(other, &shared)));
+        drop(kept.flusher);
+        assert!(!running().iter().any(|other| Arc::ptr_eq(other, &shared)));
+    }
+
+    /// Each request reaches every running session, which is told what it was for, and a DNS
+    /// request is counted with its flush. The flushers of other tests run beside these.
+    #[test]
+    fn a_request_reaches_every_running_session() {
+        let sessions = [Kept::start(), Kept::start()];
+        let before = dns_event_flush_stats();
+        let asked = Instant::now();
+        request_dns_event_flush();
+        for session in &sessions {
+            assert!(session.wait_for(DNS, asked) >= asked + DNS_DELAY);
+        }
+        assert!(dns_event_flush_stats().requests > before.requests);
+        let asked = Instant::now();
+        request_owner_flush();
+        for session in &sessions {
+            session.wait_for(OWNERS, asked);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while dns_event_flush_stats().flushes < before.flushes + 2 {
+            assert!(Instant::now() < deadline, "each session's flush is counted");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// ETW accepts the flush request as formed: the only thing wrong with it
@@ -387,117 +409,5 @@ mod tests {
             [ERROR_WMI_INSTANCE_NOT_FOUND.0, ERROR_ACCESS_DENIED.0].contains(&status),
             "flushing a session that does not exist returned {status}"
         );
-    }
-
-    /// What `TEST_EVENTS` counts, apart from the DNS-Client sessions' counts.
-    static TEST_COUNTS: FlushCounts = FlushCounts {
-        requests: AtomicU64::new(0),
-        flushes: AtomicU64::new(0),
-        failures: AtomicU64::new(0),
-    };
-
-    /// Targets only the test below registers with, unlike the DNS and process targets,
-    /// with which the sessions of the elevated tests running beside it register too.
-    static TEST_EVENTS: FlushTarget = FlushTarget {
-        active: Mutex::new(Vec::new()),
-        counts: Some(&TEST_COUNTS),
-        thread_name: "netmetrics-test-flush",
-    };
-    static OTHER_TEST_EVENTS: FlushTarget = FlushTarget {
-        active: Mutex::new(Vec::new()),
-        counts: None,
-        thread_name: "netmetrics-test-other-flush",
-    };
-
-    /// A counting flusher, registered with `target` as a running trace's flusher is.
-    fn registered(target: &'static FlushTarget) -> (SessionFlusher, Arc<AtomicUsize>) {
-        let (flusher, count) = counting_flusher(target);
-        target.active().push(Arc::clone(&flusher.shared));
-        (flusher, count)
-    }
-
-    /// Whether `flusher` is among those a request to its target reaches.
-    fn is_registered(flusher: &Arc<Shared>, target: &FlushTarget) -> bool {
-        target
-            .active()
-            .iter()
-            .any(|registered| Arc::ptr_eq(registered, flusher))
-    }
-
-    /// A request reaches every running flusher of its target, and only those, and is
-    /// counted only while one is running.
-    #[test]
-    fn a_request_reaches_every_running_flusher_of_its_target_and_none_once_they_stop() {
-        let (first, first_count) = registered(&TEST_EVENTS);
-        let (second, second_count) = registered(&TEST_EVENTS);
-        let (other, other_count) = registered(&OTHER_TEST_EVENTS);
-
-        OTHER_TEST_EVENTS.request();
-        wait_for(&other_count, 1);
-        std::thread::sleep(DELAY * 2);
-        assert_eq!(first_count.load(Ordering::SeqCst), 0, "a flusher ran");
-        assert_eq!(second_count.load(Ordering::SeqCst), 0, "a flusher ran");
-
-        TEST_EVENTS.request();
-        wait_for(&first_count, 1);
-        wait_for(&second_count, 1);
-        assert_eq!(TEST_COUNTS.requests.load(Ordering::Relaxed), 1);
-        std::thread::sleep(DELAY * 2);
-        assert_eq!(
-            other_count.load(Ordering::SeqCst),
-            1,
-            "the other flusher ran"
-        );
-        drop(other);
-        assert!(OTHER_TEST_EVENTS.active().is_empty());
-
-        let second_shared = Arc::clone(&second.shared);
-        drop(first);
-        assert_eq!(
-            TEST_EVENTS.active().len(),
-            1,
-            "the other flusher stays registered"
-        );
-        assert!(is_registered(&second_shared, &TEST_EVENTS));
-        TEST_EVENTS.request();
-        wait_for(&second_count, 2);
-
-        drop(second);
-        assert!(TEST_EVENTS.active().is_empty());
-        TEST_EVENTS.request();
-        assert_eq!(
-            TEST_COUNTS.requests.load(Ordering::Relaxed),
-            2,
-            "a request with no trace running is not counted"
-        );
-    }
-
-    /// Each public request reaches the flushers of its own kind of session, and dropping
-    /// one takes it out of them. Running elevated tests register their own sessions too,
-    /// and ask for flushes of their own, so this checks only its own flushers.
-    #[test]
-    fn each_kind_of_request_reaches_the_flushers_of_its_sessions() {
-        let (dns, dns_count) = registered(&DNS_EVENTS);
-        let (process, process_count) = registered(&PROCESS_EVENTS);
-        let (tcpip, tcpip_count) = registered(&TCPIP_EVENTS);
-        let dns_shared = Arc::clone(&dns.shared);
-        let process_shared = Arc::clone(&process.shared);
-        let tcpip_shared = Arc::clone(&tcpip.shared);
-
-        let requests = dns_event_flush_stats().requests;
-        request_dns_event_flush();
-        wait_for(&dns_count, 1);
-        assert!(dns_event_flush_stats().requests > requests);
-        request_process_event_flush();
-        wait_for(&process_count, 1);
-        request_tcpip_event_flush();
-        wait_for(&tcpip_count, 1);
-
-        drop(dns);
-        drop(process);
-        drop(tcpip);
-        assert!(!is_registered(&dns_shared, &DNS_EVENTS));
-        assert!(!is_registered(&process_shared, &PROCESS_EVENTS));
-        assert!(!is_registered(&tcpip_shared, &TCPIP_EVENTS));
     }
 }
