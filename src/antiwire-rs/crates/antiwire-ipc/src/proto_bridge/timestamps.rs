@@ -30,10 +30,3 @@ pub(super) fn format_timestamp_rfc3339(value: OffsetDateTime) -> String {
             .unwrap_or_default()
     })
 }
-
-pub(super) fn parse_timestamp_or_epoch(value: &str) -> OffsetDateTime {
-    if value.is_empty() {
-        return OffsetDateTime::UNIX_EPOCH;
-    }
-    OffsetDateTime::parse(value, &Rfc3339).unwrap_or(OffsetDateTime::UNIX_EPOCH)
-}

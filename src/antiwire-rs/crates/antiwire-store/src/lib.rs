@@ -5,6 +5,7 @@
     reason = "errors are documented on the error type"
 )]
 
+mod ai_categories;
 mod crypto;
 mod db;
 mod dns_front;
@@ -13,6 +14,9 @@ mod models;
 mod remote_name;
 mod store;
 
+pub use ai_categories::{
+    AiAction, AiCategory, AiCategorySetting, AiCategorySettings, AiConfidence,
+};
 pub use dns_front::dns_inference_eligible;
 
 pub use antiwire_secrets::SecretBytes;
@@ -23,13 +27,12 @@ pub use models::{
     ApplicationLogSummaryQuery, ApplicationSighting, ConnectionLog, ConnectionLogPage,
     ConnectionLogQuery, CountryStatistics, DaemonSetting, DnsBypass, DnsCacheEntry, DomainDecision,
     DomainDecisionPage, DomainDecisionQuery, DomainDecisionVerdictFilter, DomainLookup,
-    FirewallRule, MIN_AI_CONFIDENCE, NetworkDevice, NetworkDeviceWatch, NetworkScanRange, NewAlert,
-    NewConnectionLog, activity_bucket_start, clamp_ai_confidence, decode_blocklist_names,
-    encode_blocklist_names,
+    FirewallRule, NetworkDevice, NetworkDeviceWatch, NetworkScanRange, NewAlert, NewConnectionLog,
+    activity_bucket_start, decode_blocklist_names, encode_blocklist_names,
 };
 pub use remote_name::{DomainEvidence, RemoteName};
 pub use store::{
-    DeletionFence, OutcomeRevision, Resident, ResidentDecision, SeenSubdomain, Store,
+    DeletionFence, OutcomeRevision, Resident, ResidentDecision, SeenSubdomain, Store, SyncedData,
     normalize_domain_key,
 };
 

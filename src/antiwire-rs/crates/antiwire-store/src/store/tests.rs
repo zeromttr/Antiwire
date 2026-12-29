@@ -1,11 +1,11 @@
 use super::*;
-use crate::RemoteName;
 use crate::models::{
     Application, ConnectionLog, ConnectionLogQuery, DaemonSetting, DnsBypass, DnsCacheEntry,
     DomainDecision, FirewallRule, NetworkDevice, NetworkDeviceWatch, NewAlert, NewConnectionLog,
     activity_bucket_start, format_timestamp,
 };
 use crate::test_support::test_decision;
+use crate::{AiAction, AiCategory, AiConfidence, RemoteName};
 use antiwire_policy::{AppIdentity, AppKind, RuleTargetKind};
 use antiwire_secrets::SecretBytes;
 use std::sync::atomic::Ordering;
@@ -965,6 +965,45 @@ fn a_database_without_the_newer_settings_gains_their_defaults() {
     assert_eq!(settings.update_check_interval_hours, 2);
 }
 
+/// Each category was three columns of the settings row, and the sync times were in it too.
+#[test]
+fn a_database_with_one_wide_settings_row_keeps_what_was_in_it() {
+    let file = NamedTempFile::with_suffix(".libsql").expect("temp file");
+    Store::create_at_schema(file.path(), 10).expect("older database");
+    rusqlite::Connection::open(file.path())
+        .expect("open older database")
+        .execute(
+            "UPDATE daemon_settings
+                SET ai_malicious_action = 'block', ai_confidence_malicious = 95,
+                    ai_tunnel_enabled = 0, siem_url = 'https://siem.example',
+                    hosts_blocklist_last_updated = '2026-01-02T03:04:05.000000000Z'",
+            [],
+        )
+        .expect("older settings");
+
+    let store = Store::open(file.path()).expect("migrate");
+
+    let mut expected = DaemonSetting {
+        siem_url: "https://siem.example".to_owned(),
+        ..DaemonSetting::default()
+    };
+    expected.ai_categories[AiCategory::Malicious].action = AiAction::Block;
+    expected.ai_categories[AiCategory::Malicious].confidence = AiConfidence::from_percent(95);
+    expected.ai_categories[AiCategory::Tunnel].enabled = false;
+    assert_eq!(store.get_settings().expect("settings"), expected);
+    assert_eq!(
+        store
+            .last_synced(SyncedData::HostsBlocklists)
+            .expect("read"),
+        Some(datetime!(2026-01-02 03:04:05 UTC))
+    );
+    assert_eq!(
+        store.last_synced(SyncedData::GeoIpDatabase).expect("read"),
+        None,
+        "the time that stood for never is not one"
+    );
+}
+
 /// A name used to say itself that it was inferred, which stored one host under two names.
 #[test]
 fn a_database_that_marked_inferred_names_in_the_text_gains_the_column() {
@@ -1098,22 +1137,37 @@ fn a_database_that_named_the_kind_of_an_application_in_its_path_gains_the_column
 }
 
 #[test]
-fn single_column_setters_leave_the_rest_of_the_row_alone() {
+fn a_sync_is_recorded_apart_from_the_settings() {
     let (_file, store) = temp_store();
-    let mut settings = store.get_settings().expect("get settings");
-    settings.siem_url = "https://siem.example".to_owned();
-    settings.hosts_blocklist_enabled = true;
-    store.update_settings(&settings).expect("update settings");
+    let stale = store.get_settings().expect("settings");
+    assert_eq!(
+        store.last_synced(SyncedData::GeoIpDatabase).expect("read"),
+        None
+    );
 
-    let at = datetime!(2026-01-02 03:04:05 UTC);
-    store.set_hosts_blocklist_last_updated(at).expect("hosts");
-    store.set_geoip_database_last_updated(at).expect("geoip");
+    let first = datetime!(2026-01-02 03:04:05 UTC);
+    let second = datetime!(2026-02-02 03:04:05 UTC);
+    store
+        .record_sync(SyncedData::GeoIpDatabase, first)
+        .expect("record");
+    store
+        .record_sync(SyncedData::GeoIpDatabase, second)
+        .expect("record again");
+    store
+        .update_settings(&stale)
+        .expect("a save of settings read before the sync");
 
-    let reloaded = store.get_settings().expect("reload");
-    assert_eq!(reloaded.hosts_blocklist_last_updated, at);
-    assert_eq!(reloaded.geoip_database_last_updated, at);
-    assert_eq!(reloaded.siem_url, "https://siem.example");
-    assert!(reloaded.hosts_blocklist_enabled);
+    assert_eq!(
+        store.last_synced(SyncedData::GeoIpDatabase).expect("read"),
+        Some(second)
+    );
+    assert_eq!(
+        store
+            .last_synced(SyncedData::HostsBlocklists)
+            .expect("read"),
+        None,
+        "each kind of data has its own time"
+    );
 }
 
 /// The regression the record's own table guards: a whole-row settings save
@@ -1195,19 +1249,14 @@ fn the_dns_redirect_record_is_replaced_and_cleared() {
 fn settings_get_and_update() {
     let (_file, store) = temp_store();
     let mut settings = store.get_settings().expect("get settings");
-    assert_eq!(settings.id, 1);
     assert!(settings.dns_resolver_enabled);
 
     settings.ai_api_key = antiwire_secrets::SecretBytes::from_string("secret-token".to_owned());
     settings.ai_enabled = true;
     settings.ai_decision_mode = "proactive".to_owned();
-    settings.ai_confidence_fraud = 140;
-    settings.ai_confidence_tunnel = 65;
-    settings.ai_confidence_advertising = 40;
-    settings.ai_confidence_tracking = 0;
-    settings.ai_advertising_enabled = false;
-    settings.ai_malicious_action = "block".to_owned();
-    settings.ai_tunnel_action = "nonsense".to_owned();
+    settings.ai_categories[AiCategory::Advertising].enabled = false;
+    settings.ai_categories[AiCategory::Malicious].action = AiAction::Block;
+    settings.ai_categories[AiCategory::Tunnel].confidence = AiConfidence::from_percent(65);
     store.update_settings(&settings).expect("update settings");
 
     let reloaded = store.get_settings().expect("reload settings");
@@ -1218,18 +1267,7 @@ fn settings_get_and_update() {
     );
     assert!(!format!("{reloaded:?}").contains("secret-token"));
     assert_eq!(reloaded.ai_decision_mode, "proactive");
-    assert_eq!(reloaded.ai_confidence_fraud, 100);
-    assert_eq!(reloaded.ai_confidence_tunnel, 65);
-    assert_eq!(reloaded.ai_confidence_advertising, 60);
-    assert_eq!(reloaded.ai_confidence_tracking, 60);
-    assert!(!reloaded.ai_advertising_enabled);
-    assert_eq!(reloaded.ai_malicious_action, "block");
-    assert_eq!(
-        reloaded.ai_tunnel_action, "record",
-        "an unrecognized action must normalize to record"
-    );
-    assert_eq!(reloaded.ai_advertising_action, "record");
-    assert!(reloaded.ai_tracking_enabled);
+    assert_eq!(reloaded, settings);
 }
 
 #[test]

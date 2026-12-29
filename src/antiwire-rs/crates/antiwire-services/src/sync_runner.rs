@@ -3,13 +3,17 @@
 
 use std::future::Future;
 use std::ops::Range;
+use std::sync::Arc;
 
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
+use antiwire_store::{Store, StoreError, SyncedData};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use antiwire_tuning::Backoff;
+
+use crate::context::ServiceContext;
 
 /// Who asked for a sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +46,10 @@ pub(crate) struct FailurePolicy {
     pub(crate) backoff: Backoff,
 }
 
-/// Runs one kind of sync.
+/// Runs one kind of sync, and keeps when it last brought data.
 pub(crate) struct SyncRunner {
+    data: SyncedData,
+    store: Arc<Store>,
     gate: Mutex<()>,
     backoff: SyncBackoff,
     policy: FailurePolicy,
@@ -52,17 +58,15 @@ pub(crate) struct SyncRunner {
 }
 
 impl SyncRunner {
-    pub(crate) fn new(
-        policy: FailurePolicy,
-        alerts: AlertPublisher,
-        shutdown: CancellationToken,
-    ) -> Self {
+    pub(crate) fn new(data: SyncedData, policy: FailurePolicy, context: &ServiceContext) -> Self {
         Self {
+            data,
+            store: Arc::clone(&context.store),
             gate: Mutex::new(()),
             backoff: SyncBackoff::new(policy.backoff),
             policy,
-            alerts,
-            shutdown,
+            alerts: context.alerts.clone(),
+            shutdown: context.shutdown.clone(),
         }
     }
 
@@ -119,6 +123,41 @@ impl SyncRunner {
     /// Whether failures defer automatic syncs at `now`.
     pub(crate) fn deferred(&self, now: OffsetDateTime) -> bool {
         self.backoff.deferred_until(now).is_some()
+    }
+
+    /// Records that the data was synced now. A sync that brought only part of
+    /// it still says so, and then fails, so this is not for [`Self::run`] to do.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be saved.
+    pub(crate) async fn record(&self) -> Result<(), String> {
+        let (store, data) = (Arc::clone(&self.store), self.data);
+        tokio::task::spawn_blocking(move || store.record_sync(data, OffsetDateTime::now_utc()))
+            .await
+            .map_err(|error| format!("saving the sync time did not finish: {error}"))?
+            .map_err(|error| error.to_string())
+    }
+
+    /// When the data was last synced, or `None` if it never was. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// A store failure reading it.
+    pub(crate) fn last_synced(&self) -> Result<Option<OffsetDateTime>, StoreError> {
+        self.store.last_synced(self.data)
+    }
+
+    /// Whether the data is `max_age` old at `now`, or was never synced. A time
+    /// that cannot be read is logged, and does not start a download. Blocking.
+    pub(crate) fn is_stale(&self, max_age: time::Duration, now: OffsetDateTime) -> bool {
+        match self.last_synced() {
+            Ok(last) => last.is_none_or(|last| now - last >= max_age),
+            Err(error) => {
+                tracing::warn!(%error, data = ?self.data, "could not read when data was last synced");
+                false
+            }
+        }
     }
 }
 
@@ -177,9 +216,9 @@ impl SyncBackoff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use antiwire_events::NotificationHub;
     use std::time::Duration;
     use time::macros::datetime;
+
     #[test]
     fn each_failure_doubles_the_deferral_up_to_the_cap() {
         let backoff = SyncBackoff::new(Backoff::new(
@@ -221,30 +260,40 @@ mod tests {
         );
     }
 
-    fn runner() -> (
-        SyncRunner,
-        antiwire_events::NotificationSubscription,
-        CancellationToken,
-    ) {
-        let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
-        let subscription = alerts.subscribe();
-        let shutdown = CancellationToken::new();
+    /// A runner with the directory its store is in, which has to outlive it.
+    fn runner() -> (SyncRunner, ServiceContext, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let context = crate::test_support::temp_context(dir.path(), 4);
         let runner = SyncRunner::new(
+            SyncedData::HostsBlocklists,
             FailurePolicy {
                 kind: AlertKind::HostsSyncFailed,
                 title: "Sync Failed",
                 summary: "Failed to sync",
                 backoff: Backoff::new(Duration::from_secs(600), Duration::from_secs(3600)),
             },
-            alerts,
-            shutdown.clone(),
+            &context,
         );
-        (runner, subscription, shutdown)
+        (runner, context, dir)
+    }
+
+    #[tokio::test]
+    async fn data_is_stale_until_it_is_synced_and_again_once_it_is_old() {
+        let (runner, _context, _dir) = runner();
+        let day = time::Duration::days(1);
+        assert!(runner.is_stale(day, OffsetDateTime::now_utc()), "never");
+
+        runner.record().await.expect("record");
+
+        let now = OffsetDateTime::now_utc();
+        assert!(!runner.is_stale(day, now), "just synced");
+        assert!(runner.is_stale(day, now + day), "old");
     }
 
     #[tokio::test]
     async fn a_failure_alerts_and_defers_automatic_syncs_but_not_manual_ones() {
-        let (runner, mut alerts, _) = runner();
+        let (runner, context, _dir) = runner();
+        let mut alerts = context.alerts.subscribe();
 
         let error = runner
             .run(Trigger::Automatic, || async {
@@ -276,7 +325,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_automatic_sync_is_dropped_while_another_runs() {
-        let (runner, _, _) = runner();
+        let (runner, _context, _dir) = runner();
         let (release, wait) = tokio::sync::oneshot::channel::<()>();
 
         let running = runner.run(Trigger::Manual, || async {
@@ -297,8 +346,8 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_cancels_a_running_sync() {
-        let (runner, _, shutdown) = runner();
-        shutdown.cancel();
+        let (runner, context, _dir) = runner();
+        context.shutdown.cancel();
 
         let outcome = runner
             .run(Trigger::Manual, std::future::pending)

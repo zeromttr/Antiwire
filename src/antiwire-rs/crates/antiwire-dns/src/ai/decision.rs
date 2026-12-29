@@ -4,7 +4,10 @@
 //! persistence, and concurrent-request coordination: lowercase ASCII without
 //! a trailing dot.
 
-use antiwire_store::{DaemonSetting, DomainDecision as StoredDecision, OutcomeRevision};
+use antiwire_store::{
+    AiAction, AiCategory, AiCategorySettings, DaemonSetting, DomainDecision as StoredDecision,
+    OutcomeRevision,
+};
 use time::OffsetDateTime;
 
 /// Canonical AI domain key: lowercase ASCII without a trailing dot.
@@ -44,26 +47,12 @@ impl AiDecisionMode {
     }
 }
 
-/// Per-category policy: enablement, percentage threshold, block vs record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AiCategorySetting {
-    /// Category id (`advertising`, `tracking`, ... `tunnel`).
-    pub id: &'static str,
-    /// Whether the category participates at all.
-    pub enabled: bool,
-    /// Percentage threshold (60-100); score*100 must meet it.
-    pub threshold_percent: i32,
-    /// True when a qualifying score blocks. Record-only categories stay false.
-    pub block: bool,
-}
-
 /// Snapshot of the AI policy governing one evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AiPolicySnapshot {
     pub enabled: bool,
     pub mode: AiDecisionMode,
-    /// Eight categories in deterministic (`DomainUse::ALL`) order.
-    pub categories: [AiCategorySetting; 8],
+    pub categories: AiCategorySettings,
     /// Configuration generation; stale jobs must not enforce old settings.
     pub generation: u64,
 }
@@ -72,72 +61,17 @@ impl AiPolicySnapshot {
     /// Builds the snapshot from daemon settings and a generation counter.
     #[must_use]
     pub(crate) fn from_settings(settings: &DaemonSetting, generation: u64) -> Self {
-        let category = |id, enabled, confidence, action: &str| AiCategorySetting {
-            id,
-            enabled,
-            threshold_percent: antiwire_store::clamp_ai_confidence(confidence),
-            block: action == "block",
-        };
-        let categories = [
-            category(
-                "advertising",
-                settings.ai_advertising_enabled,
-                settings.ai_confidence_advertising,
-                &settings.ai_advertising_action,
-            ),
-            category(
-                "tracking",
-                settings.ai_tracking_enabled,
-                settings.ai_confidence_tracking,
-                &settings.ai_tracking_action,
-            ),
-            category(
-                "telemetry",
-                settings.ai_telemetry_enabled,
-                settings.ai_confidence_telemetry,
-                &settings.ai_telemetry_action,
-            ),
-            category(
-                "analytics",
-                settings.ai_analytics_enabled,
-                settings.ai_confidence_analytics,
-                &settings.ai_analytics_action,
-            ),
-            category(
-                "malicious",
-                settings.ai_malicious_enabled,
-                settings.ai_confidence_malicious,
-                &settings.ai_malicious_action,
-            ),
-            category(
-                "fraud",
-                settings.ai_fraud_enabled,
-                settings.ai_confidence_fraud,
-                &settings.ai_fraud_action,
-            ),
-            category(
-                "cryptomining",
-                settings.ai_cryptomining_enabled,
-                settings.ai_confidence_cryptomining,
-                &settings.ai_cryptomining_action,
-            ),
-            category(
-                "tunnel",
-                settings.ai_tunnel_enabled,
-                settings.ai_confidence_tunnel,
-                &settings.ai_tunnel_action,
-            ),
-        ];
         Self {
             enabled: settings.ai_enabled,
             mode: AiDecisionMode::from_settings(&settings.ai_decision_mode),
-            categories,
+            categories: settings.ai_categories,
             generation,
         }
     }
 }
 
-/// Eight raw category scores (0.0-1.0 probabilities).
+/// The raw score of each [`AiCategory`], in the order of `AiCategory::ALL` (0.0-1.0
+/// probabilities).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CategoryScores {
     pub scores: [f64; 8],
@@ -224,29 +158,29 @@ impl AiEvaluation {
     ///   ties broken by category order.
     #[must_use]
     pub(crate) fn evaluate(scores: &CategoryScores, policy: &AiPolicySnapshot) -> Self {
-        let mut best_qualifying: Option<(usize, f64)> = None;
-        let mut best_block: Option<(usize, f64)> = None;
+        let mut best_qualifying: Option<(AiCategory, f64)> = None;
+        let mut best_block: Option<(AiCategory, f64)> = None;
         let mut max_score: f64 = 0.0;
 
-        for (index, category) in policy.categories.iter().enumerate() {
-            if !category.enabled {
+        for (category, score) in AiCategory::ALL.into_iter().zip(scores.scores) {
+            let setting = policy.categories[category];
+            if !setting.enabled {
                 continue;
             }
-            let score = scores.scores.get(index).copied().unwrap_or(0.0);
             if score.is_nan() {
                 continue;
             }
             max_score = max_score.max(score);
-            let threshold = f64::from(category.threshold_percent) / 100.0;
+            let threshold = f64::from(setting.confidence.percent()) / 100.0;
             if score >= threshold {
-                let better = |current: Option<(usize, f64)>| {
+                let better = |current: Option<(AiCategory, f64)>| {
                     current.is_none_or(|(_, best_score)| score > best_score)
                 };
                 if better(best_qualifying) {
-                    best_qualifying = Some((index, score));
+                    best_qualifying = Some((category, score));
                 }
-                if category.block && better(best_block) {
-                    best_block = Some((index, score));
+                if setting.action == AiAction::Block && better(best_block) {
+                    best_block = Some((category, score));
                 }
             }
         }
@@ -257,17 +191,17 @@ impl AiEvaluation {
                 top_category: "",
                 top_score: max_score,
             },
-            Some((index, score)) => {
-                if let Some((block_index, block_score)) = best_block {
+            Some((category, score)) => {
+                if let Some((block_category, block_score)) = best_block {
                     return Self {
                         outcome: AiOutcome::Block,
-                        top_category: policy.categories[block_index].id,
+                        top_category: block_category.id(),
                         top_score: block_score,
                     };
                 }
                 Self {
                     outcome: AiOutcome::Record,
-                    top_category: policy.categories[index].id,
+                    top_category: category.id(),
                     top_score: score,
                 }
             }
@@ -432,58 +366,32 @@ pub(crate) fn advanced_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{classified, policy_with};
+    use antiwire_store::AiConfidence;
 
-    fn policy_with(mode: AiDecisionMode, block_malicious: bool) -> AiPolicySnapshot {
-        let mk = |id: &'static str, block: bool| AiCategorySetting {
-            id,
-            enabled: true,
-            threshold_percent: 80,
-            block,
-        };
-        AiPolicySnapshot {
-            enabled: true,
-            mode,
-            categories: [
-                mk("advertising", false),
-                mk("tracking", false),
-                mk("telemetry", false),
-                mk("analytics", false),
-                mk("malicious", block_malicious),
-                mk("security_fraud", false),
-                mk("cryptomining", false),
-                mk("tunnel", false),
-            ],
-            generation: 1,
+    #[test]
+    fn each_score_is_judged_by_the_setting_of_its_own_category() {
+        let policy = policy_with(AiDecisionMode::Proactive, false);
+        for (position, category) in AiCategory::ALL.into_iter().enumerate() {
+            let mut scores = [0.1; 8];
+            scores[position] = 0.95;
+
+            let eval = AiEvaluation::evaluate(&CategoryScores::new(scores), &policy);
+
+            assert_eq!(eval.top_category, category.id());
         }
     }
 
     #[test]
-    fn fraud_category_id_matches_the_client() {
-        let policy = AiPolicySnapshot::from_settings(&DaemonSetting::default(), 1);
-        assert_eq!(policy.categories[5].id, "fraud");
-    }
-
-    #[test]
     fn zero_confidence_settings_cannot_match_zero_scores() {
-        let settings = DaemonSetting {
+        let mut settings = DaemonSetting {
             ai_enabled: true,
-            ai_confidence_advertising: 0,
-            ai_confidence_tracking: 0,
-            ai_confidence_telemetry: 0,
-            ai_confidence_analytics: 0,
-            ai_confidence_malicious: 0,
-            ai_confidence_fraud: 0,
-            ai_confidence_cryptomining: 0,
-            ai_confidence_tunnel: 0,
             ..DaemonSetting::default()
         };
+        for category in AiCategory::ALL {
+            settings.ai_categories[category].confidence = AiConfidence::from_percent(0);
+        }
         let policy = AiPolicySnapshot::from_settings(&settings, 1);
-        assert!(
-            policy
-                .categories
-                .iter()
-                .all(|category| category.threshold_percent == 60)
-        );
         let evaluation = AiEvaluation::evaluate(&CategoryScores::new([0.0; 8]), &policy);
         assert_eq!(evaluation.outcome, AiOutcome::Allow);
     }
@@ -593,7 +501,7 @@ mod tests {
     #[test]
     fn disabled_categories_are_ignored() {
         let mut policy = policy_with(AiDecisionMode::Proactive, true);
-        policy.categories[4].enabled = false;
+        policy.categories[AiCategory::Malicious].enabled = false;
         let scores = CategoryScores::new([0.1, 0.1, 0.1, 0.1, 0.99, 0.1, 0.1, 0.1]);
         let eval = AiEvaluation::evaluate(&scores, &policy);
         assert_eq!(eval.outcome, AiOutcome::Allow);
@@ -624,17 +532,10 @@ mod tests {
         assert!(!eval.should_block());
     }
 
-    use crate::test_support::classified;
-
-    fn blocking_malicious(threshold: i32) -> AiPolicySnapshot {
-        let settings = antiwire_store::DaemonSetting {
-            ai_enabled: true,
-            ai_decision_mode: "proactive".to_owned(),
-            ai_malicious_action: "block".to_owned(),
-            ai_confidence_malicious: threshold,
-            ..antiwire_store::DaemonSetting::default()
-        };
-        AiPolicySnapshot::from_settings(&settings, 1)
+    fn blocking_malicious(threshold: u32) -> AiPolicySnapshot {
+        let mut policy = policy_with(AiDecisionMode::Proactive, true);
+        policy.categories[AiCategory::Malicious].confidence = AiConfidence::from_percent(threshold);
+        policy
     }
 
     #[test]

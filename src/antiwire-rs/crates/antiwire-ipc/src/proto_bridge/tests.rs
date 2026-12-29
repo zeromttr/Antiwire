@@ -4,12 +4,14 @@ use super::activity::{activity_bucket_window, history_deletion_start};
 use super::capture::{CaptureId, capture_frame_to_proto, capture_status_to_proto};
 use super::logs::{connection_log_to_traffic_event, log_request_to_query};
 use super::settings::{settings_merge_request, settings_to_proto};
-use super::timestamps::{parse_timestamp_or_epoch, time_window_from_proto, unix_secs_to_datetime};
+use super::timestamps::{time_window_from_proto, unix_secs_to_datetime};
 use std::collections::HashMap;
 
 use antiwire_capture::{CaptureFrame, CaptureSnapshot, CaptureStatus as SessionCaptureStatus};
 use antiwire_proto::{LogRequest, SettingsRequest};
-use antiwire_store::{ConnectionLog, DaemonSetting, SecretBytes};
+use antiwire_store::{
+    AiAction, AiCategory, AiConfidence, ConnectionLog, DaemonSetting, SecretBytes,
+};
 use time::OffsetDateTime;
 
 /// A half-specified window must still filter: discarding the bound the
@@ -110,52 +112,9 @@ fn a_records_own_path_wins_over_the_applications_current_path() {
     assert_eq!(event.app_path, r"C:\Apps\App-2.0\App.exe");
 }
 
-fn saved_settings() -> DaemonSetting {
-    DaemonSetting {
-        network_mapping_baseline_established: true,
-        oui_database_last_updated: OffsetDateTime::from_unix_timestamp(1_700_000_000)
-            .expect("oui timestamp"),
-        geoip_database_last_updated: OffsetDateTime::from_unix_timestamp(1_700_000_001)
-            .expect("geoip timestamp"),
-        hosts_blocklist_last_updated: OffsetDateTime::from_unix_timestamp(1_700_000_002)
-            .expect("blocklist timestamp"),
-        ..DaemonSetting::default()
-    }
-}
-
-/// The regression this guards: a settings save used to reset the columns the
-/// daemon owns, so the download schedulers fetched their databases again and
-/// new-device alerts repeated.
-#[test]
-fn merge_preserves_daemon_owned_columns_the_request_cannot_express() {
-    let previous = saved_settings();
-    // A client toggling one unrelated switch, with every other field defaulted.
-    let request = SettingsRequest {
-        notify_new_app: true,
-        ..SettingsRequest::default()
-    };
-
-    let merged = settings_merge_request(&previous, request);
-
-    assert!(merged.network_mapping_baseline_established);
-    assert_eq!(
-        merged.oui_database_last_updated,
-        previous.oui_database_last_updated
-    );
-    assert_eq!(
-        merged.geoip_database_last_updated,
-        previous.geoip_database_last_updated
-    );
-    assert_eq!(
-        merged.hosts_blocklist_last_updated, previous.hosts_blocklist_last_updated,
-        "an unset timestamp must not date the lists to the epoch"
-    );
-    assert!(merged.notify_new_app, "the requested change must apply");
-}
-
 #[test]
 fn merge_applies_every_field_the_request_owns() {
-    let previous = saved_settings();
+    let previous = DaemonSetting::default();
     let request = SettingsRequest {
         siem_enabled: true,
         wazuh_manager_host: "siem.example.test".to_owned(),
@@ -165,7 +124,6 @@ fn merge_applies_every_field_the_request_owns() {
         doh_provider: "cloudflare".to_owned(),
         hosts_blocklist_enabled: true,
         hosts_blocklist_selected_lists: "hagezi_light".to_owned(),
-        hosts_blocklist_last_updated: "2026-01-02T03:04:05Z".to_owned(),
         geo_ip_enabled: true,
         network_mapping_interval_minutes: 15,
         ..SettingsRequest::default()
@@ -181,17 +139,13 @@ fn merge_applies_every_field_the_request_owns() {
     assert_eq!(merged.doh_provider, "cloudflare");
     assert!(merged.hosts_blocklist_enabled);
     assert_eq!(merged.hosts_blocklist_selected_lists, "hagezi_light");
-    assert_eq!(
-        merged.hosts_blocklist_last_updated,
-        parse_timestamp_or_epoch("2026-01-02T03:04:05Z")
-    );
     assert!(merged.geoip_enabled);
     assert_eq!(merged.network_mapping_interval_minutes, 15);
 }
 
 #[test]
 fn merge_sets_the_update_channel_and_keeps_it_when_unset() {
-    let previous = saved_settings();
+    let previous = DaemonSetting::default();
     let request = SettingsRequest {
         update_channel: "Beta".to_owned(),
         ..SettingsRequest::default()
@@ -209,7 +163,7 @@ fn merge_sets_the_update_channel_and_keeps_it_when_unset() {
 
 #[test]
 fn merge_sets_the_update_check_interval_and_keeps_it_when_unset() {
-    let previous = saved_settings();
+    let previous = DaemonSetting::default();
     let request = SettingsRequest {
         update_check_interval_hours: 12,
         ..SettingsRequest::default()
@@ -227,7 +181,7 @@ fn merge_sets_the_update_check_interval_and_keeps_it_when_unset() {
 
 #[test]
 fn merge_applies_new_domain_blocking_and_keeps_the_age_only_when_unset() {
-    let previous = saved_settings();
+    let previous = DaemonSetting::default();
     let request = SettingsRequest {
         dns_new_domain_blocking_enabled: true,
         dns_new_domain_max_age_days: 14,
@@ -261,7 +215,7 @@ fn merge_applies_new_domain_blocking_and_keeps_the_age_only_when_unset() {
 
 #[test]
 fn merge_applies_ai_decision_types_when_the_request_carries_actions() {
-    let previous = saved_settings();
+    let previous = DaemonSetting::default();
     let request = SettingsRequest {
         ai_advertising_enabled: false,
         ai_advertising_action: "block".to_owned(),
@@ -272,21 +226,24 @@ fn merge_applies_ai_decision_types_when_the_request_carries_actions() {
 
     let merged = settings_merge_request(&previous, request);
 
-    assert!(!merged.ai_advertising_enabled);
-    assert_eq!(merged.ai_advertising_action, "block");
-    assert!(!merged.ai_malicious_enabled);
-    assert_eq!(merged.ai_malicious_action, "block");
-    assert!(merged.ai_tracking_enabled, "untouched categories stay on");
-    assert_eq!(merged.ai_tracking_action, "record");
+    let mut expected = previous.ai_categories;
+    for category in [AiCategory::Advertising, AiCategory::Malicious] {
+        expected[category].enabled = false;
+        expected[category].action = AiAction::Block;
+    }
+    assert_eq!(
+        merged.ai_categories, expected,
+        "the others stay as they were"
+    );
 }
 
 /// A legacy client sends empty action strings. That must not read as "record
 /// everything" and wipe the per-category controls the daemon already holds.
 #[test]
 fn merge_preserves_ai_decision_types_for_a_legacy_request() {
-    let mut previous = saved_settings();
-    previous.ai_advertising_enabled = false;
-    previous.ai_advertising_action = "block".to_owned();
+    let mut previous = DaemonSetting::default();
+    previous.ai_categories[AiCategory::Advertising].enabled = false;
+    previous.ai_categories[AiCategory::Advertising].action = AiAction::Block;
 
     let request = SettingsRequest {
         ai_advertising_enabled: true,
@@ -295,23 +252,26 @@ fn merge_preserves_ai_decision_types_for_a_legacy_request() {
 
     let merged = settings_merge_request(&previous, request);
 
-    assert!(!merged.ai_advertising_enabled);
-    assert_eq!(merged.ai_advertising_action, "block");
+    assert_eq!(merged.ai_categories, previous.ai_categories);
 }
 
 /// Round-tripping what the daemon reports must be a no-op for the columns the
 /// response carries, so an unmodified save cannot drift the stored row.
 #[test]
 fn response_round_trip_leaves_settings_unchanged() {
-    let mut previous = saved_settings();
-    previous.ai_api_key = SecretBytes::from_string("sk-stored".to_owned());
-    previous.siem_auth_token = "Bearer stored".to_owned();
-    previous.private_relay_compatibility = true;
-    // Saved as allowed only where the driver can be used.
-    previous.windivert_enabled = antiwire_dns::windivert_supported();
-    previous.dns_bypass_blocking_enabled = true;
-    previous.update_check_interval_hours = 12;
-    let response = settings_to_proto(previous.clone());
+    let mut previous = DaemonSetting {
+        ai_api_key: SecretBytes::from_string("sk-stored".to_owned()),
+        siem_auth_token: "Bearer stored".to_owned(),
+        private_relay_compatibility: true,
+        // Saved as allowed only where the driver can be used.
+        windivert_enabled: antiwire_dns::windivert_supported(),
+        dns_bypass_blocking_enabled: true,
+        update_check_interval_hours: 12,
+        ..DaemonSetting::default()
+    };
+    previous.ai_categories[AiCategory::Fraud].confidence = AiConfidence::from_percent(95);
+    previous.ai_categories[AiCategory::Tunnel].action = AiAction::Block;
+    let response = settings_to_proto(previous.clone(), None);
     let request = SettingsRequest {
         siem_enabled: response.siem_enabled,
         siem_url: response.siem_url,
@@ -366,7 +326,6 @@ fn response_round_trip_leaves_settings_unchanged() {
         hosts_blocklist_enabled: response.hosts_blocklist_enabled,
         hosts_blocklist_selected_lists: response.hosts_blocklist_selected_lists,
         hosts_blocklist_update_frequency: response.hosts_blocklist_update_frequency,
-        hosts_blocklist_last_updated: response.hosts_blocklist_last_updated,
         hosts_blocklist_custom_urls: response.hosts_blocklist_custom_urls,
         notify_every_connection: response.notify_every_connection,
         notify_new_connection: response.notify_new_connection,
@@ -402,13 +361,13 @@ fn response_round_trip_leaves_settings_unchanged() {
 #[test]
 fn settings_response_reports_secrets_without_their_values() {
     let mut settings = DaemonSetting::default();
-    let response = settings_to_proto(settings.clone());
+    let response = settings_to_proto(settings.clone(), None);
     assert!(!response.ai_api_key_set);
     assert!(!response.siem_auth_token_set);
 
     settings.ai_api_key = SecretBytes::from_string("sk-stored".to_owned());
     settings.siem_auth_token = "Bearer stored".to_owned();
-    let response = settings_to_proto(settings.clone());
+    let response = settings_to_proto(settings.clone(), None);
     assert!(response.ai_api_key_set);
     assert!(response.siem_auth_token_set);
     assert_eq!(response.ai_api_key, "");
@@ -420,7 +379,7 @@ fn settings_response_reports_secrets_without_their_values() {
 #[test]
 fn windivert_is_offered_and_saved_only_where_it_can_be_used() {
     let supported = cfg!(all(windows, target_arch = "x86_64"));
-    let response = settings_to_proto(DaemonSetting::default());
+    let response = settings_to_proto(DaemonSetting::default(), None);
     assert_eq!(response.windivert_supported, supported);
 
     let request = SettingsRequest {

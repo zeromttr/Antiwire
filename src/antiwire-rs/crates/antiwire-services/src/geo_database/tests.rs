@@ -11,7 +11,7 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use time::OffsetDateTime;
 
-use super::{CITY_MMDB_FILENAME, GeoDatabaseService, GeoSource, refresh_due};
+use super::{GeoDatabaseService, GeoSource};
 
 use crate::settings_feed::SettingsFeed;
 
@@ -117,28 +117,23 @@ fn a_load_that_finishes_after_a_disable_is_not_published() {
     assert!(!Arc::ptr_eq(&cleared, &h.geo.load_full()));
 }
 
-#[test]
-fn refresh_is_due_when_missing_unloadable_or_old() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join(CITY_MMDB_FILENAME);
+#[tokio::test]
+async fn refresh_is_due_when_missing_unloadable_or_old() {
+    let h = harness();
+    let inner = &h.service.inner;
+    inner.syncs.record().await.expect("record a sync");
     let now = OffsetDateTime::now_utc();
-    let fresh = DaemonSetting {
-        geoip_database_last_updated: now,
-        ..DaemonSetting::default()
-    };
 
-    assert!(refresh_due(&path, true, &fresh, now), "missing");
-    std::fs::write(&path, b"placeholder").expect("write placeholder");
-    assert!(!refresh_due(&path, true, &fresh, now), "fresh and loaded");
+    assert!(inner.refresh_due(true, now), "missing");
+    inner.data_paths.ensure_geoip_dir().expect("geoip dir");
+    std::fs::write(inner.city_database(), b"placeholder").expect("write placeholder");
+    assert!(!inner.refresh_due(true, now), "fresh and loaded");
     // A truncated or corrupt file with a recent sync used to disable
     // enrichment until the quarterly refresh.
-    assert!(
-        refresh_due(&path, false, &fresh, now),
-        "on disk but not loaded"
-    );
+    assert!(inner.refresh_due(false, now), "on disk but not loaded");
     let refresh_age =
         time::Duration::seconds_f64(antiwire_tuning::GEOIP_DATABASE_REFRESH_INTERVAL.as_secs_f64());
-    assert!(refresh_due(&path, true, &fresh, now + refresh_age), "old");
+    assert!(inner.refresh_due(true, now + refresh_age), "old");
 }
 
 #[tokio::test]

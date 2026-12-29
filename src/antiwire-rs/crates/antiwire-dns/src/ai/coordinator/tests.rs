@@ -1,6 +1,7 @@
 use super::*;
 use crate::ai::classifier::test_helpers::{MockClassifier, assessment_for};
-use crate::ai::decision::{AiCategorySetting, AiDecisionMode};
+use crate::ai::decision::AiDecisionMode;
+use antiwire_store::{AiCategory, AiConfidence};
 use futures_util::FutureExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -35,31 +36,7 @@ impl crate::ai::classifier::Classifier for ControlledClassifier {
     }
 }
 
-fn test_policy(mode: AiDecisionMode, block_malicious: bool) -> AiPolicySnapshot {
-    let mk = |id: &'static str, block: bool| AiCategorySetting {
-        id,
-        enabled: true,
-        threshold_percent: 80,
-        block,
-    };
-    AiPolicySnapshot {
-        enabled: true,
-        mode,
-        categories: [
-            mk("advertising", false),
-            mk("tracking", false),
-            mk("telemetry", false),
-            mk("analytics", false),
-            mk("malicious", block_malicious),
-            mk("security_fraud", false),
-            mk("cryptomining", false),
-            mk("tunnel", false),
-        ],
-        generation: 1,
-    }
-}
-
-use crate::test_support::leaked_store as test_store;
+use crate::test_support::{leaked_store as test_store, policy_with as test_policy};
 
 fn malicious_decision(domain: &str, policy: &AiPolicySnapshot) -> antiwire_store::DomainDecision {
     let scores = CategoryScores::from_assessment(&assessment_for(domain, 0.95));
@@ -391,7 +368,7 @@ async fn raising_the_malicious_threshold_unblocks_a_saved_domain() {
         .await;
     assert!(matches!(blocked, ProactiveOutcome::Block(_)));
 
-    policy.categories[4].threshold_percent = 85;
+    policy.categories[AiCategory::Malicious].confidence = AiConfidence::from_percent(85);
     coordinator.update_config(&policy, Some(classifier.clone()), None);
     let allowed = coordinator
         .proactive_gate("edge.example", Duration::from_secs(2))
@@ -401,7 +378,7 @@ async fn raising_the_malicious_threshold_unblocks_a_saved_domain() {
         "82% no longer meets an 85% block threshold"
     );
 
-    policy.categories[4].threshold_percent = 80;
+    policy.categories[AiCategory::Malicious].confidence = AiConfidence::from_percent(80);
     coordinator.update_config(&policy, Some(classifier.clone()), None);
     let blocked_again = coordinator
         .proactive_gate("edge.example", Duration::from_secs(2))

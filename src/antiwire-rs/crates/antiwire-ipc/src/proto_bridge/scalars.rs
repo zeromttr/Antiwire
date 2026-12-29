@@ -1,9 +1,5 @@
 //! Checked and saturating integer conversions for proto fields.
 
-pub(super) fn clamp_confidence(value: i32) -> i32 {
-    antiwire_store::clamp_ai_confidence(value)
-}
-
 pub(super) fn u32_to_i32(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
 }

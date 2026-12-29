@@ -141,7 +141,8 @@ message SettingsRequest {
   bool hosts_blocklist_enabled = 24;
   string hosts_blocklist_selected_lists = 25;
   string hosts_blocklist_update_frequency = 26;
-  string hosts_blocklist_last_updated = 27;
+  reserved 27;                    // was hosts_blocklist_last_updated; the daemon records it
+  reserved "hosts_blocklist_last_updated";
   string hosts_blocklist_custom_urls = 28;
 
    bool notify_every_connection = 29;
@@ -263,6 +264,7 @@ message SettingsResponse {
   bool hosts_blocklist_enabled = 24;
   string hosts_blocklist_selected_lists = 25;
   string hosts_blocklist_update_frequency = 26;
+  // When a list was last downloaded. Empty if none ever was.
   string hosts_blocklist_last_updated = 27;
   string hosts_blocklist_custom_urls = 28;
 
@@ -294,8 +296,10 @@ message SettingsResponse {
   reserved 43; // removed dns_edns_padding_enabled
   bool network_mapping_auto_enabled = 44;
   uint32 network_mapping_interval_minutes = 45;
-  string oui_database_last_updated = 46;
-  string geoip_database_last_updated = 47;
+  reserved 46;                    // was oui_database_last_updated; never set
+  reserved "oui_database_last_updated";
+  reserved 47;                    // was geoip_database_last_updated; nothing showed it
+  reserved "geoip_database_last_updated";
 
   string ai_decision_mode = 51;
   uint32 ai_confidence_advertising = 52;

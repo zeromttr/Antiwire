@@ -218,7 +218,7 @@ describe('update status', () => {
 });
 
 describe('settings', () => {
-  it('keeps secrets write-only and the GeoIP age read-only', () => {
+  it('keeps secrets write-only and what the daemon reports read-only', () => {
     // A decoded response has every field, defaulted.
     const defaults = Object.fromEntries(
       Object.entries(SETTINGS_FIELDS).map(([name, kind]) => [
@@ -231,16 +231,17 @@ describe('settings', () => {
       notifyEveryConnection: true,
       aiApiKeySet: true,
       windivertSupported: true,
-      geoipDatabaseLastUpdated: '2026-01-01',
+      hostsBlocklistLastUpdated: '2026-01-01',
     });
     expect(dto.clearAiApiKey).toBe(false);
     expect(dto.aiApiKeySet).toBe(true);
     expect(dto.windivertSupported).toBe(true);
+    expect(dto.hostsBlocklistLastUpdated).toBe('2026-01-01');
 
     const parsed = settingsSchema.parse({ ...dto, clearSiemAuthToken: true, extra: 'dropped' });
     const request = settingsToRequest(parsed);
     expect(request.clearSiemAuthToken).toBe(true);
-    expect('geoipDatabaseLastUpdated' in request).toBe(false);
+    expect('hostsBlocklistLastUpdated' in request).toBe(false);
     expect('aiApiKeySet' in request).toBe(false);
     expect('windivertSupported' in request).toBe(false);
     expect('extra' in request).toBe(false);

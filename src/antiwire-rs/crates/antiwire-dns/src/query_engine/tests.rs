@@ -723,34 +723,14 @@ async fn expired_query_deadline_records_a_timeout() {
 mod ai_gate {
     use super::*;
     use crate::ai::classifier::test_helpers::{MockClassifier, assessment_for};
-    use crate::ai::decision::{AiCategorySetting, AiDecisionMode, AiEvaluation, CategoryScores};
+    use crate::ai::decision::{AiDecisionMode, AiEvaluation, CategoryScores};
     use crate::ai::{AiCoordinator, AiPolicySnapshot};
 
     fn proactive_block_policy() -> AiPolicySnapshot {
-        let mk = |id: &'static str, block: bool| AiCategorySetting {
-            id,
-            enabled: true,
-            threshold_percent: 80,
-            block,
-        };
-        AiPolicySnapshot {
-            enabled: true,
-            mode: AiDecisionMode::Proactive,
-            categories: [
-                mk("advertising", false),
-                mk("tracking", false),
-                mk("telemetry", false),
-                mk("analytics", false),
-                mk("malicious", true),
-                mk("security_fraud", false),
-                mk("cryptomining", false),
-                mk("tunnel", false),
-            ],
-            generation: 1,
-        }
+        policy_with(AiDecisionMode::Proactive, true)
     }
 
-    use crate::test_support::leaked_store as test_store;
+    use crate::test_support::{leaked_store as test_store, policy_with};
 
     fn query_for(name: &str) -> Message {
         crate::test_support::a_query(7, name)
@@ -1123,28 +1103,7 @@ mod ai_gate {
 
     #[tokio::test]
     async fn retroactive_post_response_saves_without_delaying_answer() {
-        use crate::ai::decision::AiDecisionMode as Mode;
-        let mk = |id: &'static str| AiCategorySetting {
-            id,
-            enabled: true,
-            threshold_percent: 80,
-            block: false,
-        };
-        let policy = AiPolicySnapshot {
-            enabled: true,
-            mode: Mode::Retroactive,
-            categories: [
-                mk("advertising"),
-                mk("tracking"),
-                mk("telemetry"),
-                mk("analytics"),
-                mk("malicious"),
-                mk("security_fraud"),
-                mk("cryptomining"),
-                mk("tunnel"),
-            ],
-            generation: 1,
-        };
+        let policy = policy_with(AiDecisionMode::Retroactive, false);
         let store = test_store();
         let assessment = assessment_for("retro.example", 0.95);
         let classifier = MockClassifier::with_assessment("retro.example", assessment);

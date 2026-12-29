@@ -150,6 +150,7 @@ pub(crate) fn ai_config_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use antiwire_store::{AiAction, AiCategory, AiConfidence};
 
     #[test]
     fn deleting_a_block_needs_a_resolver_flush() {
@@ -171,26 +172,12 @@ mod tests {
         next.ai_decision_mode = "proactive".to_owned();
         assert!(ai_config_changed(&prev, &next));
 
-        // Every category setting the policy reads counts, with no list to
-        // keep in step with the settings model.
         let mut threshold = prev.clone();
-        threshold.ai_confidence_tunnel += 1;
+        threshold.ai_categories[AiCategory::Tunnel].confidence = AiConfidence::from_percent(81);
         assert!(ai_config_changed(&prev, &threshold));
         let mut action = prev.clone();
-        action.ai_cryptomining_action = "block".to_owned();
+        action.ai_categories[AiCategory::Cryptomining].action = AiAction::Block;
         assert!(ai_config_changed(&prev, &action));
-
-        // A value the policy clamps away is not a change.
-        let mut clamped = prev.clone();
-        clamped.ai_confidence_fraud = 100;
-        let mut beyond = prev.clone();
-        beyond.ai_confidence_fraud = 150;
-        assert!(!ai_config_changed(&clamped, &beyond));
-        let mut below = prev.clone();
-        below.ai_confidence_fraud = 40;
-        let mut floor = prev.clone();
-        floor.ai_confidence_fraud = antiwire_store::MIN_AI_CONFIDENCE;
-        assert!(!ai_config_changed(&below, &floor));
     }
 
     #[test]
@@ -213,29 +200,13 @@ mod tests {
     async fn unavailable_replacement_clears_old_client_but_keeps_saved_blocks() {
         use crate::ai::AiCoordinator;
         use crate::ai::classifier::test_helpers::{MockClassifier, assessment_for};
-        use crate::ai::decision::{AiCategorySetting, AiDecisionMode};
+        use crate::ai::decision::AiDecisionMode;
+        use crate::test_support::policy_with;
         use antiwire_store::DomainDecision;
         use time::OffsetDateTime;
 
         let (_dir, store) = crate::test_support::temp_store();
-        let mut categories = [AiCategorySetting {
-            id: "advertising",
-            enabled: false,
-            threshold_percent: 80,
-            block: false,
-        }; 8];
-        categories[4] = AiCategorySetting {
-            id: "malicious",
-            enabled: true,
-            threshold_percent: 80,
-            block: true,
-        };
-        let policy = AiPolicySnapshot {
-            enabled: true,
-            mode: AiDecisionMode::Proactive,
-            categories,
-            generation: 0,
-        };
+        let policy = policy_with(AiDecisionMode::Proactive, true);
         let classifier = MockClassifier::with_assessment(
             "unknown.example",
             assessment_for("unknown.example", 0.99),

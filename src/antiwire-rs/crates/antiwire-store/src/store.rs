@@ -14,7 +14,9 @@ use crate::models::parse_timestamp;
 mod query;
 
 pub use query::domain_decisions::normalize_domain_key;
-pub use query::{DeletionFence, OutcomeRevision, Resident, ResidentDecision, SeenSubdomain};
+pub use query::{
+    DeletionFence, OutcomeRevision, Resident, ResidentDecision, SeenSubdomain, SyncedData,
+};
 
 /// Applied, in ascending order, to bring a database up to date.
 ///
@@ -53,6 +55,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (8, include_str!("../migrations/008_inferred_domains.sql")),
     (9, include_str!("../migrations/009_application_kind.sql")),
     (10, include_str!("../migrations/010_connection_row_key.sql")),
+    (11, include_str!("../migrations/011_settings_groups.sql")),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.
