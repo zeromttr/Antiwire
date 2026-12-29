@@ -17,6 +17,7 @@ import {
   siemUrlInvalid,
   type SettingsSection,
 } from './form/settings-form';
+import { Epoch } from '#lib/state/epoch.ts';
 import { TrackedReactive } from '#lib/state/tracked.ts';
 
 export type SettingsApiClient = Pick<typeof api, 'getSettings' | 'updateSettings'>;
@@ -61,7 +62,7 @@ export class SettingsWorkspace extends TrackedReactive {
   editRevision = 0;
   savedRevision = 0;
   powerUserDialogOpen = false;
-  private loadGeneration = 0;
+  private readonly loads = new Epoch();
   private savedSettings: SettingsDto | null = null;
 
   discardChanges = () => {
@@ -95,7 +96,7 @@ export class SettingsWorkspace extends TrackedReactive {
    * StrictMode remount just loads again.
    */
   dispose = () => {
-    this.loadGeneration++;
+    this.loads.end();
     this.loading = false;
   };
 
@@ -172,12 +173,12 @@ export class SettingsWorkspace extends TrackedReactive {
    */
   loadSettings = async () => {
     if (!this.connected) return;
-    const generation = ++this.loadGeneration;
+    const current = this.loads.begin();
     this.loading = true;
     this.loadFailed = false;
     try {
       const loaded = await this.client.getSettings();
-      if (generation !== this.loadGeneration) return;
+      if (!current()) return;
       const base = this.savedSettings;
       this.savedSettings = { ...loaded };
       if (this.isDirty && this.settings) {
@@ -190,7 +191,7 @@ export class SettingsWorkspace extends TrackedReactive {
       this.settings = loaded;
       this.savedRevision = this.editRevision;
     } catch (error) {
-      if (generation !== this.loadGeneration) return;
+      if (!current()) return;
       this.loadFailed = true;
       this.host.toast(
         m.settings_toast_error_title(),
@@ -198,7 +199,7 @@ export class SettingsWorkspace extends TrackedReactive {
         'var(--bad)',
       );
     } finally {
-      if (generation === this.loadGeneration) this.loading = false;
+      if (current()) this.loading = false;
     }
   };
 

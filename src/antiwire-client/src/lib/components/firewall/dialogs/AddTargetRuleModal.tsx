@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import Button from '#lib/components/ui/Button.tsx';
 import SettingsInput from '#lib/components/ui/SettingsInput.tsx';
 import SegmentedControl from '#lib/components/ui/SegmentedControl.tsx';
@@ -17,6 +17,7 @@ import {
 } from '#lib/components/firewall/form/rule-form.ts';
 import type { RuleDirection } from '#lib/types/index.ts';
 import { COUNTRY_ENTRIES, getCountryCidrs, type CountryEntry } from '#lib/models/country-cidrs.ts';
+import { Epoch } from '#lib/state/epoch.ts';
 import { isValidCidr, isValidDomain, isValidIp } from '#lib/utils/network-target.ts';
 import { m } from '#lib/i18n/messages.ts';
 import styles from './AddTargetRuleModal.module.css';
@@ -50,8 +51,8 @@ export function AddTargetRuleModal({
   const [selectedCountryCidrs, setSelectedCountryCidrs] = useState<string[]>(NO_CIDRS);
   const [countryLoading, setCountryLoading] = useState(false);
   const [countryError, setCountryError] = useState('');
-  /** Bumped whenever the selection is reset, so late CIDR loads are ignored. */
-  const countrySelectGeneration = useRef(0);
+  /** Ends whenever the selection is reset, so late CIDR loads are ignored. */
+  const [countrySelection] = useState(() => new Epoch());
 
   // Every opening starts from a clean form.
   const [wasOpen, setWasOpen] = useState(open);
@@ -71,9 +72,7 @@ export function AddTargetRuleModal({
   }
   // Closing counts too: a network list still loading must not block the country after
   // the dialog was cancelled.
-  useEffect(() => {
-    countrySelectGeneration.current += 1;
-  }, [open]);
+  useEffect(() => countrySelection.end(), [countrySelection, open]);
 
   const title = m.firewall_add_target_title({ kind: networkRuleKindLabel(kind).toLowerCase() });
 
@@ -97,7 +96,7 @@ export function AddTargetRuleModal({
     if (kind === 'CIDR') return isValidCidr(targetValue);
     // Country CIDRs load lazily: allow submit with just a selection so the
     // submit path can (re)fetch them, e.g. retrying after a failed chunk
-    // load. Stale selections are guarded by countrySelectGeneration.
+    // load. `countrySelection` guards against a stale one.
     return selectedCountry !== null;
   })();
 
@@ -115,7 +114,7 @@ export function AddTargetRuleModal({
   function changeKind(value: string) {
     const next = KIND_OPTIONS.find((option) => option === value);
     if (!next || next === kind) return;
-    countrySelectGeneration.current += 1;
+    countrySelection.end();
     setKind(next);
     setTargetValue('');
     setSelectedCountry(null);
@@ -126,25 +125,23 @@ export function AddTargetRuleModal({
 
   async function selectCountry(country: CountryEntry) {
     if (submitting) return;
-    const generation = ++countrySelectGeneration.current;
+    const current = countrySelection.begin();
     setSelectedCountry(country);
     setSelectedCountryCidrs(NO_CIDRS);
     setCountryError('');
     setCountryLoading(true);
     try {
       const cidrs = await getCountryCidrs(country.code);
-      if (generation !== countrySelectGeneration.current) return;
+      if (!current()) return;
       setSelectedCountryCidrs(cidrs);
       if (cidrs.length === 0) {
         setCountryError(m.firewall_add_target_no_cidrs({ code: country.code }));
       }
     } catch {
-      if (generation !== countrySelectGeneration.current) return;
+      if (!current()) return;
       setCountryError(m.firewall_add_target_load_cidrs_failed({ code: country.code }));
     } finally {
-      if (generation === countrySelectGeneration.current) {
-        setCountryLoading(false);
-      }
+      if (current()) setCountryLoading(false);
     }
   }
 
@@ -153,7 +150,7 @@ export function AddTargetRuleModal({
 
     if (kind === 'Country' && selectedCountry) {
       const country = selectedCountry;
-      const generationAtSubmit = countrySelectGeneration.current;
+      const current = countrySelection.current();
       let cidrs = selectedCountryCidrs;
       if (cidrs.length === 0) {
         // Loading disables the submit button, so a second press cannot add the rule twice.
@@ -161,12 +158,12 @@ export function AddTargetRuleModal({
         try {
           cidrs = await getCountryCidrs(country.code);
         } catch {
-          if (generationAtSubmit !== countrySelectGeneration.current) return;
+          if (!current()) return;
           setCountryLoading(false);
           setCountryError(m.firewall_add_target_load_cidrs_failed({ code: country.code }));
           return;
         }
-        if (generationAtSubmit !== countrySelectGeneration.current) return;
+        if (!current()) return;
         setCountryLoading(false);
       }
       if (cidrs.length === 0) {

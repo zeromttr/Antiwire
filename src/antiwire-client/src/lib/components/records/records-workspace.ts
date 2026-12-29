@@ -4,6 +4,7 @@ import { m } from '#lib/i18n/messages.ts';
 import type { RecordsSortKey } from '#lib/models/records-sort.ts';
 import { debugError, debugLog, debugWarn, formatCompactCount } from '#lib/utils/index.ts';
 import { windowActivity } from '#lib/stores/window-activity.ts';
+import { Epoch } from '#lib/state/epoch.ts';
 import { TrackedReactive } from '#lib/state/tracked.ts';
 import {
   RECORDS_PAGE_SIZE,
@@ -104,7 +105,7 @@ export class RecordsWorkspace extends TrackedReactive {
   private lastUrlLoadKey = '';
   private filterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private clockTimer: ReturnType<typeof setInterval> | null = null;
-  private realtimeToken = 0;
+  private readonly realtimeSubscriptions = new Epoch();
   private realtimeUnlisten: (() => void) | null = null;
   private realtimeRefreshing = false;
   private realtimePending = false;
@@ -442,17 +443,17 @@ export class RecordsWorkspace extends TrackedReactive {
   };
 
   private async subscribeRealtime() {
-    const token = ++this.realtimeToken;
+    const current = this.realtimeSubscriptions.begin();
     try {
       const unlisten = await this.host.subscribeTraffic(this.onTrafficEvent);
-      if (!this.realtime || token !== this.realtimeToken) {
+      if (!current()) {
         unlisten();
         return;
       }
       this.realtimeUnlisten = unlisten;
     } catch (e) {
       debugError('records', 'realtime-subscribe-failed', e);
-      if (!this.realtime || token !== this.realtimeToken) return;
+      if (!current()) return;
       // No stream: the control must not stay lit as if rows were arriving.
       this.toggleRealtime();
       this.host.toast(
@@ -464,7 +465,7 @@ export class RecordsWorkspace extends TrackedReactive {
   }
 
   private unsubscribeRealtime() {
-    this.realtimeToken += 1;
+    this.realtimeSubscriptions.end();
     this.realtimePending = false;
     this.cancelDeferredRefresh();
     this.realtimeUnlisten?.();
