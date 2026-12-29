@@ -1,5 +1,5 @@
-//! The one writer of what the daemon records of the network: connections, the names judged
-//! for them once they had closed, and DNS answers.
+//! The one writer of what the daemon records of the network: connections, and the names
+//! judged for them once they had closed.
 //!
 //! The tracker, the processor and the blocked-query recorder hand over what a row is to be
 //! given and go on with their work. One thread gives it to the store, in the order the
@@ -8,7 +8,6 @@
 //! to drop, and what to tell the user.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,20 +18,16 @@ use antiwire_events::CollectorHealth;
 use antiwire_policy::AppIdentity;
 use antiwire_store::{NewConnectionLog, RemoteName, Store};
 use antiwire_tuning::{
-    Backoff, FLOW_DNS_ANSWER_WRITE_AT, FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, FLOW_ISOLATION_BUDGET,
+    Backoff, FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, FLOW_ISOLATION_BUDGET,
     FLOW_ISOLATION_MAX_REJECTIONS, FLOW_PENDING_WRITE_HARD_CAP, FLOW_WRITE_BATCH_SIZE,
     FLOW_WRITE_COALESCE_WINDOW,
 };
 use parking_lot::{Condvar, Mutex};
-use time::OffsetDateTime;
 use tracing::{info, warn};
 
 use crate::app_resolver::AppIdResolver;
 use crate::error::{FlowError, Result};
 use crate::worker_join::join_stopped;
-
-mod answers;
-use answers::Answers;
 
 /// Rows one transaction writes. The database's only writer is held for a few milliseconds
 /// at a time, not for a whole backlog.
@@ -159,7 +154,6 @@ struct Waiting {
     rows: BTreeMap<i64, RowChange>,
     /// Names for connections whose last change is written, or is being.
     names: BTreeMap<i64, (RemoteName, Then)>,
-    answers: Answers,
     /// Flushes asked for, and how many of those a pass has since been made for.
     asked: u64,
     done: u64,
@@ -171,12 +165,12 @@ struct Waiting {
 
 impl Waiting {
     fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.names.is_empty() && self.answers.is_empty()
+        self.rows.is_empty() && self.names.is_empty()
     }
 
     /// Whether enough is waiting to be written without letting more join it.
     fn is_full(&self) -> bool {
-        self.rows.len() >= FLOW_WRITE_BATCH_SIZE || self.answers.len() >= FLOW_DNS_ANSWER_WRITE_AT
+        self.rows.len() >= FLOW_WRITE_BATCH_SIZE
     }
 
     /// Whether someone waits for the next pass.
@@ -256,22 +250,6 @@ impl HistoryWriter {
                 waiting.names.insert(id, (name, then));
             }
         });
-    }
-
-    /// Takes `addresses` as answers for `domain`, seen at `seen`, and returns those there
-    /// was room for.
-    pub(crate) fn record_answers(
-        &self,
-        domain: &str,
-        addresses: &[IpAddr],
-        seen: OffsetDateTime,
-    ) -> Vec<IpAddr> {
-        self.hand_over(|waiting| waiting.answers.record(domain, addresses, seen))
-    }
-
-    /// The domain last answered with `ip`, if that answer is not in the store yet.
-    pub(crate) fn answered_with(&self, ip: &IpAddr) -> Option<String> {
-        self.0.shared.waiting.lock().answers.domain_of(ip)
     }
 
     /// Reports that something never reached the writer, as if it had dropped it itself.
@@ -392,7 +370,6 @@ impl Shared {
         warn!(
             rows = waiting.rows.len(),
             names = waiting.names.len(),
-            answers = waiting.answers.len(),
             "the store would not take the last of the network history"
         );
     }
@@ -426,7 +403,6 @@ impl Shared {
     /// offered again a row at a time.
     fn pass(&self, isolate: bool) -> Pass {
         let mut pass = Pass::default();
-        self.write_answers(&mut pass);
         self.write_rows(isolate, &mut pass);
         self.write_names(&mut pass);
         pass
@@ -581,22 +557,6 @@ impl Shared {
                 }
             }
         }
-    }
-
-    /// Saves the DNS answers waiting, which lookups still find while they are written.
-    fn write_answers(&self, pass: &mut Pass) {
-        let answers = self.waiting.lock().answers.take();
-        if answers.is_empty() {
-            return;
-        }
-        let entries: Vec<_> = answers.values().cloned().collect();
-        let saved = attempt(|| self.store.upsert_dns_cache_batch(&entries));
-        if let Err(error) = &saved {
-            warn!(%error, entries = entries.len(), "the store rejected dns answers");
-        }
-        pass.accepted |= saved.is_ok();
-        pass.refused |= saved.is_err();
-        self.waiting.lock().answers.settle(saved.is_ok());
     }
 
     fn note_shed(&self, count: u64) {

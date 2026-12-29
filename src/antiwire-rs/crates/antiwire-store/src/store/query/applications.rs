@@ -47,7 +47,7 @@ impl crate::store::Store {
         }
         let identity_key = app.stable_key();
 
-        self.db.transaction_with(|tx| {
+        self.db.transaction(|tx| {
             // By name only, the key is the whole identity. Otherwise the path is looked
             // for first, whatever its case: a recased spelling is the same file.
             let same_path = if app.kind == AppKind::NameOnly {
@@ -164,7 +164,7 @@ impl crate::store::Store {
         seen_at: OffsetDateTime,
     ) -> Result<()> {
         self.db
-            .transaction_with(|tx| record_path_history(tx, app_id, app_path, seen_at))
+            .transaction(|tx| record_path_history(tx, app_id, app_path, seen_at))
     }
 
     /// Inserts or updates an application and returns its id.
@@ -226,6 +226,7 @@ impl crate::store::Store {
     /// A name may now match more than one row (the same binary name at several
     /// locations), so this returns the oldest. Use the application id, not the
     /// name, when a specific row is meant.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn find_application_by_name(&self, app_name: &str) -> Result<Option<Application>> {
         self.db.query_optional(
             "SELECT id, app_path, app_name, signature_fingerprint, first_seen, kind

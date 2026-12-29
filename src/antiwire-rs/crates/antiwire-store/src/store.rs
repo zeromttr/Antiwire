@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI64;
-use std::time::Instant;
 
 use antiwire_secrets::{DB_KEY_LEN, KeyStore, KeyStoreError, SecretBytes};
 use parking_lot::Mutex;
@@ -9,7 +8,7 @@ use time::OffsetDateTime;
 
 use crate::db::Db;
 use crate::error::{Result, StoreError};
-use crate::models::parse_timestamp;
+use crate::models::{from_unix_nanos, parse_timestamp};
 
 mod query;
 
@@ -48,14 +47,19 @@ const MIGRATIONS: &[(i64, &str)] = &[
         6,
         include_str!("../migrations/006_update_check_interval.sql"),
     ),
+    (7, include_str!("../migrations/007_drop_dns_cache.sql")),
     (
-        7,
-        include_str!("../migrations/007_drop_wazuh_transport.sql"),
+        8,
+        include_str!("../migrations/008_integer_history_times.sql"),
     ),
-    (8, include_str!("../migrations/008_inferred_domains.sql")),
-    (9, include_str!("../migrations/009_application_kind.sql")),
-    (10, include_str!("../migrations/010_connection_row_key.sql")),
-    (11, include_str!("../migrations/011_settings_groups.sql")),
+    (
+        9,
+        include_str!("../migrations/009_drop_wazuh_transport.sql"),
+    ),
+    (10, include_str!("../migrations/010_inferred_domains.sql")),
+    (11, include_str!("../migrations/011_application_kind.sql")),
+    (12, include_str!("../migrations/012_connection_row_key.sql")),
+    (13, include_str!("../migrations/013_settings_groups.sql")),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.
@@ -75,22 +79,13 @@ pub struct Store {
     path: PathBuf,
     db: Db,
     db_key: Option<SecretBytes>,
-    dns_front: crate::dns_front::DnsFrontCache,
     decision_cache: crate::store::query::domain_decisions::DecisionCache,
     /// Orders decision writes and cache-miss fills without blocking cache hits.
     decision_write_lock: Mutex<()>,
-    /// Serializes DNS database commits with front-cache publication. This
-    /// keeps commit order and publication order identical for equal timestamps.
-    dns_write_lock: Mutex<()>,
     /// Serializes writes to the settings row, so a read-merge-write cannot
     /// overwrite a column saved in between.
     settings_write_lock: Mutex<()>,
     connection_rows: ConnectionRows,
-    #[cfg(test)]
-    dns_after_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Last retention-purge attempt for `dns_cache_entries`. Starts unset so
-    /// the first write pass purges immediately and bounds restart growth.
-    dns_purge_at: Mutex<Option<Instant>>,
 }
 
 impl Store {
@@ -134,15 +129,10 @@ impl Store {
             path: path.to_path_buf(),
             db,
             db_key,
-            dns_front: crate::dns_front::DnsFrontCache::new(),
             decision_cache: crate::store::query::domain_decisions::DecisionCache::new(),
             decision_write_lock: Mutex::new(()),
-            dns_write_lock: Mutex::new(()),
             settings_write_lock: Mutex::new(()),
             connection_rows: ConnectionRows::after(0),
-            #[cfg(test)]
-            dns_after_commit: Mutex::new(None),
-            dns_purge_at: Mutex::new(None),
         }
     }
 
@@ -237,12 +227,13 @@ impl Store {
     /// Creates at `path` the database of a build whose newest migration was
     /// `version`, for tests of opening an older one.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn create_at_schema(path: impl AsRef<Path>, version: i64) -> Result<()> {
+    pub fn create_at_schema(path: impl AsRef<Path>, version: i64) -> Result<Self> {
         let path = path.as_ref();
         let store = Self::from_database(path, Db::open_local(path)?, None);
         store.create_migration_ledger()?;
         let known = MIGRATIONS.partition_point(|&(migration, _)| migration <= version);
-        store.apply_new_migrations(&MIGRATIONS[..known])
+        store.apply_new_migrations(&MIGRATIONS[..known])?;
+        Ok(store)
     }
 
     /// Applies every entry newer than the stamped version, oldest first.
@@ -255,7 +246,7 @@ impl Store {
             if version <= current {
                 continue;
             }
-            self.db.transaction_with(|tx| {
+            self.db.transaction(|tx| {
                 tx.execute_batch(sql)?;
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1)",
@@ -311,6 +302,11 @@ fn random_key_bytes() -> std::result::Result<Vec<u8>, KeyStoreError> {
 fn get_timestamp(row: &Row<'_>, index: usize) -> rusqlite::Result<OffsetDateTime> {
     let raw: String = row.get(index)?;
     parse_timestamp(&raw).map_err(|_| rusqlite::Error::InvalidColumnIndex(index))
+}
+
+/// Reads a time stored by [`to_unix_nanos`](crate::models::to_unix_nanos).
+fn get_unix_nanos(row: &Row<'_>, index: usize) -> rusqlite::Result<OffsetDateTime> {
+    row.get(index).map(from_unix_nanos)
 }
 
 #[cfg(test)]

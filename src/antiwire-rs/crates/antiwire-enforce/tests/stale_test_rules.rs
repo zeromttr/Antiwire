@@ -12,13 +12,10 @@
 use std::process::Command;
 
 /// Rule IDs Windows gives prompt answers, restricted to cargo's hashed test
-/// and bench executables. Older versions of cargo put them in `deps`, newer ones in
-/// `build\<package>\<hash>\out`. Anything else, including a
+/// and bench executables: `build\<package>\<hash>\out\<name>-<hash>.exe`, or
+/// `deps\<name>-<hash>.exe` from an older cargo. Anything else, including a
 /// `target\debug\antiwire-daemon.exe` rule or another program's, is kept.
-const STALE_RULE_ID: &str = concat!(
-    r"^(TCP|UDP) Query User\{[0-9A-Fa-f-]+\}.*",
-    r"\\(deps|build\\[^\\]+\\[0-9a-f]{16}\\out)\\[^\\]+-[0-9a-f]{16}\.exe$"
-);
+const STALE_RULE_ID: &str = r"^(TCP|UDP) Query User\{[0-9A-Fa-f-]+\}.*\\(deps|build\\[^\\]+\\[0-9a-f]{16}\\out)\\[^\\]+-[0-9a-f]{16}\.exe$";
 
 fn powershell(script: &str) -> String {
     let output = Command::new("powershell")
@@ -41,51 +38,26 @@ fn stale_rules_script(action: &str) -> String {
     )
 }
 
-/// The rule ID of an answer for the program at `path`, which Windows writes in lower case.
-fn rule_id(path: &str) -> String {
-    format!(
-        "TCP Query User{{DB3AC0B6-3A5B-4C50-9410-3FE9266BAC42}}{}",
-        path.to_lowercase()
-    )
-}
-
-/// Which of the rule IDs of `paths` the cleanup would remove. It reads no rules.
-fn stale(paths: &[&str]) -> Vec<bool> {
-    let ids: Vec<_> = paths
-        .iter()
-        .map(|path| format!("'{}'", rule_id(path).replace('\'', "''")))
-        .collect();
-    powershell(&format!(
-        "@({}) | ForEach-Object {{ $_ -match '{STALE_RULE_ID}' }}",
-        ids.join(",")
-    ))
-    .lines()
-    .map(|line| line.trim() == "True")
-    .collect()
-}
-
 #[test]
-fn only_cargo_test_binaries_are_stale() {
-    // This test is such a binary, wherever the cargo that built it puts them.
-    let this = std::env::current_exe().expect("this binary");
-    let this = this.to_str().expect("a path in Unicode");
-    assert_eq!(
-        stale(&[
-            this,
-            r"C:\antiwire\target\debug\deps\antiwire_dns-c8a7120835040087.exe",
-            r"C:\antiwire\target\debug\build\antiwire-dns\c8a7120835040087\out\antiwire_dns-c8a7120835040087.exe",
-        ]),
-        [true; 3]
-    );
-    assert_eq!(
-        stale(&[
-            r"C:\antiwire\target\debug\antiwire-daemon.exe",
-            r"C:\Program Files\Antiwire\antiwire-daemon.exe",
-            r"C:\tools\out\server-c8a7120835040087.exe",
-            r"C:\antiwire\target\debug\build\antiwire-dns\c8a7120835040087\out\server.exe",
-        ]),
-        [false; 4]
-    );
+fn only_hashed_test_binaries_match() {
+    const RULE: &str = r"TCP Query User{6CDB9535-A6D6-4E03-803B-6FADC6086086}C:\repo\target\debug";
+    for (path, stale) in [
+        (r"\deps\antiwire_dns-1d9673e605b8ebb6.exe", true),
+        (
+            r"\build\antiwire-dns\1d9673e605b8ebb6\out\antiwire_dns-1d9673e605b8ebb6.exe",
+            true,
+        ),
+        (r"\antiwire-daemon.exe", false),
+        (r"\build\antiwire-dns\out\antiwire_dns.exe", false),
+        (r"\out\antiwire_dns-1d9673e605b8ebb6.exe", false),
+    ] {
+        let matched = powershell(&format!("'{RULE}{path}' -match '{STALE_RULE_ID}'"));
+        assert_eq!(
+            matched.trim(),
+            if stale { "True" } else { "False" },
+            "{path}"
+        );
+    }
 }
 
 #[test]

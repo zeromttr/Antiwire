@@ -8,7 +8,6 @@
 mod ai_categories;
 mod crypto;
 mod db;
-mod dns_front;
 mod error;
 mod models;
 mod remote_name;
@@ -18,7 +17,6 @@ mod store;
 pub use ai_categories::{
     AiAction, AiCategory, AiCategorySetting, AiCategorySettings, AiConfidence,
 };
-pub use dns_front::dns_inference_eligible;
 
 pub use antiwire_secrets::SecretBytes;
 pub use error::{Result, StoreError};
@@ -26,7 +24,7 @@ pub use models::normalize_update_channel;
 pub use models::{
     ACTIVITY_BUCKET_SECONDS, ActivityBucket, Alert, Application, ApplicationLogSummary,
     ApplicationLogSummaryQuery, ApplicationSighting, ConnectionLog, ConnectionLogPage,
-    ConnectionLogQuery, CountryStatistics, DaemonSetting, DnsBypass, DnsCacheEntry, DomainDecision,
+    ConnectionLogQuery, CountryStatistics, DaemonSetting, DnsBypass, DomainDecision,
     DomainDecisionPage, DomainDecisionQuery, DomainDecisionVerdictFilter, DomainLookup,
     FirewallRule, NetworkDevice, NetworkDeviceWatch, NetworkScanRange, NewAlert, NewConnectionLog,
     activity_bucket_start, decode_blocklist_names, encode_blocklist_names,

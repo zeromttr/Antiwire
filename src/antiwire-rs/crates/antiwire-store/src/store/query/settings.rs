@@ -208,7 +208,7 @@ impl crate::store::Store {
         F: FnOnce(&str) -> String,
     {
         let _guard = self.settings_write_lock.lock();
-        self.db.transaction_with(|tx| {
+        self.db.transaction(|tx| {
             let (seen, saved): (String, String) = tx
                 .query_row(
                     "SELECT update_channel_version, update_channel

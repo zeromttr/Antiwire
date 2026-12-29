@@ -23,12 +23,14 @@ use crate::system_services::SystemAttributor;
 use crate::timestamps::unix_secs;
 
 mod closed_names;
+mod dns_answers;
 mod dns_hints;
 mod domain_names;
 mod newly_named;
 mod system_attribution;
 
 use closed_names::ClosedNames;
+use dns_answers::DnsAnswers;
 pub(crate) use newly_named::NewlyNamed;
 
 /// How far the answer of one name lookup can be relied on.
@@ -115,12 +117,13 @@ pub struct FlowProcessor {
     app_resolver: Arc<AppIdResolver>,
     geo: Option<Arc<ArcSwap<GeoIpLookup>>>,
     rule_engine: Arc<RwLock<RuleEngine>>,
-    store: Arc<Store>,
     history: HistoryWriter,
     traffic_hub: TrafficStreamingHub,
     alerts: AlertPublisher,
     siem: SiemExporter,
     dns_hints: RwLock<DnsHints>,
+    /// The last name each address was an answer for, for what no hint names.
+    dns_answers: DnsAnswers,
     sightings: DomainSightings,
     /// Which lookup step named each connection, and where hints came from.
     domain_stats: DomainLookupStats,
@@ -159,13 +162,13 @@ impl FlowProcessor {
             app_resolver,
             geo,
             rule_engine,
-            sightings: DomainSightings::new(Arc::clone(&store), siem.clone()),
-            store,
+            sightings: DomainSightings::new(store, siem.clone()),
             history,
             traffic_hub,
             alerts,
             siem,
             dns_hints: RwLock::new(DnsHints::new()),
+            dns_answers: DnsAnswers::new(),
             domain_stats: DomainLookupStats::default(),
             closed_names: Mutex::new(ClosedNames::default()),
             newly_named: Mutex::new(NewlyNamed::default()),
@@ -173,7 +176,7 @@ impl FlowProcessor {
         }
     }
 
-    /// The writer this hands names and answers over to.
+    /// The writer this hands names over to.
     #[cfg(test)]
     pub(crate) fn history(&self) -> HistoryWriter {
         self.history.clone()

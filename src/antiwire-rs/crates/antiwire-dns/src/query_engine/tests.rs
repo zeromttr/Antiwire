@@ -740,7 +740,7 @@ mod ai_gate {
         policy_with(AiDecisionMode::Proactive, true)
     }
 
-    use crate::test_support::{leaked_store as test_store, policy_with};
+    use crate::test_support::{memory_store as test_store, policy_with};
 
     fn query_for(name: &str) -> Message {
         crate::test_support::a_query(7, name)

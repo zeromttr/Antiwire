@@ -151,11 +151,12 @@ pub fn seed_own_process(resolver: &AppIdResolver) {
 }
 
 pub struct Fixture {
-    pub dir: tempfile::TempDir,
     pub store: Arc<Store>,
     pub publisher: AlertPublisher,
     pub resolver: Arc<AppIdResolver>,
     pub siem: SiemExporter,
+    // Last, so the store's files close before the directory is removed.
+    pub dir: tempfile::TempDir,
 }
 
 pub fn saved_fixture() -> Fixture {
@@ -174,11 +175,11 @@ pub fn saved_fixture() -> Fixture {
         siem.clone(),
     ));
     Fixture {
-        dir,
         store,
         publisher,
         resolver,
         siem,
+        dir,
     }
 }
 

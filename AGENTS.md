@@ -13,7 +13,7 @@ Read the guide for the area you are changing before you start.
 | `src/antiwire-rs/packages/firew-rs` | `firew`, the native firewall rule library | [AGENTS.md](src/antiwire-rs/packages/firew-rs/AGENTS.md) |
 | `src/antiwire-rs/packages/netmet-rs` | `netmet`, the native flow telemetry library | [AGENTS.md](src/antiwire-rs/packages/netmet-rs/AGENTS.md) |
 | `src/antiwire-client` | The desktop client (Electron, React, Bun) | [AGENTS.md](src/antiwire-client/AGENTS.md) |
-| `scripts/` | Release, version and CI-planning scripts and their tests (`bun test scripts`) | — |
+| `scripts/` | Release, version, CI-planning and build-cleanup scripts and their tests (`bun test scripts`) | — |
 | `packaging/`, `installer.iss` | Linux packages (nfpm), the macOS installer, the Windows installer (Inno Setup) | — |
 | `data/` | The HaGeZi abused-TLD list and its hash, rebuilt by `hagezi-abused-tlds.yml` | — |
 | `.github/workflows` | `ci.yml`, `release.yml`, `nightly.yml`, `packages.yml` | below |

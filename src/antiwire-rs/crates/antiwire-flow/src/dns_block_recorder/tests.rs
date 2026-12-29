@@ -8,10 +8,10 @@ use antiwire_events::{AlertKind, NotificationHub};
 
 use crate::test_support;
 use antiwire_platform::{SiemConfig, SiemExporter};
+use antiwire_store::test_support::tempdir;
 use antiwire_store::{ConnectionLogQuery, DaemonSetting};
 use netmetrics::Timestamp;
 use serde_json::Value;
-use tempfile::tempdir;
 use time::OffsetDateTime;
 
 #[derive(Clone, Copy)]

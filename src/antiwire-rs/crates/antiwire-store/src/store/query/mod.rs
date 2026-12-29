@@ -7,8 +7,8 @@
 // Keep fields in SELECT order. A column number uses FromSql directly, while
 // a parenthesized expression handles conversions at the call site.
 macro_rules! row_mapper {
-    ($name:ident($row:ident) -> $model:ident { $($field:ident: $value:tt),+ $(,)? }) => {
-        fn $name($row: &rusqlite::Row<'_>) -> rusqlite::Result<$model> {
+    ($vis:vis $name:ident($row:ident) -> $model:ident { $($field:ident: $value:tt),+ $(,)? }) => {
+        $vis fn $name($row: &rusqlite::Row<'_>) -> rusqlite::Result<$model> {
             Ok($model { $($field: row_mapper!(@value $row, $value)),+ })
         }
     };

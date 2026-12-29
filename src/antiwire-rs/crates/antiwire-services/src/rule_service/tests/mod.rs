@@ -24,7 +24,6 @@ use antiwire_enforce::test_support::FakeFirewall;
 
 /// A rule service over a temporary store and a started fake firewall.
 struct Harness {
-    _file: tempfile::NamedTempFile,
     store: Arc<Store>,
     engine: Arc<RwLock<RuleEngine>>,
     firewall: FakeFirewall,
@@ -32,6 +31,8 @@ struct Harness {
     /// How often the service ran its hook for a changed rule on a domain.
     domain_rule_changes: Arc<AtomicUsize>,
     service: RuleService,
+    // Last, so the store closes before its file is removed.
+    _file: tempfile::NamedTempFile,
 }
 
 fn harness() -> Harness {

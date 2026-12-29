@@ -222,7 +222,7 @@ mod tests {
     use super::*;
     use crate::test_support;
     use antiwire_events::NotificationHub;
-    use tempfile::tempdir;
+    use antiwire_store::test_support::tempdir;
 
     fn fixture(dir: &std::path::Path) -> (Arc<Store>, AlertPublisher, AppIdResolver) {
         let store = test_support::open_store(dir);
