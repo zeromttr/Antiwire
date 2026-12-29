@@ -448,7 +448,7 @@ fn elevated_a_process_that_exits_at_once_is_reported_and_stopped() {
         .into_owned();
     let started = session.wait_for(|events| {
         events.iter().find_map(|event| match event {
-            FlowEvent::ProcessStarted(process) if process.pid == child_pid => {
+            FlowEvent::ProcessStarted { process, .. } if process.pid == child_pid => {
                 Some(process.identity.clone())
             }
             _ => None,

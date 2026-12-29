@@ -1,7 +1,7 @@
 //! IP Helper polling while ETW is unavailable.
 
 use crate::owner_module;
-use netmetrics_core::{FlowKey, unix_now_ms};
+use netmetrics_core::{FlowKey, Timestamp};
 use netmetrics_sys::{BackendError, BackendErrorKind, BackendEvent, EventSink};
 use std::collections::{HashMap, HashSet};
 
@@ -27,7 +27,7 @@ impl IpHelperFallback {
 
     /// Reads the owner tables once and reports what changed since the last poll.
     pub(super) fn poll(&mut self, sink: &EventSink) -> Result<(), BackendError> {
-        let timestamp = unix_now_ms();
+        let timestamp = Timestamp::now();
         // The owner-module tables carry pid and creation timestamp together, so this path
         // gets both attribution and identity from one call.
         let sockets = owner_module::snapshot().map_err(|detail| {
@@ -54,7 +54,7 @@ impl IpHelperFallback {
                 sink.emit(BackendEvent::Closed {
                     pid: 0,
                     key: *key,
-                    timestamp,
+                    at: timestamp.at,
                 });
             }
         }

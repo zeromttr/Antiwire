@@ -3,10 +3,8 @@
 use super::ActiveFlow;
 use super::FlowTracker;
 use super::attribution::is_unowned;
-use super::lifecycle::event_or_receipt_ms;
 use crate::Result;
 use crate::store::FlowStore;
-use crate::timestamps::unix_ms;
 use antiwire_store::{ConnectionLogAttribution, NewConnectionLog};
 use antiwire_tuning::{
     FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, FLOW_ISOLATION_BUDGET, FLOW_ISOLATION_MAX_REJECTIONS,
@@ -18,7 +16,6 @@ use netmetrics_core::{FlowKey, Protocol};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use time::OffsetDateTime;
 
 /// Records one write puts in one transaction. The database's only writer is
 /// held for a few milliseconds at a time, not for a whole backlog.
@@ -326,8 +323,8 @@ impl<S: FlowStore> FlowTracker<S> {
             processor.settle_closed_names(&named);
             if !named.is_empty() {
                 for (key, flow) in self.active.lock().iter_mut() {
-                    if let Some(arrived_ms) = named.arrived_at(key.remote_addr) {
-                        flow.name_lookup.note_evidence(arrived_ms);
+                    if let Some(arrived) = named.arrived_at(key.remote_addr) {
+                        flow.name_lookup.note_evidence(arrived);
                     }
                 }
             }
@@ -509,15 +506,11 @@ impl<S: FlowStore> FlowTracker<S> {
             // Evidence that arrived since the last flush has been noticed by
             // nothing yet, and no later flush will find this flow to tell.
             let mut name_lookup = flow.name_lookup.clone();
-            if let Some(arrived_ms) = processor.evidence_not_yet_taken(key.remote_addr) {
-                name_lookup.note_evidence(arrived_ms);
+            if let Some(arrived) = processor.evidence_not_yet_taken(key.remote_addr) {
+                name_lookup.note_evidence(arrived);
             }
-            let request = name_lookup.closing_request(
-                flow.pid,
-                flow.app_id,
-                opening(flow),
-                netmetrics_core::unix_now_ms(),
-            );
+            let request =
+                name_lookup.closing_request(flow.pid, flow.app_id, opening(flow), Instant::now());
             let naming = processor.enrich_connection_log_with_geo(
                 crate::processor::EnrichContext {
                     key: &key,
@@ -623,12 +616,13 @@ impl<S: FlowStore> FlowTracker<S> {
     }
 
     pub(super) fn evict_idle(&self) {
-        let cutoff = OffsetDateTime::now_utc() - self.idle_timeout;
         let stale_keys: Vec<FlowKey> = self
             .active
             .lock()
             .iter()
-            .filter_map(|(key, flow)| (flow.last_seen < cutoff).then_some(*key))
+            .filter_map(|(key, flow)| {
+                (flow.active_at.elapsed() > self.idle_timeout).then_some(*key)
+            })
             .collect();
 
         // A recent positive can keep an idle connection another sweep.
@@ -802,7 +796,7 @@ fn flow_may_need_active_persist(flow: &ActiveFlow, bytes_due: bool) -> bool {
 /// Whether the row of `flow` is put off: nothing names its owner yet, and the tracker
 /// heard of it less than [`UNOWNED_FLOW_WRITE_DELAY`] ago, so netmet may still name it.
 pub(super) fn should_defer_unknown_persist(flow: &ActiveFlow) -> bool {
-    is_unowned(flow) && OffsetDateTime::now_utc() - flow.heard_at < UNOWNED_FLOW_WRITE_DELAY
+    is_unowned(flow) && flow.heard_at.elapsed() < UNOWNED_FLOW_WRITE_DELAY
 }
 
 /// Limit the whole sweep to one wait for another caller's in-flight read.
@@ -837,14 +831,12 @@ where
     Some(recent)
 }
 
-/// When `flow` opened, on the clock its DNS hints are stamped by
-/// ([`event_or_receipt_ms`]), when the tracker heard of it, and when its process started,
-/// for judging the hints that name it.
+/// When `flow` opened, when the tracker heard of it, and when its process started, for
+/// judging the hints that name it.
 fn opening(flow: &ActiveFlow) -> crate::processor::Opening {
-    let heard_ms = unix_ms(flow.heard_at);
     crate::processor::Opening {
-        at_ms: event_or_receipt_ms(flow.open_ts, heard_ms),
-        heard_at: heard_ms,
-        process_started_ms: flow.process_start_ts.unwrap_or(0),
+        at: flow.open_at,
+        heard_at: flow.heard_at,
+        process_started: flow.process_started,
     }
 }

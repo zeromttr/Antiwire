@@ -6,7 +6,7 @@ use crate::linux::process::{
     same_start,
 };
 use netmetrics_core::expiring_map::ExpiringMap;
-use netmetrics_core::{ProcessInfo, unix_now_ms};
+use netmetrics_core::{ProcessInfo, Timestamp};
 use netmetrics_sys::{
     BackendEvent, EventSink, ExecutableFile, MAX_FLOWS, WireProcessKind, WireProcessRecord,
 };
@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
+use std::time::{Duration, Instant};
 
 /// PIDs remembered as having used the network before `/proc` could name them.
 const MAX_UNNAMED: usize = 4_096;
@@ -106,12 +107,12 @@ pub(super) struct Processes {
     /// PIDs that used the network and were gone from `/proc` when it was read. Their exit
     /// record comes later in the ring and names them. When it is full, the PID that has
     /// waited longest makes room, and none waits past [`UNNAMED_WAIT_MS`] once swept.
-    unnamed: ExpiringMap<u32, (), u64>,
+    unnamed: ExpiringMap<u32, ()>,
     /// The latest exec of each process, from its exec record, kept until its exit record.
-    execs: ExpiringMap<u32, Exec, u64>,
+    execs: ExpiringMap<u32, Exec>,
     /// Program paths, read from `/proc/<pid>/exe` once for each program: a process whose
     /// exec ran a program here is named without reading its `/proc` entry.
-    paths: ExpiringMap<Program, String, u64>,
+    paths: ExpiringMap<Program, String>,
     /// This process's mount namespace, in which a path an exec was given names the same
     /// file as in the process that gave it.
     mount_namespace: Option<u64>,
@@ -141,7 +142,7 @@ impl Processes {
     }
 
     /// Reads `pid` from `/proc` and reports it when it is new or has changed.
-    pub(super) fn refresh(&mut self, pid: u32, timestamp: u64, sink: &EventSink) {
+    pub(super) fn refresh(&mut self, pid: u32, timestamp: Timestamp, sink: &EventSink) {
         self.refresh_from(Path::new("/proc"), pid, timestamp, sink);
     }
 
@@ -149,8 +150,8 @@ impl Processes {
     /// no read of its `/proc` entry, and otherwise from `/proc`, remembering the program's
     /// path for the next process that runs it. When `/proc` shows a later process than the
     /// exec's, the exec's is the one that had the PID where the records read so far end.
-    fn read(&mut self, proc_root: &Path, pid: u32, timestamp: u64) -> Option<ProcessReading> {
-        self.forget_expired(timestamp);
+    fn read(&mut self, proc_root: &Path, pid: u32, now: Instant) -> Option<ProcessReading> {
+        self.forget_expired(now);
         let boot = BootTime::new(proc_root);
         let exec = self.execs.get(&pid);
         let exec_start = exec.map(|exec| boottime_ticks(exec.start_boottime_ns));
@@ -158,8 +159,10 @@ impl Processes {
         if let Some(exec) = exec
             && let Some(path) = self.paths.get(&exec.program).cloned()
         {
-            self.paths
-                .set_deadline(&exec.program, timestamp.saturating_add(PATH_RETENTION_MS));
+            self.paths.set_deadline(
+                &exec.program,
+                now + Duration::from_millis(PATH_RETENTION_MS),
+            );
             return exec_reading(exec, path, &boot);
         }
         let reading = read_process(proc_root, pid, &boot)?;
@@ -189,14 +192,14 @@ impl Processes {
             self.paths.insert(
                 program,
                 reading.identity.executable.clone(),
-                timestamp.saturating_add(PATH_RETENTION_MS),
+                now + Duration::from_millis(PATH_RETENTION_MS),
             );
         }
         Some(reading)
     }
 
     /// Forgets the execs and program paths kept past their retention.
-    fn forget_expired(&mut self, now: u64) {
+    fn forget_expired(&mut self, now: Instant) {
         self.execs.expire(now);
         self.paths.expire(now);
     }
@@ -220,8 +223,8 @@ impl Processes {
     /// Reports `pid` when it is new or has changed. A process whose start the queue had no
     /// room for waits for a name again, so the next record of it reads it again, and its exit
     /// record names it if that comes first.
-    fn refresh_from(&mut self, proc_root: &Path, pid: u32, timestamp: u64, sink: &EventSink) {
-        let Some(mut reading) = self.read(proc_root, pid, timestamp) else {
+    fn refresh_from(&mut self, proc_root: &Path, pid: u32, timestamp: Timestamp, sink: &EventSink) {
+        let Some(mut reading) = self.read(proc_root, pid, timestamp.at) else {
             if !self.named.contains_key(&pid) {
                 self.wait_for_name(pid, timestamp);
             }
@@ -240,7 +243,7 @@ impl Processes {
             if !same_process {
                 sink.emit(BackendEvent::ProcessStopped {
                     pid,
-                    timestamp,
+                    stopped: timestamp,
                     identity: Some(current.identity.clone()),
                 });
             }
@@ -249,7 +252,10 @@ impl Processes {
             return;
         }
         let identity = reading.identity.clone();
-        if sink.emit(BackendEvent::ProcessStarted(ProcessInfo { pid, identity })) {
+        if sink.emit(BackendEvent::ProcessStarted {
+            process: ProcessInfo { pid, identity },
+            seen: timestamp,
+        }) {
             self.named.insert(pid, reading);
         } else {
             self.named.remove(&pid);
@@ -258,15 +264,18 @@ impl Processes {
     }
 
     /// Remembers that `pid` used the network and is not named.
-    fn wait_for_name(&mut self, pid: u32, timestamp: u64) {
-        self.unnamed
-            .insert(pid, (), timestamp.saturating_add(UNNAMED_WAIT_MS));
+    fn wait_for_name(&mut self, pid: u32, timestamp: Timestamp) {
+        self.unnamed.insert(
+            pid,
+            (),
+            timestamp.at + Duration::from_millis(UNNAMED_WAIT_MS),
+        );
     }
 
     /// Makes room for another process when there is none, by reporting the process that
     /// started first as stopped, as the macOS backend does. Returns whether there is room,
     /// which there is not while the queue has no room for that report.
-    fn make_room(&mut self, timestamp: u64, sink: &EventSink) -> bool {
+    fn make_room(&mut self, timestamp: Timestamp, sink: &EventSink) -> bool {
         if self.named.len() < self.capacity {
             return true;
         }
@@ -284,13 +293,13 @@ impl Processes {
     /// Reports `pid`'s process stopped, and forgets it once the queue has taken the report.
     /// Returns whether it did. One the queue had no room for stays, for the sweep a lost
     /// report brings on to stop it.
-    fn stop_named(&mut self, pid: u32, timestamp: u64, sink: &EventSink) -> bool {
+    fn stop_named(&mut self, pid: u32, timestamp: Timestamp, sink: &EventSink) -> bool {
         let Some(known) = self.named.get(&pid) else {
             return true;
         };
         let stopped = sink.emit(BackendEvent::ProcessStopped {
             pid,
-            timestamp,
+            stopped: timestamp,
             identity: Some(known.identity.clone()),
         });
         if stopped {
@@ -300,7 +309,12 @@ impl Processes {
     }
 
     /// Applies an exec or exit record.
-    pub(super) fn observe(&mut self, record: &WireProcessRecord, timestamp: u64, sink: &EventSink) {
+    pub(super) fn observe(
+        &mut self,
+        record: &WireProcessRecord,
+        timestamp: Timestamp,
+        sink: &EventSink,
+    ) {
         self.observe_from(Path::new("/proc"), record, timestamp, sink);
     }
 
@@ -308,10 +322,10 @@ impl Processes {
         &mut self,
         proc_root: &Path,
         record: &WireProcessRecord,
-        timestamp: u64,
+        timestamp: Timestamp,
         sink: &EventSink,
     ) {
-        self.forget_expired(timestamp);
+        self.forget_expired(timestamp.at);
         let pid = record.pid;
         match record.kind {
             // Every process on the host execs. Only one already seen on the network is
@@ -330,7 +344,7 @@ impl Processes {
                             name: record.name.clone(),
                             start_boottime_ns: record.start_boottime_ns,
                         },
-                        timestamp.saturating_add(EXEC_RETENTION_MS),
+                        timestamp.at + Duration::from_millis(EXEC_RETENTION_MS),
                     );
                 } else {
                     // The process's earlier exec no longer says what it runs.
@@ -383,13 +397,16 @@ impl Processes {
                         &BootTime::new(proc_root),
                     )
                 {
-                    sink.emit(BackendEvent::ProcessStarted(ProcessInfo {
-                        pid,
-                        identity: identity.clone(),
-                    }));
+                    sink.emit(BackendEvent::ProcessStarted {
+                        process: ProcessInfo {
+                            pid,
+                            identity: identity.clone(),
+                        },
+                        seen: timestamp,
+                    });
                     sink.emit(BackendEvent::ProcessStopped {
                         pid,
-                        timestamp,
+                        stopped: timestamp,
                         identity: Some(identity),
                     });
                 }
@@ -403,10 +420,10 @@ impl Processes {
     /// exited before the probes were attached, and after the ring lost records or the queue
     /// had no room for reports, which may have been exits and stops.
     pub(super) fn sweep(&mut self, sink: &EventSink) {
-        self.sweep_from(Path::new("/proc"), unix_now_ms(), sink);
+        self.sweep_from(Path::new("/proc"), Timestamp::now(), sink);
     }
 
-    fn sweep_from(&mut self, proc_root: &Path, now: u64, sink: &EventSink) {
+    fn sweep_from(&mut self, proc_root: &Path, now: Timestamp, sink: &EventSink) {
         // An exit the ring lost leaves its exec behind, which would name whatever process
         // takes the PID next without a read of `/proc`.
         self.execs.retain(|_, _, _| false);
@@ -417,11 +434,11 @@ impl Processes {
             // A stop the queue had no room for is reported at the next sweep.
             live || !sink.emit(BackendEvent::ProcessStopped {
                 pid: *pid,
-                timestamp: now,
+                stopped: now,
                 identity: Some(known.identity.clone()),
             })
         });
-        self.unnamed.expire(now);
+        self.unnamed.expire(now.at);
     }
 }
 
@@ -431,6 +448,7 @@ mod tests {
     use crate::linux::process::fake_proc::{
         STARTED_AT_NS, add_process, add_process_started, proc_root, set_boot_time,
     };
+    use netmetrics_core::test_support::moment;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::mpsc::Receiver;
@@ -489,7 +507,7 @@ mod tests {
 
     fn started_path(event: &BackendEvent) -> Option<(u32, &str)> {
         match event {
-            BackendEvent::ProcessStarted(process) => {
+            BackendEvent::ProcessStarted { process, .. } => {
                 Some((process.pid, process.identity.executable.as_str()))
             }
             _ => None,
@@ -511,11 +529,21 @@ mod tests {
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
 
-        processes.observe_from(&root, &exec_record(7, "prog", file, &path), 1, &sink);
-        processes.refresh_from(&root, 7, 2, &sink);
-        processes.observe_from(&root, &exec_record(8, "prog", file, &path), 3, &sink);
+        processes.observe_from(
+            &root,
+            &exec_record(7, "prog", file, &path),
+            moment(1),
+            &sink,
+        );
+        processes.refresh_from(&root, 7, moment(2), &sink);
+        processes.observe_from(
+            &root,
+            &exec_record(8, "prog", file, &path),
+            moment(3),
+            &sink,
+        );
         // PID 8 has no /proc entry at all.
-        processes.refresh_from(&root, 8, 4, &sink);
+        processes.refresh_from(&root, 8, moment(4), &sink);
         fs::remove_dir_all(&root).expect("remove proc root");
 
         let started: Vec<_> = events
@@ -565,11 +593,21 @@ mod tests {
             let (sink, events) = EventSink::channel(16);
             let mut processes = processes(MAX_FLOWS);
 
-            processes.observe_from(&root, &exec_record(7, "prog", file, &first), 1, &sink);
-            processes.refresh_from(&root, 7, 2, &sink);
-            processes.observe_from(&root, &exec_record(8, "prog", file, &first), exec_at, &sink);
+            processes.observe_from(
+                &root,
+                &exec_record(7, "prog", file, &first),
+                moment(1),
+                &sink,
+            );
+            processes.refresh_from(&root, 7, moment(2), &sink);
+            processes.observe_from(
+                &root,
+                &exec_record(8, "prog", file, &first),
+                moment(exec_at),
+                &sink,
+            );
             // PID 8 has no /proc entry.
-            processes.refresh_from(&root, 8, read_at, &sink);
+            processes.refresh_from(&root, 8, moment(read_at), &sink);
             fs::remove_dir_all(&root).expect("remove proc root");
 
             assert_eq!(started_paths(&events), [(7, first)], "exec at {exec_at}");
@@ -591,11 +629,21 @@ mod tests {
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
 
-        processes.observe_from(&root, &exec_record(7, "prog", file, &first), 1, &sink);
-        processes.refresh_from(&root, 7, 2, &sink);
-        processes.observe_from(&root, &exec_record(8, "prog", file, &first), 3, &sink);
+        processes.observe_from(
+            &root,
+            &exec_record(7, "prog", file, &first),
+            moment(1),
+            &sink,
+        );
+        processes.refresh_from(&root, 7, moment(2), &sink);
+        processes.observe_from(
+            &root,
+            &exec_record(8, "prog", file, &first),
+            moment(3),
+            &sink,
+        );
         // PID 8 has no /proc entry.
-        processes.refresh_from(&root, 8, 4, &sink);
+        processes.refresh_from(&root, 8, moment(4), &sink);
         fs::remove_dir_all(&root).expect("remove proc root");
 
         assert_eq!(started_paths(&events), [(7, first)]);
@@ -613,11 +661,21 @@ mod tests {
             let (sink, events) = EventSink::channel(16);
             let mut processes = processes(MAX_FLOWS);
 
-            processes.observe_from(&root, &exec_record(7, "prog", file, interp), 1, &sink);
-            processes.refresh_from(&root, 7, 2, &sink);
-            processes.observe_from(&root, &exec_record(8, "prog", file, interp), 3, &sink);
+            processes.observe_from(
+                &root,
+                &exec_record(7, "prog", file, interp),
+                moment(1),
+                &sink,
+            );
+            processes.refresh_from(&root, 7, moment(2), &sink);
+            processes.observe_from(
+                &root,
+                &exec_record(8, "prog", file, interp),
+                moment(3),
+                &sink,
+            );
             // PID 8 has no /proc entry.
-            processes.refresh_from(&root, 8, 4, &sink);
+            processes.refresh_from(&root, 8, moment(4), &sink);
             fs::remove_dir_all(&root).expect("remove proc root");
 
             assert_eq!(started_paths(&events), [(7, first)], "{interp}");
@@ -648,7 +706,7 @@ mod tests {
                 ..exec_record(9, "prog", file, &first)
             },
         ] {
-            processes.observe_from(&root, &exec, 1, &sink);
+            processes.observe_from(&root, &exec, moment(1), &sink);
         }
         fs::remove_dir_all(&root).expect("remove proc root");
 
@@ -666,10 +724,20 @@ mod tests {
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
 
-        processes.observe_from(&root, &exec_record(7, "prog", file, &first), 1, &sink);
-        processes.refresh_from(&root, 7, 2, &sink);
+        processes.observe_from(
+            &root,
+            &exec_record(7, "prog", file, &first),
+            moment(1),
+            &sink,
+        );
+        processes.refresh_from(&root, 7, moment(2), &sink);
         link_exe(&root, 7, &second);
-        processes.observe_from(&root, &exec_record(7, "prog", file, "bin-second"), 3, &sink);
+        processes.observe_from(
+            &root,
+            &exec_record(7, "prog", file, "bin-second"),
+            moment(3),
+            &sink,
+        );
         fs::remove_dir_all(&root).expect("remove proc root");
 
         assert_eq!(started_paths(&events), [(7, first), (7, second)]);
@@ -689,13 +757,13 @@ mod tests {
             start_boottime_ns: later,
             ..exec_record(7, "prog", file, &first)
         };
-        processes.observe_from(&root, &exec, 1, &sink);
-        processes.refresh_from(&root, 7, 2, &sink);
+        processes.observe_from(&root, &exec, moment(1), &sink);
+        processes.refresh_from(&root, 7, moment(2), &sink);
         let earlier_exit = record(WireProcessKind::Exit, 7, "prog", STARTED_AT_NS);
-        processes.observe_from(&root, &earlier_exit, 3, &sink);
-        processes.refresh_from(&root, 7, 4, &sink);
+        processes.observe_from(&root, &earlier_exit, moment(3), &sink);
+        processes.refresh_from(&root, 7, moment(4), &sink);
         let exit = record(WireProcessKind::Exit, 7, "prog", later);
-        processes.observe_from(&root, &exit, 5, &sink);
+        processes.observe_from(&root, &exit, moment(5), &sink);
         fs::remove_dir_all(&root).expect("remove proc root");
 
         assert_eq!(started_paths(&events), [(7, String::new()), (7, first)]);
@@ -715,15 +783,20 @@ mod tests {
             let mut processes = processes(MAX_FLOWS);
             processes.exits_reported = exits_reported;
 
-            processes.observe_from(&root, &exec_record(7, "prog", file, &first), 1, &sink);
-            processes.refresh_from(&root, 7, 2, &sink);
+            processes.observe_from(
+                &root,
+                &exec_record(7, "prog", file, &first),
+                moment(1),
+                &sink,
+            );
+            processes.refresh_from(&root, 7, moment(2), &sink);
             if exits_reported {
-                processes.sweep_from(&root, 3, &sink);
+                processes.sweep_from(&root, moment(3), &sink);
             }
             // The process exited unseen, and a fork of another took its PID.
             add_process_started(&root, 7, "other", STARTED_AT_NS + 5_000_000_000);
             link_exe(&root, 7, &second);
-            processes.refresh_from(&root, 7, 4, &sink);
+            processes.refresh_from(&root, 7, moment(4), &sink);
             fs::remove_dir_all(&root).expect("remove proc root");
 
             assert_eq!(
@@ -751,22 +824,32 @@ mod tests {
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
 
-        processes.observe_from(&root, &exec_record(7, "prog", file, &first), 1, &sink);
-        processes.refresh_from(&root, 7, 2, &sink);
+        processes.observe_from(
+            &root,
+            &exec_record(7, "prog", file, &first),
+            moment(1),
+            &sink,
+        );
+        processes.refresh_from(&root, 7, moment(2), &sink);
         let exit = record(WireProcessKind::Exit, 7, "prog", STARTED_AT_NS);
-        processes.observe_from(&root, &exit, 3, &sink);
+        processes.observe_from(&root, &exit, moment(3), &sink);
         assert!(!processes.knows(7), "its exit stopped it");
-        processes.refresh_from(&root, 7, 4, &sink);
-        processes.observe_from(&root, &exec_record(8, "prog", file, &first), 5, &sink);
+        processes.refresh_from(&root, 7, moment(4), &sink);
+        processes.observe_from(
+            &root,
+            &exec_record(8, "prog", file, &first),
+            moment(5),
+            &sink,
+        );
         // PID 8 has no /proc entry.
-        processes.refresh_from(&root, 8, 6, &sink);
+        processes.refresh_from(&root, 8, moment(6), &sink);
         let first = fs::canonicalize(&first).expect("canonical program");
         fs::remove_dir_all(&root).expect("remove proc root");
 
         let reported: Vec<_> = events
             .try_iter()
             .map(|event| match event {
-                BackendEvent::ProcessStarted(process) => {
+                BackendEvent::ProcessStarted { process, .. } => {
                     (true, process.identity.name, process.identity.executable)
                 }
                 BackendEvent::ProcessStopped { identity, .. } => {
@@ -810,10 +893,20 @@ mod tests {
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
 
-        processes.observe_from(&root, &exec_record(7, "prog", file, &program), 1, &sink);
-        processes.refresh_from(&root, 7, 2, &sink);
-        processes.observe_from(&root, &exec_record(8, "prog", file, &link), 3, &sink);
-        processes.refresh_from(&root, 8, 4, &sink);
+        processes.observe_from(
+            &root,
+            &exec_record(7, "prog", file, &program),
+            moment(1),
+            &sink,
+        );
+        processes.refresh_from(&root, 7, moment(2), &sink);
+        processes.observe_from(
+            &root,
+            &exec_record(8, "prog", file, &link),
+            moment(3),
+            &sink,
+        );
+        processes.refresh_from(&root, 8, moment(4), &sink);
         fs::remove_dir_all(&root).expect("remove proc root");
 
         let started: Vec<_> = events
@@ -846,12 +939,17 @@ mod tests {
             ..file
         };
         for (pid, file) in [(9, file), (10, replaced), (11, elsewhere)] {
-            processes.observe_from(&root, &exec_record(pid, "python3", file, &interp), 1, &sink);
-            processes.refresh_from(&root, pid, 2, &sink);
+            processes.observe_from(
+                &root,
+                &exec_record(pid, "python3", file, &interp),
+                moment(1),
+                &sink,
+            );
+            processes.refresh_from(&root, pid, moment(2), &sink);
             processes.observe_from(
                 &root,
                 &record(WireProcessKind::Exit, pid, "python3", STARTED_AT_NS),
-                3,
+                moment(3),
                 &sink,
             );
         }
@@ -876,7 +974,7 @@ mod tests {
 
     fn started(event: &BackendEvent) -> Option<(u32, &str, u64)> {
         match event {
-            BackendEvent::ProcessStarted(process) => Some((
+            BackendEvent::ProcessStarted { process, .. } => Some((
                 process.pid,
                 process.identity.name.as_str(),
                 process.identity.start_ts,
@@ -891,12 +989,12 @@ mod tests {
         add_process(&root, 7, "curl");
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
-        processes.refresh_from(&root, 7, 5, &sink);
+        processes.refresh_from(&root, 7, moment(5), &sink);
         assert!(processes.knows(7));
         processes.observe_from(
             &root,
             &record(WireProcessKind::Exit, 7, "curl", STARTED_AT_NS),
-            9,
+            moment(9),
             &sink,
         );
         fs::remove_dir_all(&root).expect("remove proc root");
@@ -905,8 +1003,8 @@ mod tests {
         assert_eq!(started(&events[0]), Some((7, "curl", 1_010_000)));
         assert!(matches!(
             &events[1],
-            BackendEvent::ProcessStopped { pid: 7, timestamp: 9, identity: Some(identity) }
-                if identity.name == "curl"
+            BackendEvent::ProcessStopped { pid: 7, stopped, identity: Some(identity) }
+                if *stopped == moment(9) && identity.name == "curl"
         ));
         assert_eq!(events.len(), 2);
         assert!(!processes.knows(7));
@@ -920,12 +1018,12 @@ mod tests {
         add_process(&root, 7, "curl");
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
-        processes.refresh_from(&root, 7, 5, &sink);
+        processes.refresh_from(&root, 7, moment(5), &sink);
         set_boot_time(&root, 5_000);
         processes.observe_from(
             &root,
             &record(WireProcessKind::Exit, 7, "curl", STARTED_AT_NS),
-            9,
+            moment(9),
             &sink,
         );
         fs::remove_dir_all(&root).expect("remove proc root");
@@ -949,9 +1047,9 @@ mod tests {
         add_process(&root, 7, "curl");
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
-        processes.refresh_from(&root, 7, 5, &sink);
+        processes.refresh_from(&root, 7, moment(5), &sink);
         set_boot_time(&root, 5_000);
-        processes.refresh_from(&root, 7, 6, &sink);
+        processes.refresh_from(&root, 7, moment(6), &sink);
         fs::remove_dir_all(&root).expect("remove proc root");
 
         assert_eq!(
@@ -967,12 +1065,12 @@ mod tests {
         let root = proc_root();
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
-        processes.refresh_from(&root, 7, 5, &sink);
+        processes.refresh_from(&root, 7, moment(5), &sink);
         assert!(events.try_iter().next().is_none(), "nothing names it yet");
         processes.observe_from(
             &root,
             &record(WireProcessKind::Exit, 7, "curl", STARTED_AT_NS),
-            9,
+            moment(9),
             &sink,
         );
         fs::remove_dir_all(&root).expect("remove proc root");
@@ -985,8 +1083,8 @@ mod tests {
         );
         assert!(matches!(
             &events[1],
-            BackendEvent::ProcessStopped { pid: 7, timestamp: 9, identity: Some(identity) }
-                if identity.name == "curl" && identity.executable.is_empty()
+            BackendEvent::ProcessStopped { pid: 7, stopped, identity: Some(identity) }
+                if *stopped == moment(9) && identity.name == "curl" && identity.executable.is_empty()
         ));
     }
 
@@ -998,7 +1096,7 @@ mod tests {
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
         for pid in 1..=u32::try_from(MAX_UNNAMED + 1).expect("pid") {
-            processes.refresh_from(&root, pid, 5, &sink);
+            processes.refresh_from(&root, pid, moment(5), &sink);
         }
         fs::remove_dir_all(&root).expect("remove proc root");
         assert_eq!(processes.unnamed.len(), MAX_UNNAMED);
@@ -1014,13 +1112,13 @@ mod tests {
         let mut processes = processes(MAX_FLOWS);
         let last = u32::try_from(MAX_UNNAMED + 1).expect("pid");
         for pid in 1..=last {
-            processes.refresh_from(&root, pid, u64::from(pid), &sink);
+            processes.refresh_from(&root, pid, moment(u64::from(pid)), &sink);
         }
         for pid in [1, last] {
             processes.observe_from(
                 &root,
                 &record(WireProcessKind::Exit, pid, "curl", STARTED_AT_NS),
-                9,
+                moment(9),
                 &sink,
             );
         }
@@ -1044,22 +1142,22 @@ mod tests {
         add_process(&root, 8, "sshd");
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
-        processes.refresh_from(&root, 7, 5, &sink);
-        processes.refresh_from(&root, 8, 5, &sink);
-        processes.refresh_from(&root, 9, 5, &sink);
-        processes.refresh_from(&root, 10, 6, &sink);
+        processes.refresh_from(&root, 7, moment(5), &sink);
+        processes.refresh_from(&root, 8, moment(5), &sink);
+        processes.refresh_from(&root, 9, moment(5), &sink);
+        processes.refresh_from(&root, 10, moment(6), &sink);
         fs::remove_dir_all(root.join("7")).expect("process 7 exits");
-        processes.sweep_from(&root, 5 + UNNAMED_WAIT_MS, &sink);
+        processes.sweep_from(&root, moment(5 + UNNAMED_WAIT_MS), &sink);
         fs::remove_dir_all(&root).expect("remove proc root");
 
         let stopped: Vec<_> = events
             .try_iter()
             .filter_map(|event| match event {
-                BackendEvent::ProcessStopped { pid, timestamp, .. } => Some((pid, timestamp)),
+                BackendEvent::ProcessStopped { pid, stopped, .. } => Some((pid, stopped)),
                 _ => None,
             })
             .collect();
-        assert_eq!(stopped, [(7, 5 + UNNAMED_WAIT_MS)]);
+        assert_eq!(stopped, [(7, moment(5 + UNNAMED_WAIT_MS))]);
         assert!(!processes.knows(7));
         assert!(processes.knows(8));
         assert!(!processes.unnamed.contains_key(&9), "waited too long");
@@ -1078,7 +1176,7 @@ mod tests {
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(2);
         for pid in [8, 7, 9] {
-            processes.refresh_from(&root, pid, 5, &sink);
+            processes.refresh_from(&root, pid, moment(5), &sink);
         }
         fs::remove_dir_all(&root).expect("remove proc root");
 
@@ -1087,15 +1185,24 @@ mod tests {
             matches!(
                 events.as_slice(),
                 [
-                    BackendEvent::ProcessStarted(ProcessInfo { pid: 8, .. }),
-                    BackendEvent::ProcessStarted(ProcessInfo { pid: 7, .. }),
+                    BackendEvent::ProcessStarted {
+                        process: ProcessInfo { pid: 8, .. },
+                        ..
+                    },
+                    BackendEvent::ProcessStarted {
+                        process: ProcessInfo { pid: 7, .. },
+                        ..
+                    },
                     BackendEvent::ProcessStopped {
                         pid: 7,
-                        timestamp: 5,
+                        stopped,
                         identity: Some(_)
                     },
-                    BackendEvent::ProcessStarted(ProcessInfo { pid: 9, .. }),
-                ]
+                    BackendEvent::ProcessStarted {
+                        process: ProcessInfo { pid: 9, .. },
+                        ..
+                    },
+                ] if *stopped == moment(5)
             ),
             "{events:?}"
         );
@@ -1110,13 +1217,13 @@ mod tests {
         processes.observe_from(
             &root,
             &record(WireProcessKind::Exit, 7, "true", STARTED_AT_NS),
-            9,
+            moment(9),
             &sink,
         );
         processes.observe_from(
             &root,
             &record(WireProcessKind::Exec, 8, "true", STARTED_AT_NS),
-            9,
+            moment(9),
             &sink,
         );
         fs::remove_dir_all(&root).expect("remove proc root");
@@ -1131,11 +1238,11 @@ mod tests {
         add_process(&root, 7, "later");
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
-        processes.refresh_from(&root, 7, 5, &sink);
+        processes.refresh_from(&root, 7, moment(5), &sink);
         processes.observe_from(
             &root,
             &record(WireProcessKind::Exit, 7, "earlier", STARTED_AT_NS / 2),
-            9,
+            moment(9),
             &sink,
         );
         fs::remove_dir_all(&root).expect("remove proc root");
@@ -1167,11 +1274,11 @@ mod tests {
         add_process(&root, 7, "earlier");
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
-        processes.refresh_from(&root, 7, 5, &sink);
+        processes.refresh_from(&root, 7, moment(5), &sink);
         processes.observe_from(
             &root,
             &record(WireProcessKind::Exit, 7, "later", STARTED_AT_NS * 2),
-            9,
+            moment(9),
             &sink,
         );
         fs::remove_dir_all(&root).expect("remove proc root");
@@ -1187,9 +1294,9 @@ mod tests {
         add_process(&root, 7, "earlier");
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
-        processes.refresh_from(&root, 7, 5, &sink);
+        processes.refresh_from(&root, 7, moment(5), &sink);
         add_process_started(&root, 7, "later", STARTED_AT_NS * 2);
-        processes.sweep_from(&root, 9, &sink);
+        processes.sweep_from(&root, moment(9), &sink);
         fs::remove_dir_all(&root).expect("remove proc root");
 
         assert_eq!(stopped(&events), [(7, "earlier".to_owned())]);
@@ -1212,10 +1319,10 @@ mod tests {
         let (sink, events) = EventSink::channel(1);
         let mut processes = processes(MAX_FLOWS);
         fill(&sink);
-        processes.refresh_from(&root, 7, 5, &sink);
+        processes.refresh_from(&root, 7, moment(5), &sink);
         let refused = processes.knows(7);
         let _ = events.try_iter().count();
-        processes.refresh_from(&root, 7, 6, &sink);
+        processes.refresh_from(&root, 7, moment(6), &sink);
         fs::remove_dir_all(&root).expect("remove proc root");
 
         assert!(!refused, "not known while the collector was not told");
@@ -1237,19 +1344,19 @@ mod tests {
         add_process(&root, 7, "curl");
         let (sink, events) = EventSink::channel(1);
         let mut processes = processes(MAX_FLOWS);
-        processes.refresh_from(&root, 7, 5, &sink);
+        processes.refresh_from(&root, 7, moment(5), &sink);
         let _ = events.try_iter().count();
         fill(&sink);
         processes.observe_from(
             &root,
             &record(WireProcessKind::Exit, 7, "curl", STARTED_AT_NS),
-            9,
+            moment(9),
             &sink,
         );
         let kept = processes.knows(7);
         let _ = events.try_iter().count();
         fs::remove_dir_all(root.join("7")).expect("process 7 exits");
-        processes.sweep_from(&root, 10, &sink);
+        processes.sweep_from(&root, moment(10), &sink);
         fs::remove_dir_all(&root).expect("remove proc root");
 
         assert!(kept, "known until the collector is told it stopped");
@@ -1267,12 +1374,12 @@ mod tests {
         let (sink, events) = EventSink::channel(16);
         let mut processes = Processes::adopting(HashMap::from([(7, reported)]), true);
         assert!(processes.knows(7));
-        processes.refresh_from(&root, 7, 5, &sink);
+        processes.refresh_from(&root, 7, moment(5), &sink);
         assert!(events.try_iter().next().is_none(), "already reported");
         processes.observe_from(
             &root,
             &record(WireProcessKind::Exit, 7, "curl", STARTED_AT_NS),
-            9,
+            moment(9),
             &sink,
         );
         fs::remove_dir_all(&root).expect("remove proc root");
@@ -1281,8 +1388,8 @@ mod tests {
         assert!(
             matches!(
                 events.as_slice(),
-                [BackendEvent::ProcessStopped { pid: 7, timestamp: 9, identity: Some(identity) }]
-                    if identity.name == "curl"
+                [BackendEvent::ProcessStopped { pid: 7, stopped, identity: Some(identity) }]
+                    if *stopped == moment(9) && identity.name == "curl"
             ),
             "{events:?}"
         );
@@ -1295,12 +1402,12 @@ mod tests {
         add_process(&root, 7, "sh");
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
-        processes.refresh_from(&root, 7, 5, &sink);
+        processes.refresh_from(&root, 7, moment(5), &sink);
         add_process(&root, 7, "curl");
         processes.observe_from(
             &root,
             &record(WireProcessKind::Exec, 7, "curl", STARTED_AT_NS),
-            6,
+            moment(6),
             &sink,
         );
         fs::remove_dir_all(&root).expect("remove proc root");

@@ -1,14 +1,14 @@
 //! The collector's accounting, with no thread, clock or I/O of its own: what each native
 //! event changes in the flow and process tables, and the events that publishes.
 
-use super::hold::{HeldDns, HeldFlow, Hold, Release, SETTLE_AFTER_START_MS};
+use super::hold::{HeldDns, HeldFlow, Hold, Release, SETTLE_AFTER_START};
 use super::system_resolver;
 use crate::config::CollectorConfig;
 use netmetrics_core::{
     ATTRIBUTION, AttributionCounters, ByteDelta, ClosedUdpSocket, DegradeReason, DnsQueryEvent,
     DnsQueryObservation, FlowEvent, FlowKey, FlowMeta, FlowRecord, FlowTable, IngressCoalescer,
-    Owner, PROCESS_CLOCK_SKEW_MS, ProcessIdentity, ProcessInfo, ProcessTable, Protocol,
-    SocketCookie, StopOutcome, UnknownCause, UpsertOutcome, start_keys_agree,
+    Owner, PROCESS_CLOCK_SKEW, ProcessIdentity, ProcessInfo, ProcessTable, Protocol, SocketCookie,
+    StopOutcome, Timestamp, UnknownCause, UpsertOutcome, start_keys_agree, time_between,
 };
 use netmetrics_sys::{BackendEvent, MAX_FLOWS};
 use std::collections::{HashSet, VecDeque};
@@ -21,14 +21,14 @@ const MAX_DNS_TTL_MS: u64 = 60 * 60 * 1_000;
 const DEFAULT_DNS_TTL_MS: u64 = 60_000;
 /// Pending bytes at which one flow is flushed before the coalescing interval ends.
 const COALESCE_BYTE_THRESHOLD: u64 = 1024 * 1024;
-/// How long after a held flow's time a process may have started, by its creation time, and
+/// How long after a held flow's time a process may have started, and
 /// still settle the flow with its start. Windows' sessions and `CreateTime` disagree by a
 /// few milliseconds, so the opener's own start can fall just after its first event; a
 /// process started later than this is taken for the PID's next one (as the 299 ms of the
 /// elevated A/B's H2 was), which may have been announced before the opener's start, and
-/// the hold waits on. Naming still accepts [`PROCESS_CLOCK_SKEW_MS`]. Also how long after a
+/// the hold waits on. Naming still accepts [`PROCESS_CLOCK_SKEW`]. Also how long after a
 /// UDP socket closed a flow's last datagram may be timed and still be that socket's.
-const SETTLE_SKEW_MS: u64 = 50;
+const SETTLE_SKEW: Duration = Duration::from_millis(50);
 /// How long the flows of a UDP socket that closed stay open ([`BackendEvent::UdpClosed`]):
 /// the kernel session's timer delivers the socket's last datagrams up to a second after they
 /// were logged, and the close may be delivered at once. Closed before those came, a flow
@@ -137,8 +137,8 @@ impl Engine {
                 key,
                 pid,
                 start_key,
-                timestamp,
-            } => self.key_flow(key, pid, start_key, timestamp, drain_at, out),
+                at,
+            } => self.key_flow(key, pid, start_key, at, drain_at, out),
             bound @ BackendEvent::UdpBound { .. } => self.key_bound(&bound, drain_at, out),
             BackendEvent::StartKeys { expected } => self.expect_start_keys(expected, drain_at, out),
             BackendEvent::CookieResolved {
@@ -156,11 +156,7 @@ impl Engine {
                 };
                 self.learn_cookie(key, seen, drain_at, out);
             }
-            BackendEvent::Closed {
-                key,
-                timestamp,
-                pid,
-            } => self.close(key, pid, timestamp, drain_at, out),
+            BackendEvent::Closed { key, at, pid } => self.close(key, pid, at, drain_at, out),
             BackendEvent::Finishing { key } => self.finish(key, out),
             BackendEvent::LocalEndpointClosed {
                 protocol,
@@ -186,16 +182,17 @@ impl Engine {
                 };
                 self.count_bytes(key, seen, delta, start_key, drain_at, out);
             }
-            BackendEvent::ProcessStarted(process) => self.start_process(process, drain_at, out),
+            BackendEvent::ProcessStarted { process, seen } => {
+                self.start_process(process, seen, drain_at, out);
+            }
             BackendEvent::ProcessStopped {
                 pid,
-                timestamp,
+                stopped,
                 identity,
-            } => self.stop_process(pid, timestamp, identity, out),
-            BackendEvent::ProcessEventsReached {
-                timestamp,
-                lost_since,
-            } => self.reach_process_events(timestamp, lost_since, drain_at, out),
+            } => self.stop_process(pid, stopped, identity, out),
+            BackendEvent::ProcessEventsReached { at, lost_since } => {
+                self.reach_process_events(at, lost_since, drain_at, out);
+            }
             BackendEvent::DnsResolved { .. } | BackendEvent::DnsQuery(_) => {
                 self.hold_or_publish_dns(event, drain_at, out);
             }
@@ -269,20 +266,20 @@ impl Engine {
             .drain(..due)
             .map(|(_, socket)| socket)
             .collect();
-        let closed = self.flows.close_udp_sockets(&sockets, SETTLE_SKEW_MS);
+        let closed = self.flows.close_udp_sockets(&sockets, SETTLE_SKEW);
         self.close_all(closed, out);
     }
 
-    /// Sweeps stopped processes, then reports the native events dropped and the flows
-    /// evicted since the last report. `ingress_dropped`, the cumulative drop count, is read
-    /// after the sweep, so a drop during the sweep is in this report.
+    /// Sweeps the processes that stopped long before `now`, then reports the native events
+    /// dropped and the flows evicted since the last report. `ingress_dropped`, the cumulative
+    /// drop count, is read after the sweep, so a drop during the sweep is in this report.
     pub(super) fn on_maintenance(
         &mut self,
-        wall_ms: u64,
+        now: Instant,
         ingress_dropped: impl FnOnce() -> u64,
         out: &mut Vec<FlowEvent>,
     ) {
-        self.processes.sweep(wall_ms);
+        self.processes.sweep(now);
         if let Some(dropped) = growth(ingress_dropped(), &mut self.reported_dropped) {
             out.push(FlowEvent::Degraded {
                 reason: DegradeReason::BufferOverflow { dropped },
@@ -347,7 +344,7 @@ impl Engine {
         self.close_reused(key, start_key, out);
         let unknown = self.unknown_cause(unknown);
         let processes = &self.processes;
-        let process_at = |open_ts| processes.at(pid, open_ts);
+        let process_at = |opened| processes.at(pid, opened);
         let mut outcome = self
             .flows
             .open(key, pid, process_at, unknown, cookie, timestamp);
@@ -360,7 +357,7 @@ impl Engine {
         }
         self.publish_upsert(outcome, start_key, now, out);
         if held {
-            self.key_flow(key, pid, start_key, timestamp, now, out);
+            self.key_flow(key, pid, start_key, timestamp.at, now, out);
         }
     }
 
@@ -388,13 +385,13 @@ impl Engine {
         &mut self,
         key: FlowKey,
         pid: u32,
-        timestamp: u64,
+        at: Instant,
         now: Instant,
         out: &mut Vec<FlowEvent>,
     ) {
         let shared = self.flows.sharing(key);
         for key in std::iter::once(key).chain(shared) {
-            self.close_flow(key, pid, timestamp, now, out);
+            self.close_flow(key, pid, at, now, out);
         }
     }
 
@@ -402,7 +399,7 @@ impl Engine {
         &mut self,
         key: FlowKey,
         pid: u32,
-        timestamp: u64,
+        at: Instant,
         now: Instant,
         out: &mut Vec<FlowEvent>,
     ) {
@@ -410,7 +407,7 @@ impl Engine {
         // delivered after a new socket took them. That socket's flow closed when the new one
         // replaced it, and the owner this close names is not the new flow's.
         // An untracked flow has nothing to close.
-        let Some(opened) = self.flows.open_ts(&key).filter(|&open| open <= timestamp) else {
+        let Some(opened) = self.flows.opened(&key).filter(|&opened| opened <= at) else {
             return;
         };
         if pid > 0 {
@@ -451,7 +448,7 @@ impl Engine {
         self.close_reused(key, start_key, out);
         let had = self.flows.start_key(&key);
         let unknown = self.unknown_cause(unknown);
-        let process_at = |open_ts| self.processes.at(pid, open_ts);
+        let process_at = |opened| self.processes.at(pid, opened);
         let mut outcome = self
             .flows
             .add_attributed_bytes_ref(key, pid, process_at, unknown, timestamp, cookie);
@@ -464,7 +461,7 @@ impl Engine {
         let inserted = outcome.inserted;
         self.publish_upsert(outcome, start_key, now, out);
         if held {
-            self.key_flow(key, pid, start_key, timestamp, now, out);
+            self.key_flow(key, pid, start_key, timestamp.at, now, out);
         }
         if !inserted {
             self.count_keyed_late(key, had);
@@ -482,10 +479,10 @@ impl Engine {
         })
     }
 
-    /// Who asked the DNS question `pid` sent at `timestamp`: the process that had the PID
+    /// Who asked the DNS question `pid` sent at `at`: the process that had the PID
     /// then, or no one for PID 0 or a system resolver asking for others.
-    fn dns_requester(&self, pid: u32, timestamp: u64) -> Owner {
-        let asker = system_resolver::asker(self.processes.owner_at(pid, timestamp));
+    fn dns_requester(&self, pid: u32, at: Instant) -> Owner {
+        let asker = system_resolver::asker(self.processes.owner_at(pid, at));
         if asker == Owner::Unknown(UnknownCause::ViaSystemResolver) {
             AttributionCounters::count(&ATTRIBUTION.dns_via_system_resolver);
         }
@@ -501,7 +498,7 @@ impl Engine {
             correlation,
             timestamp,
         } = observed;
-        let requester = self.dns_requester(caller.requesting_pid.unwrap_or(0), timestamp);
+        let requester = self.dns_requester(caller.requesting_pid.unwrap_or(0), timestamp.at);
         if requester == Owner::Unknown(UnknownCause::ViaSystemResolver) {
             let resolver = caller.requesting_pid.take();
             caller.resolver_pid = caller.resolver_pid.or(resolver);
@@ -515,23 +512,35 @@ impl Engine {
         }
     }
 
-    fn start_process(&mut self, process: ProcessInfo, now: Instant, out: &mut Vec<FlowEvent>) {
+    /// Records the process a source reported at `seen`, a moment it ran at, and names and
+    /// settles what it did.
+    fn start_process(
+        &mut self,
+        process: ProcessInfo,
+        seen: Timestamp,
+        now: Instant,
+        out: &mut Vec<FlowEvent>,
+    ) {
         let (pid, start_ts) = (process.pid, process.identity.start_ts);
         // A start for an earlier, older or unverified generation is not republished.
-        let latest = self.processes.started(process).cloned();
+        let latest = self.processes.started(process, seen).cloned();
         if let Some(identity) = latest {
-            out.push(FlowEvent::ProcessStarted(ProcessInfo { pid, identity }));
+            out.push(FlowEvent::ProcessStarted {
+                process: ProcessInfo { pid, identity },
+                seen,
+            });
         }
         self.rename_flows(pid, out);
         // What the PID did is settled when the table now holds the start of the process that
         // did it, by its start key, or, when the key cannot tell (`Hold::settled`), names this
         // start for that time as it names the flow (`ProcessTable::at_with_start_key`) and
-        // the process started within `SETTLE_AFTER_START_MS` before it or `SETTLE_SKEW_MS`
+        // the process started within `SETTLE_AFTER_START` before it or `SETTLE_SKEW`
         // after it. One named only because the clocks may disagree, started later, may be the
         // PID's next process while the start of the one that did it is still to come; one
         // started longer before may have given the PID up since. The hold waits on for the
         // start that did it, the progress or a key.
         let processes = &self.processes;
+        let started = processes.start_of(pid, start_ts);
         if let Some(hold) = self.hold.as_mut() {
             let (dns, flows) = hold.take_started(pid, |at, start_key| {
                 processes
@@ -541,16 +550,17 @@ impl Engine {
                         processes
                             .at_with_start_key(pid, start_key, at)
                             .is_some_and(|identity| identity.start_ts == start_ts)
-                            && start_ts <= at.saturating_add(SETTLE_SKEW_MS)
-                            && at <= start_ts.saturating_add(SETTLE_AFTER_START_MS)
+                            && started.is_some_and(|started| {
+                                started <= at + SETTLE_SKEW && at <= started + SETTLE_AFTER_START
+                            })
                     })
             });
             self.release(dns, flows, Release::Settled, Some(now), out);
         }
     }
 
-    /// Notes the start key of the process that opened the flow at `key`, logged at `timestamp`
-    /// (Unix ms), and names the flow for it; a flow with no owner, or the kernel's, is given
+    /// Notes the start key of the process that opened the flow at `key`, logged at `at`,
+    /// and names the flow for it; a flow with no owner, or the kernel's, is given
     /// that process first. A held flow is released, with the DNS events its process sent
     /// before it, when the process table holds that start, or when the process is the kernel,
     /// which has none to wait for. Another is republished when its name changes.
@@ -566,18 +576,18 @@ impl Engine {
         key: FlowKey,
         pid: u32,
         start_key: u64,
-        timestamp: u64,
+        at: Instant,
         now: Instant,
         out: &mut Vec<FlowEvent>,
     ) {
         if self.is_held(key) {
-            self.key_held(key, (pid, start_key), timestamp, now, out);
+            self.key_held(key, (pid, start_key), at, now, out);
             return;
         }
         let Some(opened) = self
             .flows
-            .open_ts(&key)
-            .filter(|&open| open <= timestamp.saturating_add(PROCESS_CLOCK_SKEW_MS))
+            .opened(&key)
+            .filter(|&opened| opened <= at + PROCESS_CLOCK_SKEW)
         else {
             return;
         };
@@ -601,11 +611,11 @@ impl Engine {
         &mut self,
         key: FlowKey,
         (pid, start_key): (u32, u64),
-        timestamp: u64,
+        at: Instant,
         now: Instant,
         out: &mut Vec<FlowEvent>,
     ) {
-        let (Some(hold), Some(opened)) = (self.hold.as_mut(), self.flows.open_ts(&key)) else {
+        let (Some(hold), Some(opened)) = (self.hold.as_mut(), self.flows.opened(&key)) else {
             return;
         };
         if start_key == 0 {
@@ -614,7 +624,7 @@ impl Engine {
         let mut kernels = false;
         if hold.is_unowned(&key) {
             // Only the addresses say that the key is this flow's.
-            if opened > timestamp.saturating_add(PROCESS_CLOCK_SKEW_MS) {
+            if opened > at + PROCESS_CLOCK_SKEW {
                 return;
             }
             self.flows
@@ -642,7 +652,9 @@ impl Engine {
         let Some(hold) = self.hold.as_mut().filter(|hold| hold.is_unowned(&key)) else {
             return;
         };
-        let Some(meta) = self.flows.get(&key).map(|record| record.meta) else {
+        let (Some(FlowRecord { meta, .. }), Some(opened)) =
+            (self.flows.get(&key), self.flows.opened(&key))
+        else {
             return;
         };
         let Some(pid) = meta.owner.pid() else {
@@ -651,7 +663,7 @@ impl Engine {
         let awaits_key =
             hold.keys_expected() && awaits_key(key.protocol, &meta.owner, &self.processes);
         hold.own_flow(key, pid, awaits_key);
-        if !awaits_key && hold.settled(pid, meta.open_ts, None) {
+        if !awaits_key && hold.settled(pid, opened, None) {
             self.settle_held(key, now, out);
         }
     }
@@ -662,7 +674,7 @@ impl Engine {
         if let Some(hold) = self.hold.as_mut()
             && let Some(held) = hold.take_flow(&key)
         {
-            let dns = hold.take_dns_through(held.pid, held.open_ts);
+            let dns = hold.take_dns_through(held.pid, held.opened);
             self.release(dns, vec![(key, held)], Release::Settled, Some(now), out);
         }
     }
@@ -685,7 +697,7 @@ impl Engine {
     /// opened on that endpoint since, which have none: their first datagrams were decoded
     /// before the bind was delivered. Gives the process itself to the flows on that endpoint
     /// that no process was named for, held or released so when the hold ran out, that opened
-    /// within [`SETTLE_AFTER_START_MS`] of the bind: a flow further from it may be another
+    /// within [`SETTLE_AFTER_START`] of the bind: a flow further from it may be another
     /// socket's.
     fn key_bound(&mut self, bound: &BackendEvent, now: Instant, out: &mut Vec<FlowEvent>) {
         let (
@@ -694,30 +706,30 @@ impl Engine {
                 local_port,
                 pid,
                 start_key,
-                timestamp,
+                at,
             },
             Some(hold),
         ) = (bound, self.hold.as_ref())
         else {
             return;
         };
-        let mut flows = hold.bound_flows(local_addr, local_port, pid, timestamp);
-        let mut unowned: Vec<(u64, FlowKey)> = hold
+        let mut flows = hold.bound_flows(local_addr, local_port, pid, at);
+        let mut unowned: Vec<(Instant, FlowKey)> = hold
             .unowned_flows()
             .chain(&self.released_unsettled)
             .filter(|key| key.is_on(Protocol::Udp, local_addr, local_port))
-            .filter_map(|key| self.flows.get(key))
-            .filter(|FlowRecord { key, meta }| {
+            .filter_map(|key| Some((self.flows.opened(key)?, self.flows.get(key)?)))
+            .filter(|(opened, FlowRecord { key, meta })| {
                 awaits_key(key.protocol, &meta.owner, &self.processes)
-                    && meta.open_ts.abs_diff(timestamp) <= SETTLE_AFTER_START_MS
+                    && time_between(*opened, at) <= SETTLE_AFTER_START
             })
-            .map(|record| (record.meta.open_ts, record.key))
+            .map(|(opened, record)| (opened, record.key))
             .collect();
         unowned.sort_unstable();
         flows.extend(unowned.into_iter().map(|(_, key)| key));
         for key in flows {
             let had = self.flows.start_key(&key);
-            self.key_flow(key, pid, start_key, timestamp, now, out);
+            self.key_flow(key, pid, start_key, at, now, out);
             self.count_keyed_late(key, had);
         }
     }
@@ -749,15 +761,15 @@ impl Engine {
     /// Releases what the process session has now delivered the process events for.
     fn reach_process_events(
         &mut self,
-        timestamp: u64,
-        lost_since: Option<u64>,
+        at: Instant,
+        lost_since: Option<Instant>,
         now: Instant,
         out: &mut Vec<FlowEvent>,
     ) {
         if self
             .hold
             .as_mut()
-            .is_some_and(|hold| hold.reached(timestamp, lost_since))
+            .is_some_and(|hold| hold.reached(at, lost_since))
         {
             self.release_reached(now, out);
         }
@@ -799,13 +811,11 @@ impl Engine {
     fn stop_process(
         &mut self,
         pid: u32,
-        timestamp: u64,
+        stopped: Timestamp,
         identity: Option<ProcessIdentity>,
         out: &mut Vec<FlowEvent>,
     ) {
-        let outcome = self
-            .processes
-            .stopped_with_identity(pid, timestamp, identity);
+        let outcome = self.processes.stopped_with_identity(pid, stopped, identity);
         // A stale stop belongs to an earlier process with this PID. The tracked one is still
         // running, so consumers must not hear of it. It can still show that a flow opened
         // after the earlier process stopped, and so is the tracked one's.
@@ -814,19 +824,19 @@ impl Engine {
         // Consumers had not heard of it either, and a stop says only a PID and a time, so they
         // are told who started before they are told it stopped.
         if outcome == StopOutcome::Learned
-            && let Some(identity) = self.processes.at(pid, timestamp)
+            && let Some(identity) = self.processes.at(pid, stopped.at)
         {
-            out.push(FlowEvent::ProcessStarted(ProcessInfo {
-                pid,
-                identity: identity.clone(),
-            }));
+            out.push(FlowEvent::ProcessStarted {
+                process: ProcessInfo {
+                    pid,
+                    identity: identity.clone(),
+                },
+                seen: stopped,
+            });
         }
         self.rename_flows(pid, out);
         if !stale {
-            out.push(FlowEvent::ProcessStopped {
-                pid,
-                stop_ts: timestamp,
-            });
+            out.push(FlowEvent::ProcessStopped { pid, stopped });
         }
     }
 
@@ -850,7 +860,7 @@ impl Engine {
         let key = self.flows.key_for(key, pid, cookie);
         self.end_held_close(key, out);
         let unknown = self.unknown_cause(unknown);
-        let process_at = |open_ts| self.processes.at(pid, open_ts);
+        let process_at = |opened| self.processes.at(pid, opened);
         if let Some(outcome) = self
             .flows
             .learn_cookie(key, pid, process_at, unknown, cookie, timestamp)
@@ -889,9 +899,10 @@ impl Engine {
         };
         if outcome.inserted
             && let Some(hold) = self.hold.as_mut()
+            && let Some(opened) = self.flows.opened(&outcome.key)
         {
-            let FlowMeta { owner, open_ts, .. } = &record.meta;
-            let (pid, open_ts) = (owner.pid(), *open_ts);
+            let owner = &record.meta.owner;
+            let pid = owner.pid();
             let awaits_key = hold.keys_expected()
                 && start_key == 0
                 && awaits_key(outcome.key.protocol, owner, &self.processes);
@@ -901,8 +912,8 @@ impl Engine {
                 pid.and_then(|pid| self.processes.with_start_key(pid, start_key).settled())
             };
             let pid = pid.unwrap_or(0);
-            if !hold.settled(pid, open_ts, keyed) {
-                let held = (pid, start_key, open_ts);
+            if !hold.settled(pid, opened, keyed) {
+                let held = (pid, start_key, opened);
                 let overflow = hold.hold_flow(outcome.key, held, awaits_key, now);
                 request_process_events();
                 // A UDP datagram that found no owner asked for its socket's bind itself.
@@ -911,7 +922,7 @@ impl Engine {
                 }
                 if let Some((key, held)) = overflow {
                     // The DNS answers that may name the flow go before it.
-                    let dns = hold.take_dns_through(held.pid, held.open_ts);
+                    let dns = hold.take_dns_through(held.pid, held.opened);
                     self.release(dns, vec![(key, held)], Release::FlowsFull, None, out);
                 }
                 return;
@@ -919,7 +930,7 @@ impl Engine {
             if keyed == Some(true) {
                 // Its key settled it while what its process asked before may still be held,
                 // as it is when a held flow is keyed late.
-                let dns = hold.take_dns_through(pid, open_ts);
+                let dns = hold.take_dns_through(pid, opened);
                 self.release(dns, Vec::new(), Release::Settled, Some(now), out);
             }
         }
@@ -966,9 +977,9 @@ impl Engine {
     fn hold_or_publish_dns(&mut self, event: BackendEvent, now: Instant, out: &mut Vec<FlowEvent>) {
         let (pid, at) = match &event {
             BackendEvent::DnsResolved { .. } if !self.dns_hints => return,
-            BackendEvent::DnsResolved { pid, timestamp, .. } => (*pid, *timestamp),
+            BackendEvent::DnsResolved { pid, timestamp, .. } => (*pid, timestamp.at),
             BackendEvent::DnsQuery(query) => {
-                (query.caller.requesting_pid.unwrap_or(0), query.timestamp)
+                (query.caller.requesting_pid.unwrap_or(0), query.timestamp.at)
             }
             _ => return,
         };
@@ -996,7 +1007,7 @@ impl Engine {
                 ttl_ms,
                 timestamp,
             } => out.push(FlowEvent::DnsResolvedWithMetadata {
-                attribution: self.dns_requester(pid, timestamp),
+                attribution: self.dns_requester(pid, timestamp.at),
                 query: netmetrics_core::normalize_dns_name(&query),
                 answers: answers.iter().map(ToString::to_string).collect(),
                 ttl_ms: effective_dns_ttl(ttl_ms),
@@ -1072,7 +1083,8 @@ impl Engine {
                 .processes
                 .with_start_key(held.pid, held.start_key)
                 .settled();
-            super::journal::record_flow(key, &held, why, key_settled, now);
+            let open_ts = meta.as_ref().map_or(0, |meta| meta.opened.unix_ms);
+            super::journal::record_flow(key, &held, open_ts, why, key_settled, now);
         }
         if let Some(meta) = meta {
             out.push(FlowEvent::Opened(key, meta));
@@ -1165,7 +1177,7 @@ struct Sighting {
     pid: u32,
     unknown: Option<UnknownCause>,
     cookie: Option<SocketCookie>,
-    timestamp: u64,
+    timestamp: Timestamp,
 }
 
 /// Asks for the process events logged so far to be delivered now, so what is held settles
@@ -1201,7 +1213,7 @@ fn flow_key(event: &BackendEvent) -> Option<&FlowKey> {
         | BackendEvent::UdpClosed(_)
         | BackendEvent::UdpBound { .. }
         | BackendEvent::StartKeys { .. }
-        | BackendEvent::ProcessStarted(_)
+        | BackendEvent::ProcessStarted { .. }
         | BackendEvent::ProcessStopped { .. }
         | BackendEvent::ProcessEventsReached { .. }
         | BackendEvent::DnsQuery(_)

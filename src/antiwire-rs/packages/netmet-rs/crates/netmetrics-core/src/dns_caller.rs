@@ -19,13 +19,15 @@
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
-use crate::{DnsCallerIdentity, DnsCorrelationId, normalize_dns_name};
+use crate::time::time_between;
+use crate::{DnsCallerIdentity, DnsCorrelationId, Timestamp, normalize_dns_name};
 
 /// How long an unmatched transaction stays eligible for delayed recovery.
-const RETENTION_MS: u64 = 10_000;
+const RETENTION: Duration = Duration::from_secs(10);
 /// Time window allowed for a query-identifier (not activity) match.
-const MATCH_WINDOW_MS: u64 = 2_000;
+const MATCH_WINDOW: Duration = Duration::from_secs(2);
 /// Hard upper bound on retained transactions.
 const MAX_CAPACITY: usize = 8_192;
 
@@ -57,8 +59,8 @@ pub struct DnsCallerObservation {
     pub answers: Vec<IpAddr>,
     /// Answer lifetime in milliseconds. `None` leaves the collector default.
     pub ttl_ms: Option<u64>,
-    /// Original event timestamp, Unix epoch milliseconds.
-    pub timestamp: u64,
+    /// When the event happened.
+    pub timestamp: Timestamp,
 }
 
 /// A resolution the DNS path should publish.
@@ -72,8 +74,8 @@ pub struct DnsCallerResolution {
     pub answers: Vec<IpAddr>,
     /// Answer lifetime in milliseconds; zero asks for the configured default.
     pub ttl_ms: u64,
-    /// Original answer timestamp, Unix epoch milliseconds.
-    pub observed_at: u64,
+    /// When the answer was given.
+    pub observed_at: Timestamp,
 }
 
 /// Bounded request/completion transaction cache.
@@ -81,8 +83,8 @@ pub struct DnsCallerResolution {
 pub struct DnsCallerRecovery {
     records: VecDeque<TxnRecord>,
     capacity: usize,
-    retention_ms: u64,
-    match_window_ms: u64,
+    retention: Duration,
+    match_window: Duration,
 }
 
 #[derive(Debug)]
@@ -94,19 +96,17 @@ struct TxnRecord {
     request: Option<CallerEvidence>,
     request_conflict: bool,
     completion: Option<CompletionEvidence>,
-    first_seen: u64,
-    expires_at: u64,
+    first_seen: Instant,
+    expires_at: Instant,
 }
 
 impl TxnRecord {
     /// Takes the identifiers a later event of the transaction adds, and keeps the record
     /// for the retention after that event.
-    fn extend(&mut self, observation: &DnsCallerObservation, retention_ms: u64) {
+    fn extend(&mut self, observation: &DnsCallerObservation, retention: Duration) {
         self.activity = self.activity.or(observation.correlation.activity_id);
         self.blob = self.blob.or(observation.correlation.query_blob);
-        self.expires_at = self
-            .expires_at
-            .max(observation.timestamp.saturating_add(retention_ms));
+        self.expires_at = self.expires_at.max(observation.timestamp.at + retention);
     }
 }
 
@@ -128,7 +128,7 @@ enum CallerStrength {
 struct CompletionEvidence {
     answers: Vec<IpAddr>,
     ttl_ms: Option<u64>,
-    timestamp: u64,
+    timestamp: Timestamp,
     caller: Option<CallerEvidence>,
     emitted_shared: bool,
     emitted_process: Option<u32>,
@@ -163,16 +163,16 @@ impl Default for DnsCallerRecovery {
 impl DnsCallerRecovery {
     /// Creates a cache holding at most `capacity` transactions.
     fn new(capacity: usize) -> Self {
-        Self::with_timings(capacity, RETENTION_MS, MATCH_WINDOW_MS)
+        Self::with_timings(capacity, RETENTION, MATCH_WINDOW)
     }
 
     /// Creates a cache with explicit retention and identifier-match windows.
-    fn with_timings(capacity: usize, retention_ms: u64, match_window_ms: u64) -> Self {
+    fn with_timings(capacity: usize, retention: Duration, match_window: Duration) -> Self {
         Self {
             records: VecDeque::new(),
             capacity: capacity.clamp(1, MAX_CAPACITY),
-            retention_ms,
-            match_window_ms,
+            retention,
+            match_window,
         }
     }
 
@@ -183,7 +183,7 @@ impl DnsCallerRecovery {
     pub fn observe(&mut self, observation: &DnsCallerObservation) -> Option<DnsCallerResolution> {
         // Drops transactions whose retention window has passed.
         self.records
-            .retain(|record| record.expires_at > observation.timestamp);
+            .retain(|record| record.expires_at > observation.timestamp.at);
         let name = normalize_dns_name(&observation.name);
         if name.is_empty() {
             return None;
@@ -225,7 +225,7 @@ impl DnsCallerRecovery {
             blob,
             name,
             observation.query_type,
-            observation.timestamp,
+            observation.timestamp.at,
         ) {
             Match::Ambiguous => None,
             Match::None => {
@@ -237,8 +237,8 @@ impl DnsCallerRecovery {
                     request: Some(caller),
                     request_conflict: false,
                     completion: None,
-                    first_seen: observation.timestamp,
-                    expires_at: observation.timestamp.saturating_add(self.retention_ms),
+                    first_seen: observation.timestamp.at,
+                    expires_at: observation.timestamp.at + self.retention,
                 });
                 None
             }
@@ -253,7 +253,7 @@ impl DnsCallerRecovery {
                     }
                     Some(_) => record.request_conflict = true,
                 }
-                record.extend(observation, self.retention_ms);
+                record.extend(observation, self.retention);
                 self.emit_resolution(index)
             }
         }
@@ -285,7 +285,7 @@ impl DnsCallerRecovery {
                 blob,
                 name,
                 observation.query_type,
-                observation.timestamp,
+                observation.timestamp.at,
             )
         };
         match found {
@@ -305,8 +305,8 @@ impl DnsCallerRecovery {
                     request: None,
                     request_conflict: false,
                     completion: Some(CompletionEvidence::new(observation, caller)),
-                    first_seen: observation.timestamp,
-                    expires_at: observation.timestamp.saturating_add(self.retention_ms),
+                    first_seen: observation.timestamp.at,
+                    expires_at: observation.timestamp.at + self.retention,
                 });
                 self.emit_resolution(self.records.len() - 1)
             }
@@ -321,7 +321,7 @@ impl DnsCallerRecovery {
                 } else {
                     let record = &mut self.records[index];
                     record.completion = Some(CompletionEvidence::new(observation, caller));
-                    record.extend(observation, self.retention_ms);
+                    record.extend(observation, self.retention);
                 }
                 self.emit_resolution(index)
             }
@@ -365,7 +365,7 @@ impl DnsCallerRecovery {
         blob: Option<u64>,
         name: &str,
         qtype: u16,
-        now: u64,
+        now: Instant,
     ) -> Match {
         let by_activity = self.only(|record| activity.is_some() && record.activity == activity);
         if by_activity != Match::None {
@@ -376,7 +376,7 @@ impl DnsCallerRecovery {
                 && record.blob == blob
                 && record.qtype == qtype
                 && record.name == name
-                && now.abs_diff(record.first_seen) <= self.match_window_ms
+                && time_between(now, record.first_seen) <= self.match_window
         })
     }
 
@@ -433,6 +433,7 @@ fn resolved_pid(record: &TxnRecord) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::moment;
     use std::net::Ipv4Addr;
 
     fn ip(last: u8) -> IpAddr {
@@ -467,7 +468,7 @@ mod tests {
             },
             answers: Vec::new(),
             ttl_ms: None,
-            timestamp,
+            timestamp: moment(timestamp),
         }
     }
 
@@ -495,7 +496,7 @@ mod tests {
             },
             answers: vec![ip(1)],
             ttl_ms: Some(30_000),
-            timestamp,
+            timestamp: moment(timestamp),
         }
     }
 
@@ -568,7 +569,8 @@ mod tests {
         let second = second.expect("upgrade");
         assert_eq!(second.pid, 4242);
         assert_eq!(
-            second.observed_at, 100,
+            second.observed_at,
+            moment(100),
             "the upgrade keeps the original answer timestamp"
         );
         assert_eq!(second.ttl_ms, 30_000);
@@ -660,7 +662,11 @@ mod tests {
             "a different type must not recover"
         );
 
-        let mut recovery = DnsCallerRecovery::with_timings(16, 100, 50);
+        let mut recovery = DnsCallerRecovery::with_timings(
+            16,
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+        );
         recovery.observe(&request("expired.test", None, Some(99), 4242, 1000, 0));
         let out = recovery.observe(&completion("expired.test", None, Some(99), None, 1000, 500));
         assert_eq!(
@@ -673,6 +679,24 @@ mod tests {
             1,
             "the expired request is dropped, leaving the completion"
         );
+    }
+
+    /// Only the identifier says who asked here, and it does so within two seconds of the
+    /// question. The system clock is set by more than that between the two.
+    #[test]
+    fn an_answer_finds_its_question_however_the_clock_was_set_in_between() {
+        for step in [-3_600_000, -2_349, 0, 2_349, 3_600_000] {
+            let mut recovery = DnsCallerRecovery::default();
+            recovery.observe(&request("set.test", None, Some(99), 4242, 1000, 4_000_000));
+            let mut answer = completion("set.test", None, Some(99), None, 1000, 4_000_020);
+            answer.timestamp.unix_ms = answer.timestamp.unix_ms.checked_add_signed(step).unwrap();
+            let out = recovery.observe(&answer).expect("resolution");
+            assert_eq!(
+                (out.pid, out.observed_at),
+                (4242, answer.timestamp),
+                "clock set by {step} ms"
+            );
+        }
     }
 
     #[test]
@@ -768,7 +792,8 @@ mod tests {
 
     #[test]
     fn capacity_evictions_bound_retention() {
-        let mut recovery = DnsCallerRecovery::with_timings(2, 100_000, 2_000);
+        let mut recovery =
+            DnsCallerRecovery::with_timings(2, Duration::from_secs(100), MATCH_WINDOW);
         for (index, activity_byte) in [1_u8, 2, 3].into_iter().enumerate() {
             let timestamp = u64::try_from(index).unwrap();
             recovery.observe(&completion(

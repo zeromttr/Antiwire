@@ -2,13 +2,12 @@
 
 use super::{FlowEntry, FlowTable};
 use crate::attribution_stats::AttributionCounters;
-use crate::process::{
-    ProcessTable, StartKeyMatch, WINDOWS_SYSTEM_PID, start_keys_agree, started_by,
-};
+use crate::process::{ProcessTable, StartKeyMatch, WINDOWS_SYSTEM_PID, start_keys_agree};
 use crate::{
     CookieSource, FlowKey, FlowRecord, Owner, ProcessIdentity, ProcessInfo, SocketCookie,
     UnknownCause,
 };
+use std::time::Instant;
 
 /// The owner one event names for a flow, borrowed from the event and the process table:
 /// an [`Owner`] is built from it only when the flow takes it.
@@ -25,16 +24,13 @@ pub(super) enum Named<'a> {
 }
 
 impl<'a> Named<'a> {
-    /// What an event that names `pid` says of the owner of a flow that opened at `open_ts`,
-    /// given `process`, the process that had `pid` then as far as the process table knows.
-    /// A process created over a second after the flow opened is a later holder of the PID,
-    /// so it names nothing; with no path, the process is known only in part. On Windows,
-    /// PID 4 is the System process, which is the kernel. `unknown` says why an event that
-    /// names no PID does not.
+    /// What an event that names `pid` says of the owner of a flow, given `process`, the
+    /// process that had `pid` when the flow opened as far as the process table knows. With
+    /// no path, the process is known only in part. On Windows, PID 4 is the System process,
+    /// which is the kernel. `unknown` says why an event that names no PID does not.
     pub(super) fn of(
         pid: u32,
         process: Option<&'a ProcessIdentity>,
-        open_ts: u64,
         unknown: UnknownCause,
     ) -> Self {
         if pid == 0 {
@@ -43,7 +39,7 @@ impl<'a> Named<'a> {
         if cfg!(windows) && pid == WINDOWS_SYSTEM_PID {
             return Self::Kernel;
         }
-        match process.filter(|process| started_by(process, open_ts)) {
+        match process {
             Some(process) if process.has_path() => Self::Process(pid, process),
             Some(process) => Self::Partial {
                 pid,
@@ -223,8 +219,8 @@ impl ProcessTable {
     /// The owner of something `pid` did at `t`, named as a flow that opened then would be:
     /// the process that had `pid` then, as far as the table knows, or no one for PID 0.
     #[must_use]
-    pub fn owner_at(&self, pid: u32, t: u64) -> Owner {
-        Named::of(pid, self.at(pid, t), t, UnknownCause::NoSource).owner()
+    pub fn owner_at(&self, pid: u32, t: Instant) -> Owner {
+        Named::of(pid, self.at(pid, t), UnknownCause::NoSource).owner()
     }
 }
 
@@ -234,13 +230,7 @@ impl From<ProcessInfo> for Owner {
     /// otherwise known in part.
     fn from(process: ProcessInfo) -> Self {
         let ProcessInfo { pid, identity } = &process;
-        Named::of(
-            *pid,
-            Some(identity),
-            identity.start_ts,
-            UnknownCause::NoSource,
-        )
-        .owner()
+        Named::of(*pid, Some(identity), UnknownCause::NoSource).owner()
     }
 }
 
@@ -315,7 +305,7 @@ impl FlowTable {
         else {
             return false;
         };
-        let named = Named::of(pid, process, entry.meta.open_ts, UnknownCause::NoSource);
+        let named = Named::of(pid, process, UnknownCause::NoSource);
         Self::take_owner(&mut entry.meta.owner, named, self.counters)
     }
 
@@ -366,10 +356,10 @@ impl FlowTable {
         processes: &ProcessTable,
         counters: &AttributionCounters,
     ) -> bool {
-        let open_ts = entry.meta.open_ts;
-        let (matched, process) = processes.match_start_key(pid, entry.start_key, open_ts);
+        let (matched, process) =
+            processes.match_start_key(pid, entry.start_key, entry.meta.opened.at);
         if entry.start_key == 0 {
-            let named = Named::of(pid, process, open_ts, UnknownCause::NoSource);
+            let named = Named::of(pid, process, UnknownCause::NoSource);
             return Self::take_owner(&mut entry.meta.owner, named, counters);
         }
         let held = named_start(&entry.meta.owner);
@@ -380,12 +370,12 @@ impl FlowTable {
         let unmatched = matches!(matched, StartKeyMatch::Keyless | StartKeyMatch::Unknown);
         if unmatched
             && process.is_none()
-            && processes.at(pid, open_ts).is_none()
+            && processes.at(pid, entry.meta.opened.at).is_none()
             && !processes.holds_start(pid, held)
         {
             return false;
         }
-        let owner = Named::of(pid, process, open_ts, UnknownCause::NoSource).owner();
+        let owner = Named::of(pid, process, UnknownCause::NoSource).owner();
         let changed = owner != entry.meta.owner;
         let other = other_process(held, named_start(&owner));
         entry.meta.owner = owner;

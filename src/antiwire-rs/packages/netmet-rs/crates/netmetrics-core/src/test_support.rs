@@ -1,6 +1,26 @@
-//! Packet fixtures shared by this workspace's tests.
+//! Fixtures shared by this workspace's tests: moments, and packets.
 
+use crate::Timestamp;
 use std::net::SocketAddrV4;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+/// The moment `ms` milliseconds after the start of the tests' timeline, dated `ms` too, as by
+/// a system clock nothing sets.
+#[must_use]
+pub fn moment(ms: u64) -> Timestamp {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    Timestamp {
+        at: *START + Duration::from_millis(ms),
+        unix_ms: ms,
+    }
+}
+
+/// When [`moment`] `ms` is, on the monotonic clock.
+#[must_use]
+pub fn at(ms: u64) -> Instant {
+    moment(ms).at
+}
 
 /// Overwrites bytes of a well-formed seed and cuts it short, so a parser sees input that
 /// is almost valid rather than only noise.

@@ -18,7 +18,7 @@ use netmetrics_core::FlowEvent;
 use netmetrics_core::expiring_map::ExpiringMap;
 #[cfg(test)]
 use netmetrics_core::{ByteDelta, DegradeReason, FlowMeta, ProcessIdentity, Protocol};
-use netmetrics_core::{FlowKey, SocketCookie};
+use netmetrics_core::{FlowKey, SocketCookie, Timestamp};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -132,17 +132,29 @@ struct ActiveFlow {
     /// netmet names for the flow is checked against it, so another process
     /// that took the PID over cannot rename the flow.
     process_start_ts: Option<u64>,
-    /// When the backend saw the flow open, Unix milliseconds, zero when it did
-    /// not say. A process created after it is a later holder of the PID.
-    open_ts: u64,
+    /// When that process started, and when the backend saw the flow open, as DNS hints
+    /// are stamped ([`netmetrics::counting_sleep`]).
+    process_started: Option<Instant>,
+    open_at: Instant,
     /// Set once the backend reports the flow's connection no longer established
     /// (`FlowEvent::Finishing`). The flow is then no longer one of its
     /// application's connections, and still takes bytes until it closes.
     finishing: bool,
+    /// When it opened, was heard of and was last heard from. How long ago is asked of the
+    /// `Instant`s alone: the system clock can be set in between. The dates are its row's.
     opened_at: OffsetDateTime,
-    /// When the tracker heard of the flow, on the system clock.
-    heard_at: OffsetDateTime,
+    heard_at: Instant,
     last_seen: OffsetDateTime,
+    active_at: Instant,
+}
+
+impl ActiveFlow {
+    /// The flow was heard from just now. Its row does not say so of a time before it
+    /// opened, though the system clock was set back in between.
+    fn touch(&mut self) {
+        self.last_seen = OffsetDateTime::now_utc().max(self.opened_at);
+        self.active_at = Instant::now();
+    }
 }
 
 /// What names a flow's owner: its process, the application that process is filed under, and
@@ -151,6 +163,8 @@ struct ActiveFlow {
 struct FlowOwner {
     pid: u32,
     process_start_ts: Option<u64>,
+    /// When the process started, as [`ActiveFlow::process_started`].
+    process_started: Option<Instant>,
     app_id: i32,
     app_path: String,
     app_name: String,
@@ -171,71 +185,82 @@ struct FlowOwner {
 /// that is not final, and a final name is left alone whatever arrives.
 #[derive(Debug, Clone, Default)]
 struct NameLookup {
-    /// The PID and application the last lookup was made for; `None` before
-    /// the first.
-    made_for: Option<(u32, i32)>,
-    /// What that lookup said of its answer.
-    naming: Naming,
+    /// The PID and application the last lookup was made for, and what it said
+    /// of its answer; `None` before the first.
+    last: Option<((u32, i32), Naming)>,
     /// When the first DNS evidence that could change the answer arrived, of
-    /// what has been noticed since that lookup, in Unix epoch milliseconds.
-    evidence_at_ms: Option<u64>,
+    /// what has been noticed since that lookup.
+    evidence_at: Option<Instant>,
 }
 
 impl NameLookup {
-    /// DNS evidence for the flow's address arrived at `arrived_ms`. It is
-    /// noticed a flush tick later or more, and what it may do to the name
-    /// goes by when it arrived.
-    fn note_evidence(&mut self, arrived_ms: u64) {
-        if self.made_for.is_some() && self.naming.open_at(arrived_ms) {
-            self.evidence_at_ms.get_or_insert(arrived_ms);
+    /// DNS evidence for the flow's address arrived at `arrived`. It is noticed
+    /// a flush tick later or more, and what it may do to the name goes by when
+    /// it arrived.
+    fn note_evidence(&mut self, arrived: Instant) {
+        if self.last.is_some_and(|(_, naming)| naming.open_at(arrived)) {
+            self.evidence_at.get_or_insert(arrived);
         }
+    }
+
+    /// What the last lookup said of its answer, unless it was made for
+    /// another owner than `pid` and `app_id`, or there was none.
+    fn naming_for(&self, pid: u32, app_id: i32) -> Option<Naming> {
+        self.last
+            .filter(|(owner, _)| *owner == (pid, app_id))
+            .map(|(_, naming)| naming)
     }
 
     /// Whether a lookup for a flow of `pid` and `app_id` could find more than
     /// the last one did.
     fn due(&self, pid: u32, app_id: i32) -> bool {
-        self.made_for != Some((pid, app_id)) || self.evidence_at_ms.is_some()
+        self.naming_for(pid, app_id).is_none() || self.evidence_at.is_some()
     }
 
     /// What to ask of the name of a flow of `pid` and `app_id`, opened at
     /// `opening`, as its row is written.
     fn request(&self, pid: u32, app_id: i32, opening: Opening) -> NameRequest {
-        if self.made_for != Some((pid, app_id)) {
+        let Some(naming) = self.naming_for(pid, app_id) else {
             // The name, if there is one, was judged for another owner.
             return NameRequest::replacing(opening);
-        }
-        match self.evidence_at_ms {
+        };
+        match self.evidence_at {
             Some(noticed) => NameRequest::Judge {
                 opening,
-                replaces: self.naming.provisional_at(noticed),
+                replaces: naming.provisional_at(noticed),
             },
             None => NameRequest::Keep,
         }
     }
 
-    /// [`Self::request`] for a flow that closes at `now_ms`. Its row is not
+    /// [`Self::request`] for a flow that closes at `now`. Its row is not
     /// written again, so the name is looked up once more whether or not
     /// evidence has been noticed, unless it is final.
-    fn closing_request(&self, pid: u32, app_id: i32, opening: Opening, now_ms: u64) -> NameRequest {
-        if self.made_for != Some((pid, app_id)) {
+    fn closing_request(
+        &self,
+        pid: u32,
+        app_id: i32,
+        opening: Opening,
+        now: Instant,
+    ) -> NameRequest {
+        let Some(naming) = self.naming_for(pid, app_id) else {
             return NameRequest::replacing(opening);
-        }
-        let noticed = self.evidence_at_ms.unwrap_or(now_ms);
-        if !self.naming.open_at(noticed) {
+        };
+        let noticed = self.evidence_at.unwrap_or(now);
+        if !naming.open_at(noticed) {
             return NameRequest::Keep;
         }
         NameRequest::Judge {
             opening,
-            replaces: self.naming.provisional_at(noticed),
+            replaces: naming.provisional_at(noticed),
         }
     }
 
     /// A lookup for a flow of `pid` and `app_id` was made, said `naming` of
     /// its answer, and the answer was kept.
     fn made(&mut self, pid: u32, app_id: i32, naming: Naming) {
-        self.made_for = Some((pid, app_id));
-        self.naming = naming;
-        self.evidence_at_ms = None;
+        self.last = Some(((pid, app_id), naming));
+        self.evidence_at = None;
     }
 }
 
@@ -301,7 +326,7 @@ pub struct FlowTracker<S: FlowStore> {
     /// netmet names a flow's owner when it learns one, not again when the flow carries
     /// bytes after being idle here, so an evicted flow could not be named again. Each is
     /// kept until its flow is tracked again or closes; past the cap the oldest goes first.
-    evicted_owners: Mutex<ExpiringMap<FlowKey, FlowOwner, OffsetDateTime>>,
+    evicted_owners: Mutex<ExpiringMap<FlowKey, FlowOwner, Instant>>,
     /// Bytes of finished flows per application identity, so an application's
     /// running total survives its connections closing.
     closed_app_bytes: Mutex<HashMap<String, (u64, u64)>>,
@@ -345,9 +370,9 @@ impl<S: FlowStore + Send + Sync + 'static> antiwire_dns::DnsHintSink for FlowTra
         query: &str,
         answers: &[std::net::IpAddr],
         ttl_ms: u64,
-        answered_at_ms: u64,
+        answered_at: Timestamp,
     ) {
-        self.record_dns_hint(pid, query, answers, ttl_ms, answered_at_ms);
+        self.record_dns_hint(pid, query, answers, ttl_ms, answered_at);
     }
 
     fn record_resolution(&self, query: &str, answers: &[std::net::IpAddr]) {
@@ -358,18 +383,18 @@ impl<S: FlowStore + Send + Sync + 'static> antiwire_dns::DnsHintSink for FlowTra
 }
 
 impl<S: FlowStore> FlowTracker<S> {
-    /// Forwards a stub answer, served at `answered_at_ms` in Unix epoch
-    /// milliseconds, into the process-scoped DNS hint map.
+    /// Forwards a stub answer, served at `answered_at`, into the
+    /// process-scoped DNS hint map.
     pub fn record_dns_hint(
         &self,
         pid: u32,
         query: &str,
         answers: &[std::net::IpAddr],
         ttl_ms: u64,
-        answered_at_ms: u64,
+        answered_at: Timestamp,
     ) {
         if let Some(processor) = &self.processor {
-            processor.record_stub_hint(pid, query, answers, ttl_ms, answered_at_ms);
+            processor.record_stub_hint(pid, query, answers, ttl_ms, answered_at);
         }
     }
 

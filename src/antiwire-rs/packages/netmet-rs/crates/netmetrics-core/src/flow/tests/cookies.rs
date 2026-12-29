@@ -9,9 +9,9 @@ fn contradicting_cookie_supersedes_flow_with_a_new_one() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(7)),
-        10,
+        moment(10),
     );
-    table.add_bytes(key(1), 11);
+    table.add_bytes(key(1), moment(11));
 
     let outcome = table.open(
         key(1),
@@ -19,7 +19,7 @@ fn contradicting_cookie_supersedes_flow_with_a_new_one() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(8)),
-        20,
+        moment(20),
     );
 
     let superseded = outcome
@@ -27,13 +27,13 @@ fn contradicting_cookie_supersedes_flow_with_a_new_one() {
         .expect("recycled tuple must close the old row");
     assert_eq!(superseded.meta.cookie, Some(cookie(7)));
     assert_eq!(superseded.meta.owner.pid(), Some(42));
-    assert_eq!(superseded.meta.open_ts, 10);
+    assert_eq!(superseded.meta.opened, moment(10));
     assert!(outcome.inserted);
 
     let row = table.get(&key(1)).expect("replacement flow");
     assert_eq!(row.meta.cookie, Some(cookie(8)));
     assert_eq!(row.meta.owner.pid(), Some(43));
-    assert_eq!(row.meta.open_ts, 20);
+    assert_eq!(row.meta.opened, moment(20));
     assert_eq!(table.entries.len(), 1);
 }
 
@@ -46,9 +46,9 @@ fn matching_cookie_refreshes_flow_in_place() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(7)),
-        10,
+        moment(10),
     );
-    table.add_bytes(key(1), 11);
+    table.add_bytes(key(1), moment(11));
 
     let outcome = table.open(
         key(1),
@@ -56,13 +56,13 @@ fn matching_cookie_refreshes_flow_in_place() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(7)),
-        12,
+        moment(12),
     );
 
     assert!(outcome.superseded.is_none());
     assert!(!outcome.inserted);
     assert!(!outcome.cookie_learned);
-    assert_eq!(table.get(&key(1)).expect("flow").meta.open_ts, 10);
+    assert_eq!(table.get(&key(1)).expect("flow").meta.opened, moment(10));
 }
 
 #[test]
@@ -74,17 +74,24 @@ fn absent_cookie_never_supersedes_a_flow() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(7)),
-        10,
+        moment(10),
     );
-    table.add_bytes(key(1), 11);
+    table.add_bytes(key(1), moment(11));
 
     // A backend that cannot resolve a cookie must never look like a new socket.
-    let outcome = table.open(key(1), 42, |_| None, UnknownCause::NoSource, None, 12);
+    let outcome = table.open(
+        key(1),
+        42,
+        |_| None,
+        UnknownCause::NoSource,
+        None,
+        moment(12),
+    );
 
     assert!(outcome.superseded.is_none());
     assert!(!outcome.inserted);
     let row = table.get(&key(1)).expect("flow survives");
-    assert_eq!(row.meta.open_ts, 10);
+    assert_eq!(row.meta.opened, moment(10));
     assert_eq!(
         row.meta.cookie,
         Some(cookie(7)),
@@ -95,7 +102,14 @@ fn absent_cookie_never_supersedes_a_flow() {
 #[test]
 fn absent_stored_cookie_is_adopted_and_reported_once() {
     let mut table = FlowTable::new(4);
-    table.open(key(1), 42, |_| None, UnknownCause::NoSource, None, 10);
+    table.open(
+        key(1),
+        42,
+        |_| None,
+        UnknownCause::NoSource,
+        None,
+        moment(10),
+    );
 
     let outcome = table.open(
         key(1),
@@ -103,7 +117,7 @@ fn absent_stored_cookie_is_adopted_and_reported_once() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(9)),
-        11,
+        moment(11),
     );
     assert!(
         outcome.cookie_learned,
@@ -122,7 +136,7 @@ fn absent_stored_cookie_is_adopted_and_reported_once() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(9)),
-        12,
+        moment(12),
     );
     assert!(
         !outcome.cookie_learned,
@@ -143,7 +157,7 @@ fn learning_a_cookie_never_creates_an_untracked_flow() {
                 |_| None,
                 UnknownCause::NoSource,
                 Some(cookie(5)),
-                10
+                moment(10)
             )
             .is_none()
     );
@@ -153,8 +167,15 @@ fn learning_a_cookie_never_creates_an_untracked_flow() {
 #[test]
 fn learning_a_cookie_enriches_a_tracked_flow_without_reopening_it() {
     let mut table = FlowTable::new(4);
-    table.open(key(1), 42, |_| None, UnknownCause::NoSource, None, 10);
-    table.add_bytes(key(1), 11);
+    table.open(
+        key(1),
+        42,
+        |_| None,
+        UnknownCause::NoSource,
+        None,
+        moment(10),
+    );
+    table.add_bytes(key(1), moment(11));
 
     let outcome = table
         .learn_cookie(
@@ -163,14 +184,18 @@ fn learning_a_cookie_enriches_a_tracked_flow_without_reopening_it() {
             |_| None,
             UnknownCause::NoSource,
             Some(cookie(5)),
-            12,
+            moment(12),
         )
         .expect("tracked");
     assert!(outcome.cookie_learned);
     assert!(!outcome.inserted);
     let row = table.get(&key(1)).expect("flow");
     assert_eq!(row.meta.cookie, Some(cookie(5)));
-    assert_eq!(row.meta.open_ts, 10, "enrichment must not reopen the flow");
+    assert_eq!(
+        row.meta.opened,
+        moment(10),
+        "enrichment must not reopen the flow"
+    );
     assert_eq!(
         row.meta.owner.pid(),
         Some(42),
@@ -187,9 +212,9 @@ fn learning_a_contradicting_cookie_still_splits_a_tracked_flow() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(5)),
-        10,
+        moment(10),
     );
-    table.add_bytes(key(1), 11);
+    table.add_bytes(key(1), moment(11));
 
     let outcome = table
         .learn_cookie(
@@ -198,17 +223,17 @@ fn learning_a_contradicting_cookie_still_splits_a_tracked_flow() {
             |_| None,
             UnknownCause::NoSource,
             Some(cookie(6)),
-            12,
+            moment(12),
         )
         .expect("tracked");
     let superseded = outcome
         .superseded
         .expect("recycled tuple closes the old row");
     assert_eq!(superseded.meta.cookie, Some(cookie(5)));
-    assert_eq!(superseded.meta.open_ts, 10);
+    assert_eq!(superseded.meta.opened, moment(10));
     let replacement = table.get(&key(1)).expect("replacement");
     assert_eq!(replacement.meta.cookie, Some(cookie(6)));
-    assert_eq!(replacement.meta.open_ts, 12);
+    assert_eq!(replacement.meta.opened, moment(12));
 }
 
 #[test]
@@ -220,14 +245,21 @@ fn cookie_from_a_differing_source_neither_splits_nor_displaces() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(7)),
-        10,
+        moment(10),
     );
 
     let foreign = Some(SocketCookie {
         value: 999,
         source: CookieSource::Synthetic,
     });
-    let outcome = table.open(key(1), 42, |_| None, UnknownCause::NoSource, foreign, 11);
+    let outcome = table.open(
+        key(1),
+        42,
+        |_| None,
+        UnknownCause::NoSource,
+        foreign,
+        moment(11),
+    );
 
     assert!(
         outcome.superseded.is_none(),
@@ -257,22 +289,22 @@ fn kernel_cookie_upgrades_provisional_linux_inode_in_place() {
         |_| None,
         UnknownCause::NoSource,
         Some(inode),
-        10,
+        moment(10),
     );
-    table.add_bytes(key(1), 11);
+    table.add_bytes(key(1), moment(11));
     let outcome = table.open(
         key(1),
         42,
         |_| None,
         UnknownCause::NoSource,
         Some(kernel),
-        12,
+        moment(12),
     );
     assert!(outcome.cookie_learned);
     assert!(outcome.superseded.is_none());
     let flow = table.get(&key(1)).expect("flow");
     assert_eq!(flow.meta.cookie, Some(kernel));
-    assert_eq!(flow.meta.open_ts, 10);
+    assert_eq!(flow.meta.opened, moment(10));
 }
 
 /// Every backend gives an event the key of the end it happened at, so an event on the reverse
@@ -300,15 +332,17 @@ fn an_event_on_the_reverse_of_a_flow_never_touches_the_flow() {
     for this in [key(59_314), loopback, to_group] {
         for stored in [None, Some(inode), Some(cookie(1))] {
             let mut table = FlowTable::new(4);
-            table.open(this, 42, |_| None, none, stored, 10);
+            table.open(this, 42, |_| None, none, stored, moment(10));
             let other = this.reverse();
-            let learned = table.learn_cookie(other, 43, |_| None, none, Some(cookie(2)), 11);
+            let learned =
+                table.learn_cookie(other, 43, |_| None, none, Some(cookie(2)), moment(11));
             assert!(learned.is_none());
             assert!(!table.adopt_pid_if_present(other, 43, None));
-            assert_eq!(table.open_ts(&other), None);
+            assert_eq!(table.opened(&other), None);
             assert!(!table.finish(&other));
             assert!(table.close(&other).is_none());
-            let outcome = table.add_attributed_bytes_ref(other, 43, |_| None, none, 12, None);
+            let outcome =
+                table.add_attributed_bytes_ref(other, 43, |_| None, none, moment(12), None);
             assert_eq!((outcome.key, outcome.inserted), (other, true));
             table.name_by_start_key(other, 43, 7, &ProcessTable::new(1));
             assert_eq!((table.start_key(&other), table.start_key(&this)), (7, 0));
@@ -331,15 +365,15 @@ fn a_contradicting_byte_cookie_splits_the_flow() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(1)),
-        10,
+        moment(10),
     );
-    table.add_bytes(key(1), 11);
+    table.add_bytes(key(1), moment(11));
     let outcome = table.add_attributed_bytes_ref(
         key(1),
         43,
         |_| None,
         UnknownCause::NoSource,
-        12,
+        moment(12),
         Some(cookie(2)),
     );
     let old = outcome.superseded.as_ref().expect("old");
@@ -348,5 +382,5 @@ fn a_contradicting_byte_cookie_splits_the_flow() {
     let new = table.get(&key(1)).expect("new");
     assert_eq!(new.meta.cookie, Some(cookie(2)));
     assert_eq!(new.meta.owner.pid(), Some(43));
-    assert_eq!(new.meta.open_ts, 12);
+    assert_eq!(new.meta.opened, moment(12));
 }

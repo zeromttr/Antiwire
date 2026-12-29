@@ -26,6 +26,7 @@ use netmetrics::{
     HoldCounts, HoldJournal, HoldReason, HoldRelease, Owner, ProcessInfo, Protocol, UnknownCause,
     attribution_stats, hold_counts, start_hold_journal, take_hold_journal,
 };
+use netmetrics_core::test_support::moment;
 use netmetrics_core::{normalize_dns_name, unix_now_ms};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet};
@@ -444,7 +445,7 @@ impl<'a> Index<'a> {
                 ),
                 other => format!("{other:?}"),
             };
-            format!("{mark}{event} {owner} open {}", meta.open_ts)
+            format!("{mark}{event} {owner} open {}", meta.opened.unix_ms)
         };
         let owners: Vec<_> = slice(self.owners.get(&key)).iter().map(owner).collect();
         let (low, high) = (
@@ -511,7 +512,7 @@ fn claims(uses: &[(u32, u64, u64)], pid: u32, first: u64, last: u64, meta: &Flow
             high = high.min(last.midpoint(other_first));
         }
     }
-    (low..=high).contains(&meta.open_ts)
+    (low..=high).contains(&meta.opened.unix_ms)
 }
 
 /// A helper: reports ready, waits for its input to close, acts, prints its truth lines, and
@@ -1267,7 +1268,7 @@ fn owner(pid: u32, executable: &str, name: &str, start_ts: u64) -> FlowMeta {
     });
     FlowMeta {
         owner,
-        open_ts: 1_000_150,
+        opened: moment(1_000_150),
         cookie: None,
     }
 }
@@ -1284,8 +1285,8 @@ fn scorer_scores_flow_owners() {
         let events: Vec<_> = owners.iter().map(opened).collect();
         Index::new(&events, &truths).score(&truth)
     };
-    let at = |meta: &FlowMeta, open_ts| FlowMeta {
-        open_ts,
+    let at = |meta: &FlowMeta, opened| FlowMeta {
+        opened: moment(opened),
         ..meta.clone()
     };
     let path = truth.path.as_str();
@@ -1478,7 +1479,7 @@ fn scorer_scores_dns_questions_through_the_index() {
             name,
             caller,
             correlation: DnsCorrelationId::default(),
-            timestamp: 0,
+            timestamp: moment(0),
             requester,
         })
     };
@@ -1489,7 +1490,7 @@ fn scorer_scores_dns_questions_through_the_index() {
         query: name.to_owned(),
         answers: Vec::new(),
         ttl_ms: 0,
-        observed_at: 0,
+        observed_at: moment(0),
     };
     let score = |events: &[FlowEvent]| Index::new(events, &truths).score(&truths[0]);
     assert_eq!(score(&[]), Score::Unknown);

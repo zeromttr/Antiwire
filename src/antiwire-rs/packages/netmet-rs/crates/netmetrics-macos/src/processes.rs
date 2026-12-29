@@ -5,9 +5,10 @@
 //! the kernel then says when the process execs or exits.
 
 use netmetrics_core::expiring_map::ExpiringMap;
-use netmetrics_core::{ProcessIdentity, ProcessInfo};
+use netmetrics_core::{ProcessIdentity, ProcessInfo, Timestamp};
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// How long a process found already gone is left alone. More of its packets are usually
 /// still in the capture buffer, and each would otherwise cost a lookup and repeat the
@@ -77,11 +78,12 @@ struct Known {
 #[derive(Debug)]
 pub(crate) struct Processes<S> {
     source: S,
-    /// Each process, ordered by when it started, so the one that started first makes room.
+    /// Each process, ordered by when it started, so the one that started first makes room, and
+    /// of those that started together the one with the lesser PID.
     known: ExpiringMap<u32, Known, u64>,
     /// Processes found already gone: by PID, the name their packets carried and when to
     /// look again. A packet under another name is from a later process with the PID.
-    gone: HashMap<u32, (String, u64)>,
+    gone: HashMap<u32, (String, Instant)>,
     capacity: usize,
 }
 
@@ -104,7 +106,7 @@ impl<S: ProcessSource> Processes<S> {
     /// Whether a packet `pid` sent under the name `command` at `timestamp` says nothing
     /// new about the process, so [`Self::saw`] would report nothing. It costs one map
     /// lookup.
-    pub(crate) fn knows(&self, pid: u32, command: &str, timestamp: u64) -> bool {
+    pub(crate) fn knows(&self, pid: u32, command: &str, timestamp: Timestamp) -> bool {
         pid == 0
             || command.is_empty()
             || self
@@ -114,12 +116,12 @@ impl<S: ProcessSource> Processes<S> {
             || self
                 .gone
                 .get(&pid)
-                .is_some_and(|(name, retry_at)| name == command && timestamp < *retry_at)
+                .is_some_and(|(name, retry_at)| name == command && timestamp.at < *retry_at)
     }
 
     /// Reports the process a packet named, the first time it is seen and when its name
     /// changes.
-    pub(crate) fn saw(&mut self, pid: u32, command: &str, timestamp: u64, sink: &EventSink) {
+    pub(crate) fn saw(&mut self, pid: u32, command: &str, timestamp: Timestamp, sink: &EventSink) {
         if self.knows(pid, command, timestamp) {
             return;
         }
@@ -133,7 +135,7 @@ impl<S: ProcessSource> Processes<S> {
     /// Reports a process the socket table lists holding a connection, the first time it is
     /// seen and after an exec, under the name the kernel gives it: while capture is down no
     /// packet names it. One gone by now is left to its packets, if capture saw any.
-    pub(crate) fn saw_listed(&mut self, pid: u32, timestamp: u64, sink: &EventSink) {
+    pub(crate) fn saw_listed(&mut self, pid: u32, timestamp: Timestamp, sink: &EventSink) {
         if pid == 0 || self.known.get(&pid).is_some_and(|known| !known.stale_name) {
             return;
         }
@@ -152,7 +154,7 @@ impl<S: ProcessSource> Processes<S> {
         pid: u32,
         command: &str,
         description: ProcessDescription,
-        timestamp: u64,
+        timestamp: Timestamp,
         sink: &EventSink,
     ) {
         self.gone.remove(&pid);
@@ -171,7 +173,7 @@ impl<S: ProcessSource> Processes<S> {
             Some(known) => {
                 sink.emit(BackendEvent::ProcessStopped {
                     pid,
-                    timestamp,
+                    stopped: timestamp,
                     identity: Some(known.identity),
                 });
                 None
@@ -186,15 +188,18 @@ impl<S: ProcessSource> Processes<S> {
                 self.source.watch(pid)
             }
         };
-        let started = sink.emit(BackendEvent::ProcessStarted(ProcessInfo {
-            pid,
-            identity: identity.clone(),
-        }));
+        let started = sink.emit(BackendEvent::ProcessStarted {
+            process: ProcessInfo {
+                pid,
+                identity: identity.clone(),
+            },
+            seen: timestamp,
+        });
         if watch == Watch::Gone {
             // It exited between being described and being watched.
             sink.emit(BackendEvent::ProcessStopped {
                 pid,
-                timestamp,
+                stopped: timestamp,
                 identity: Some(identity),
             });
             return;
@@ -219,7 +224,7 @@ impl<S: ProcessSource> Processes<S> {
 
     /// A packet named a process that no longer exists. Its name is all that is left, and
     /// is still reported, so its flows are not left without a process.
-    fn saw_gone(&mut self, pid: u32, command: &str, timestamp: u64, sink: &EventSink) {
+    fn saw_gone(&mut self, pid: u32, command: &str, timestamp: Timestamp, sink: &EventSink) {
         let identity = if let Some(known) = self.known.remove(&pid) {
             known.identity
         } else {
@@ -230,15 +235,18 @@ impl<S: ProcessSource> Processes<S> {
                 replaced: false,
                 start_key: 0,
             };
-            sink.emit(BackendEvent::ProcessStarted(ProcessInfo {
-                pid,
-                identity: identity.clone(),
-            }));
+            sink.emit(BackendEvent::ProcessStarted {
+                process: ProcessInfo {
+                    pid,
+                    identity: identity.clone(),
+                },
+                seen: timestamp,
+            });
             identity
         };
         sink.emit(BackendEvent::ProcessStopped {
             pid,
-            timestamp,
+            stopped: timestamp,
             identity: Some(identity),
         });
         if self.gone.len() >= MAX_GONE {
@@ -246,18 +254,19 @@ impl<S: ProcessSource> Processes<S> {
         }
         self.gone.insert(
             pid,
-            (command.to_owned(), timestamp.saturating_add(GONE_RETRY_MS)),
+            (
+                command.to_owned(),
+                timestamp.at + Duration::from_millis(GONE_RETRY_MS),
+            ),
         );
     }
 
     /// Reports the oldest process as stopped when there is no room for another.
-    fn make_room(&mut self, timestamp: u64, sink: &EventSink) {
+    fn make_room(&mut self, timestamp: Timestamp, sink: &EventSink) {
         if self.known.len() < self.capacity {
             return;
         }
-        // Every start time is due by the end of the clock, so this takes the earliest, and
-        // of those the lesser PID.
-        let Some((evicted, known)) = self.known.pop_expired(u64::MAX).next() else {
+        let Some((evicted, known)) = self.known.pop_soonest() else {
             return;
         };
         if known.watched {
@@ -265,13 +274,13 @@ impl<S: ProcessSource> Processes<S> {
         }
         sink.emit(BackendEvent::ProcessStopped {
             pid: evicted,
-            timestamp,
+            stopped: timestamp,
             identity: Some(known.identity),
         });
     }
 
     /// Applies the execs and exits the kernel has reported.
-    pub(crate) fn apply_changes(&mut self, timestamp: u64, sink: &EventSink) {
+    pub(crate) fn apply_changes(&mut self, timestamp: Timestamp, sink: &EventSink) {
         for (pid, change) in self.source.take_changes() {
             let Some(known) = self.known.get_mut(&pid) else {
                 continue;
@@ -291,7 +300,7 @@ impl<S: ProcessSource> Processes<S> {
                     }
                     let stopped = sink.emit(BackendEvent::ProcessStopped {
                         pid,
-                        timestamp,
+                        stopped: timestamp,
                         identity: Some(known.identity.clone()),
                     });
                     if stopped {
@@ -309,7 +318,7 @@ impl<S: ProcessSource> Processes<S> {
     /// Reports the processes the kernel is not watching that are gone, or whose PID now
     /// names another: those it could not watch, and those whose exit was reported when the
     /// queue had no room for their stop. With every process watched this looks at nothing.
-    pub(crate) fn sweep(&mut self, timestamp: u64, sink: &EventSink) {
+    pub(crate) fn sweep(&mut self, timestamp: Timestamp, sink: &EventSink) {
         let source = &self.source;
         self.known.retain(|pid, known, _| {
             let stale = !known.watched
@@ -320,7 +329,7 @@ impl<S: ProcessSource> Processes<S> {
             !stale
                 || !sink.emit(BackendEvent::ProcessStopped {
                     pid: *pid,
-                    timestamp,
+                    stopped: timestamp,
                     identity: Some(known.identity.clone()),
                 })
         });
@@ -393,6 +402,7 @@ pub(crate) mod fake {
 mod tests {
     use super::fake::FakeSource;
     use super::*;
+    use netmetrics_core::test_support::moment;
     use std::sync::mpsc::Receiver;
 
     /// Each event as `(started, pid, name, executable, start time)`.
@@ -400,7 +410,7 @@ mod tests {
         events
             .try_iter()
             .filter_map(|event| match event {
-                BackendEvent::ProcessStarted(process) => Some((
+                BackendEvent::ProcessStarted { process, .. } => Some((
                     true,
                     process.pid,
                     process.identity.name,
@@ -439,15 +449,15 @@ mod tests {
         let mut source = FakeSource::default();
         source.run(7, 500, "/usr/bin/curl");
         let mut processes = Processes::new(source, 8);
-        processes.saw(7, "curl", 1_000, &sink);
-        processes.saw(7, "curl", 1_001, &sink);
+        processes.saw(7, "curl", moment(1_000), &sink);
+        processes.saw(7, "curl", moment(1_001), &sink);
         assert_eq!(
             summary(&events),
             [row(true, 7, "curl", "/usr/bin/curl", 500)]
         );
 
         processes.source.exit(7);
-        processes.apply_changes(1_002, &sink);
+        processes.apply_changes(moment(1_002), &sink);
         assert_eq!(
             summary(&events),
             [row(false, 7, "curl", "/usr/bin/curl", 500)]
@@ -460,17 +470,17 @@ mod tests {
     fn a_process_already_gone_is_reported_by_the_name_its_packet_carried() {
         let (sink, events) = EventSink::channel(32);
         let mut processes = Processes::new(FakeSource::default(), 8);
-        processes.saw(7, "curl", 1_000, &sink);
+        processes.saw(7, "curl", moment(1_000), &sink);
         assert_eq!(
             summary(&events),
             [row(true, 7, "curl", "", 0), row(false, 7, "curl", "", 0)]
         );
         // The rest of its packets say nothing new.
-        processes.saw(7, "curl", 1_001, &sink);
+        processes.saw(7, "curl", moment(1_001), &sink);
         assert!(summary(&events).is_empty());
         // A later process with the same PID is looked up once the pause is over.
         processes.source.run(7, 2_000, "/usr/bin/dig");
-        processes.saw(7, "dig", 1_000 + GONE_RETRY_MS, &sink);
+        processes.saw(7, "dig", moment(1_000 + GONE_RETRY_MS), &sink);
         assert_eq!(
             summary(&events),
             [row(true, 7, "dig", "/usr/bin/dig", 2_000)]
@@ -483,11 +493,11 @@ mod tests {
     fn a_reused_pid_under_another_name_is_not_taken_for_the_gone_process() {
         let (sink, events) = EventSink::channel(32);
         let mut processes = Processes::new(FakeSource::default(), 8);
-        processes.saw(7, "curl", 1_000, &sink);
+        processes.saw(7, "curl", moment(1_000), &sink);
         let _ = summary(&events);
 
         processes.source.run(7, 1_100, "/usr/bin/dig");
-        processes.saw(7, "dig", 1_001, &sink);
+        processes.saw(7, "dig", moment(1_001), &sink);
         assert_eq!(
             summary(&events),
             [row(true, 7, "dig", "/usr/bin/dig", 1_100)]
@@ -521,7 +531,7 @@ mod tests {
         let mut source = FakeSource::default();
         source.run(7, 500, "/usr/bin/curl");
         let mut processes = Processes::new(Vanishing(source), 8);
-        processes.saw(7, "curl", 1_000, &sink);
+        processes.saw(7, "curl", moment(1_000), &sink);
         assert_eq!(
             summary(&events),
             [
@@ -538,9 +548,9 @@ mod tests {
         let mut source = FakeSource::default();
         source.run(7, 500, "/bin/sh");
         let mut processes = Processes::new(source, 8);
-        processes.saw(7, "sh", 1_000, &sink);
+        processes.saw(7, "sh", moment(1_000), &sink);
         processes.source.run(7, 500, "/usr/bin/curl");
-        processes.saw(7, "curl", 1_001, &sink);
+        processes.saw(7, "curl", moment(1_001), &sink);
         assert_eq!(
             summary(&events),
             [
@@ -552,11 +562,11 @@ mod tests {
 
         // A new program under the same name is noticed through the kernel's report.
         processes.source.run(7, 500, "/opt/curl");
-        processes.saw(7, "curl", 1_002, &sink);
+        processes.saw(7, "curl", moment(1_002), &sink);
         assert!(summary(&events).is_empty());
         processes.source.changes.push((7, ProcessChange::Replaced));
-        processes.apply_changes(1_003, &sink);
-        processes.saw(7, "curl", 1_004, &sink);
+        processes.apply_changes(moment(1_003), &sink);
+        processes.saw(7, "curl", moment(1_004), &sink);
         assert_eq!(summary(&events), [row(true, 7, "curl", "/opt/curl", 500)]);
     }
 
@@ -566,11 +576,11 @@ mod tests {
         let mut source = FakeSource::default();
         source.run(7, 500, "/usr/bin/curl");
         let mut processes = Processes::new(source, 8);
-        processes.saw(7, "curl", 1_000, &sink);
+        processes.saw(7, "curl", moment(1_000), &sink);
         // The first process exits and its PID is reused before the exit is applied.
         processes.source.exit(7);
         processes.source.run(7, 900, "/usr/bin/dig");
-        processes.saw(7, "dig", 1_001, &sink);
+        processes.saw(7, "dig", moment(1_001), &sink);
         assert_eq!(
             summary(&events),
             [
@@ -579,7 +589,7 @@ mod tests {
                 row(true, 7, "dig", "/usr/bin/dig", 900)
             ]
         );
-        processes.apply_changes(1_002, &sink);
+        processes.apply_changes(moment(1_002), &sink);
         assert!(
             summary(&events).is_empty(),
             "the earlier process's exit does not stop the later one"
@@ -594,8 +604,8 @@ mod tests {
         source.run(1, 100, "/bin/a");
         source.run(2, 200, "/bin/b");
         let mut processes = Processes::new(source, 1);
-        processes.saw(1, "a", 1_000, &sink);
-        processes.saw(2, "b", 1_001, &sink);
+        processes.saw(1, "a", moment(1_000), &sink);
+        processes.saw(2, "b", moment(1_001), &sink);
         assert_eq!(
             summary(&events),
             [
@@ -618,11 +628,11 @@ mod tests {
         }
         let mut processes = Processes::new(source, 3);
         for pid in [5, 9, 4] {
-            processes.saw(pid, "p", 1_000, &sink);
+            processes.saw(pid, "p", moment(1_000), &sink);
         }
         let _ = summary(&events);
 
-        processes.saw(6, "p", 1_001, &sink);
+        processes.saw(6, "p", moment(1_001), &sink);
         assert_eq!(
             summary(&events),
             [
@@ -630,7 +640,7 @@ mod tests {
                 row(true, 6, "p", "/bin/p", 400)
             ]
         );
-        processes.saw(4, "p", 1_002, &sink);
+        processes.saw(4, "p", moment(1_002), &sink);
         assert_eq!(
             summary(&events),
             [
@@ -649,11 +659,11 @@ mod tests {
         let mut source = FakeSource::default();
         source.run(7, 500, "/usr/bin/curl");
         let mut processes = Processes::new(source, 8);
-        processes.saw(7, "curl", 1_000, &sink);
+        processes.saw(7, "curl", moment(1_000), &sink);
         let _ = summary(&events);
         // Gone, but the kernel has not said so yet: its report is what stops it.
         processes.source.running.clear();
-        processes.sweep(1_001, &sink);
+        processes.sweep(moment(1_001), &sink);
         assert!(summary(&events).is_empty());
     }
 
@@ -667,13 +677,13 @@ mod tests {
         source.run(7, 500, "/usr/bin/curl");
         source.run(8, 600, "/usr/bin/dig");
         let mut processes = Processes::new(source, 8);
-        processes.saw(7, "curl", 1_000, &sink);
-        processes.saw(8, "dig", 1_000, &sink);
+        processes.saw(7, "curl", moment(1_000), &sink);
+        processes.saw(8, "dig", moment(1_000), &sink);
         let _ = summary(&events);
-        processes.sweep(1_001, &sink);
+        processes.sweep(moment(1_001), &sink);
         assert!(summary(&events).is_empty(), "both are still running");
         processes.source.exit(7);
-        processes.sweep(1_002, &sink);
+        processes.sweep(moment(1_002), &sink);
         assert_eq!(
             summary(&events),
             [row(false, 7, "curl", "/usr/bin/curl", 500)]
@@ -696,12 +706,12 @@ mod tests {
         source.run(7, 500, "/usr/bin/curl");
         let mut processes = Processes::new(source, 8);
         fill(&sink);
-        processes.saw(7, "curl", 1_000, &sink);
+        processes.saw(7, "curl", moment(1_000), &sink);
         assert!(processes.known.is_empty());
         assert!(processes.source().watched.is_empty());
         let _ = summary(&events);
 
-        processes.saw(7, "curl", 1_001, &sink);
+        processes.saw(7, "curl", moment(1_001), &sink);
         assert_eq!(
             summary(&events),
             [row(true, 7, "curl", "/usr/bin/curl", 500)]
@@ -717,15 +727,15 @@ mod tests {
         let mut source = FakeSource::default();
         source.run(7, 500, "/usr/bin/curl");
         let mut processes = Processes::new(source, 8);
-        processes.saw(7, "curl", 1_000, &sink);
+        processes.saw(7, "curl", moment(1_000), &sink);
         let _ = summary(&events);
         processes.source.exit(7);
         fill(&sink);
-        processes.apply_changes(1_001, &sink);
+        processes.apply_changes(moment(1_001), &sink);
         assert!(summary(&events).is_empty(), "the queue had no room");
         assert_eq!(processes.known.len(), 1);
 
-        processes.sweep(1_002, &sink);
+        processes.sweep(moment(1_002), &sink);
         assert_eq!(
             summary(&events),
             [row(false, 7, "curl", "/usr/bin/curl", 500)]
@@ -741,11 +751,11 @@ mod tests {
         let mut source = FakeSource::default();
         source.run(7, 500, "/usr/bin/curl");
         let mut processes = Processes::new(source, 8);
-        processes.saw_listed(7, 1_000, &sink);
-        processes.saw_listed(7, 1_001, &sink);
-        processes.saw(7, "curl", 1_002, &sink);
-        processes.saw_listed(8, 1_003, &sink);
-        processes.saw_listed(0, 1_003, &sink);
+        processes.saw_listed(7, moment(1_000), &sink);
+        processes.saw_listed(7, moment(1_001), &sink);
+        processes.saw(7, "curl", moment(1_002), &sink);
+        processes.saw_listed(8, moment(1_003), &sink);
+        processes.saw_listed(0, moment(1_003), &sink);
         assert_eq!(
             summary(&events),
             [row(true, 7, "curl", "/usr/bin/curl", 500)]

@@ -27,7 +27,7 @@ fn metadata(pid: u32, path: &str, name: &str, start_ts: u64) -> FlowMeta {
                 start_key: 0,
             }),
         ),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     }
 }

@@ -4,10 +4,11 @@
 use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{FlowKey, SocketCookie, UnknownCause};
 use netmetrics_sys::{BackendEvent, EventSink, MAX_FLOWS};
+use std::time::Duration;
 
-/// How long an owner is remembered after it was reported, in milliseconds. One forgotten is
-/// reported again by its socket's next owner record, which does no harm.
-const KEPT_MS: u64 = 600_000;
+/// How long an owner is remembered after it was reported. One forgotten is reported again by
+/// its socket's next owner record, which does no harm.
+const KEPT: Duration = Duration::from_secs(600);
 
 /// An owner as the collector was told it: the process, why there is none, and the socket.
 type Owner = (u32, Option<UnknownCause>, Option<SocketCookie>);
@@ -20,7 +21,7 @@ type Owner = (u32, Option<UnknownCause>, Option<SocketCookie>);
 /// queue that opens, closes and process reports need.
 #[derive(Debug)]
 pub(super) struct ReportedOwners {
-    owners: ExpiringMap<FlowKey, Owner, u64>,
+    owners: ExpiringMap<FlowKey, Owner>,
 }
 
 impl Default for ReportedOwners {
@@ -50,8 +51,7 @@ impl ReportedOwners {
                     return;
                 }
                 if sink.emit(event) {
-                    self.owners
-                        .insert(key, owner, timestamp.saturating_add(KEPT_MS));
+                    self.owners.insert(key, owner, timestamp.at + KEPT);
                 }
             }
             BackendEvent::Opened { key, .. } | BackendEvent::Closed { key, .. } => {
@@ -69,6 +69,7 @@ impl ReportedOwners {
 mod tests {
     use super::*;
     use netmetrics_core::Protocol;
+    use netmetrics_core::test_support::moment;
     use std::net::Ipv4Addr;
     use std::sync::mpsc::Receiver;
 
@@ -91,7 +92,7 @@ mod tests {
             pid,
             unknown: None,
             cookie: None,
-            timestamp: 5,
+            timestamp: moment(5),
         }
     }
 
@@ -101,7 +102,7 @@ mod tests {
             pid: PID,
             unknown: None,
             cookie: None,
-            timestamp: 5,
+            timestamp: moment(5),
             start_key: 0,
         }
     }

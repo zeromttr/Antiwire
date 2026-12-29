@@ -47,8 +47,7 @@ pub struct AttributionStats {
     /// only).
     pub udp_unowned_unlisted: u64,
     /// Owner records dropped because their time could not be placed on the lookup clock
-    /// (Linux and macOS; on Windows, TCPIP's UDP binds and closes, and the kernel events
-    /// whose owners are looked up among them).
+    /// (Linux and macOS).
     pub clock_drops: u64,
     /// Scans of every process's open files for the owner of a DNS socket (Linux only).
     pub procfs_fd_scans: u64,

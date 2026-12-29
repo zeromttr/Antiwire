@@ -1,16 +1,17 @@
 //! Kernel network event decoding, owner attribution, and diagnostic counters.
 
+use super::session_clock::{EventTime, SessionClock};
 use super::tcpip_trace::TcpipOwners;
-use crate::filetime::{event_unix_ms, on_system_clock};
+use crate::filetime::steady_filetime;
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
 use arc_swap::ArcSwap;
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
 use ferrisetw::schema_locator::SchemaLocator;
 use netmetrics_core::{
-    ATTRIBUTION, AttributionCounters, ByteDelta, ClockLag, ClockLagGauge, FlowKey, LocalEndpoint,
-    PROCESS_CLOCK_SKEW_MS, Protocol, UnknownCause, WINDOWS_SYSTEM_PID as SYSTEM_PID,
-    expiring_map::ExpiringMap,
+    ATTRIBUTION, AttributionCounters, ByteDelta, ClockLagGauge, FlowKey, LocalEndpoint,
+    PROCESS_CLOCK_SKEW, Protocol, UnknownCause, WINDOWS_SYSTEM_PID as SYSTEM_PID,
+    expiring_map::ExpiringMap, time_between,
 };
 use netmetrics_sys::BackendEvent;
 use std::collections::HashMap;
@@ -169,11 +170,11 @@ impl ConnIdCache {
     }
 }
 
-/// How far apart two byte events of one flow can be, by their own times in milliseconds, for
-/// the later to take the owner looked up for the earlier. A busy flow logs an event for each
-/// of thousands of datagrams a millisecond, and a lookup takes several times as long as
-/// reading the event.
-pub(super) const OWNER_REUSE_MS: u64 = 10;
+/// How far apart two byte events of one flow can be, by when each happened, for the later
+/// to take the owner looked up for the earlier. A busy flow logs an event for each of
+/// thousands of datagrams a millisecond, and a lookup takes several times as long as reading
+/// the event.
+pub(super) const OWNER_REUSE: Duration = Duration::from_millis(10);
 
 /// Bound on the flows whose owner is kept that way, per transport. One more forgets them all.
 pub(super) const RECENT_OWNERS: usize = 1_024;
@@ -189,43 +190,32 @@ pub(super) struct EventOwner {
 }
 
 /// The owners last looked up for the byte events of one transport's flows, each with the
-/// time of its event (Unix epoch milliseconds), by flow and the PID the events carry.
+/// time of its event, by flow and the PID the events carry.
 #[derive(Debug, Default)]
 pub(super) struct RecentOwners {
-    owners: HashMap<(FlowKey, u32), (EventOwner, u64)>,
+    owners: HashMap<(FlowKey, u32), (EventOwner, Instant)>,
 }
 
 impl RecentOwners {
-    /// The owner kept for an event at `timestamp` of the flow `key` that carries
-    /// `payload_pid`, unless it was looked up for one more than [`OWNER_REUSE_MS`] away.
-    pub(super) fn find(
-        &self,
-        key: &FlowKey,
-        payload_pid: u32,
-        timestamp: u64,
-    ) -> Option<EventOwner> {
+    /// The owner kept for an event at `at` of the flow `key` that carries
+    /// `payload_pid`, unless it was looked up for one more than [`OWNER_REUSE`] away.
+    pub(super) fn find(&self, key: &FlowKey, payload_pid: u32, at: Instant) -> Option<EventOwner> {
         self.owners
             .get(&(*key, payload_pid))
-            .filter(|(_, looked_up)| timestamp.abs_diff(*looked_up) <= OWNER_REUSE_MS)
+            .filter(|(_, looked_up)| time_between(at, *looked_up) <= OWNER_REUSE)
             .map(|(owner, _)| *owner)
     }
 
-    /// Keeps `owner`, looked up for an event at `timestamp`, when it is a user process: any
+    /// Keeps `owner`, looked up for an event at `at`, when it is a user process: any
     /// other gives way to a user process as soon as a source names one (#27).
-    pub(super) fn keep(
-        &mut self,
-        key: FlowKey,
-        payload_pid: u32,
-        owner: EventOwner,
-        timestamp: u64,
-    ) {
+    pub(super) fn keep(&mut self, key: FlowKey, payload_pid: u32, owner: EventOwner, at: Instant) {
         if owner.attribution.pid == 0 || owner.attribution.pid == SYSTEM_PID {
             return;
         }
         if self.owners.len() >= RECENT_OWNERS && !self.owners.contains_key(&(key, payload_pid)) {
             self.forget();
         }
-        self.owners.insert((key, payload_pid), (owner, timestamp));
+        self.owners.insert((key, payload_pid), (owner, at));
     }
 
     /// Forgets every owner, as a TCP connection's open or close may change its flow's.
@@ -252,9 +242,9 @@ fn parse_connid(parser: &Parser<'_, '_>) -> Option<u64> {
 pub(super) struct PreferredOwner {
     /// The owner's PID, and its socket's cookie when that is known.
     pub(super) owner: Option<(u32, Option<netmetrics_core::SocketCookie>)>,
-    /// The PID, start key (TCPIP's, or zero) and log time (Unix epoch milliseconds, or zero)
-    /// of the record found for the flow, if any.
-    pub(super) recorded: Option<(u32, u64, u64)>,
+    /// The PID, start key (TCPIP's, or zero) and log time of the record found for the flow,
+    /// if any.
+    pub(super) recorded: Option<(u32, u64, Instant)>,
 }
 
 /// The owner of the flow `key` for an event that carried `payload_pid`, given `snapshot`,
@@ -321,15 +311,13 @@ pub(super) fn unknown_cause(shared: bool, tcpip_verified: bool) -> Option<Unknow
 }
 
 impl PreferredOwner {
-    /// The start key recorded for `pid`'s process, for a flow event at `timestamp` (Unix
-    /// epoch milliseconds), or zero when the record found is another PID's, has none, or
-    /// was logged before the event by more than the clocks can disagree: then it is an
-    /// earlier socket's on the same addresses, perhaps of the PID's previous process.
-    pub(super) fn start_key_of(&self, pid: u32, timestamp: u64) -> u64 {
+    /// The start key recorded for `pid`'s process, for a flow event at `at`, or zero when the
+    /// record found is another PID's, has none, or was logged before the event by more than
+    /// the clocks can disagree: then it is an earlier socket's on the same addresses, perhaps
+    /// of the PID's previous process.
+    pub(super) fn start_key_of(&self, pid: u32, at: Instant) -> u64 {
         self.recorded
-            .filter(|&(owner, _, logged_at)| {
-                owner == pid && logged_at.saturating_add(PROCESS_CLOCK_SKEW_MS) >= timestamp
-            })
+            .filter(|&(owner, _, logged_at)| owner == pid && logged_at + PROCESS_CLOCK_SKEW >= at)
             .map_or(0, |(_, key, _)| key)
     }
 }
@@ -353,15 +341,15 @@ pub(super) struct OwnerSources {
 
 impl OwnerSources {
     /// The process (its PID and start key) TCPIP saw bind the UDP socket of `key`'s flow, as
-    /// of an event at `timestamp` (its `FILETIME`), with a PID of zero when sockets of
-    /// several processes shared its local port; none for TCP.
-    fn bound(&self, key: &FlowKey, timestamp: i64) -> Option<(u32, u64)> {
+    /// of an event at `at`, with a PID of zero when sockets of several processes shared its
+    /// local port; none for TCP.
+    fn bound(&self, key: &FlowKey, at: Instant) -> Option<(u32, u64)> {
         let local = LocalEndpoint {
             address: key.local_addr,
             port: key.local_port,
         };
         (key.protocol == Protocol::Udp)
-            .then(|| self.tcpip.udp_owner_at(local, timestamp))
+            .then(|| self.tcpip.udp_owner_at(local, at))
             .flatten()
     }
 
@@ -373,7 +361,7 @@ impl OwnerSources {
     fn why_unowned(
         &self,
         key: &FlowKey,
-        timestamp: i64,
+        at: Instant,
         bound: Option<(u32, u64)>,
     ) -> Option<UnknownCause> {
         let mut shared = bound.is_some();
@@ -382,7 +370,7 @@ impl OwnerSources {
         {
             shared |= owners
                 .load()
-                .is_shared(key.local_addr, key.local_port, timestamp);
+                .is_shared(key.local_addr, key.local_port, steady_filetime(at));
             AttributionCounters::count(if shared {
                 &ATTRIBUTION.udp_unowned_shared_port
             } else {
@@ -392,46 +380,53 @@ impl OwnerSources {
         unknown_cause(shared, self.tcpip.verified())
     }
 
-    /// The owner of the socket of `key`'s flow for an event at `timestamp` (its `FILETIME`)
-    /// that names `payload_pid` (zero for none), with the socket's cookie: the socket
-    /// table's for TCP; for UDP as [`udp_owner`] decides, from `bound`, the process TCPIP saw
-    /// bind it ([`Self::bound`]), and the socket table's, which is the owner when the table
-    /// was read.
+    /// The owner of the socket of `key`'s flow for an event at `at` that names `payload_pid`
+    /// (zero for none), with the socket's cookie: the socket table's for TCP; for UDP as
+    /// [`udp_owner`] decides, from `bound`, the process TCPIP saw bind it
+    /// ([`Self::bound`]), and the socket table's, which is the owner when the table was read.
     fn socket_owner(
         &self,
         key: &FlowKey,
-        timestamp: i64,
+        at: Instant,
         payload_pid: u32,
         bound: Option<(u32, u64)>,
     ) -> Option<(u32, Option<netmetrics_core::SocketCookie>)> {
+        let event_time = steady_filetime(at);
         match key.protocol {
-            Protocol::Tcp => tcp_snapshot_owner(self.tcp.as_deref(), key, timestamp),
+            Protocol::Tcp => tcp_snapshot_owner(self.tcp.as_deref(), key, event_time),
             Protocol::Udp => {
                 let table = self
                     .udp
                     .as_deref()
-                    .and_then(|owners| udp_table_owner(&owners.load(), key, timestamp));
+                    .and_then(|owners| udp_table_owner(&owners.load(), key, event_time));
                 udp_owner(payload_pid, bound, table)
             }
         }
     }
 }
 
-/// Decodes a kernel network event, or gives none for one this backend does not read. When
-/// `ignore_loopback`, an event of a flow that stays on this host gives none either, once
-/// its addresses and time are read: the kernel logs every send and receive, the collector
-/// would drop the event after it had crossed the queue
+/// What earlier events of one transport say of who owns its flows.
+#[derive(Debug, Default)]
+pub(super) struct SeenOwners {
+    connids: ConnIdCache,
+    recent: RecentOwners,
+}
+
+/// Decodes a kernel network event, timed by its session's `clock`, or gives none for one this
+/// backend does not read. When `ignore_loopback`, an event of a flow that stays on this host
+/// gives none either, once its addresses and time are read: the kernel logs every send and
+/// receive, the collector would drop the event after it had crossed the queue
 /// ([`netmetrics_sys::BackendConfig::ignore_loopback`]), and a host's own traffic can be most
 /// of what the session carries.
 ///
-/// The owner of a byte event is that of the flow's last one in `recent`, or else looked up.
+/// The owner of a byte event is that of the flow's last one in `seen`, or else looked up.
 pub(super) fn decode_network_event(
     record: &EventRecord,
     locator: &SchemaLocator,
     protocol: Protocol,
+    clock: &SessionClock,
     owners: &OwnerSources,
-    connids: &mut ConnIdCache,
-    recent: &mut RecentOwners,
+    seen: &mut SeenOwners,
     ignore_loopback: bool,
 ) -> Result<Option<BackendEvent>, ()> {
     let Some(class) = classify_network_opcode(protocol, record.opcode()) else {
@@ -441,16 +436,17 @@ pub(super) fn decode_network_event(
     let parser = Parser::create(record, &schema);
     let payload_pid = network_payload_pid(&parser);
     let key = parse_flow_key(&parser, class)?;
-    let timestamp = event_unix_ms(record);
-    let looked_up_at = on_system_clock(record.raw_timestamp(), &ETW_CLOCK_LAG);
+    let time = clock.event_time(record.raw_timestamp());
+    ETW_CLOCK_LAG.observe(time.at, time.decoded);
+    let timestamp = time.timestamp();
     if ignore_loopback && key.canonical().stays_on_host() {
         return Ok(None);
     }
     owners.tcpip.mark_active(protocol);
     let kept = if matches!(class, NetworkClass::Bytes { .. }) {
-        recent.find(&key, payload_pid, timestamp)
+        seen.recent.find(&key, payload_pid, time.at)
     } else {
-        recent.forget();
+        seen.recent.forget();
         None
     };
     // When network payload PID parsing fails, do NOT fall back to record.process_id() (the ETW
@@ -459,22 +455,26 @@ pub(super) fn decode_network_event(
     // connection instead: the per-event socket table, then the connection id learned from an
     // earlier event of the same connection.
     let owner = kept.unwrap_or_else(|| {
-        let bound = owners.bound(&key, looked_up_at);
-        let snapshot = owners.socket_owner(&key, looked_up_at, payload_pid, bound);
-        let now = Instant::now();
+        let EventTime {
+            at, decoded: now, ..
+        } = time;
+        let bound = owners.bound(&key, at);
+        let snapshot = owners.socket_owner(&key, at, payload_pid, bound);
         let preferred = prefer_flow_owner(payload_pid, &key, snapshot, &owners.flows, now);
         let connid = parse_connid(&parser);
-        let attribution = connids.observe(connid, &key, payload_pid, preferred.owner, now);
+        let attribution = seen
+            .connids
+            .observe(connid, &key, payload_pid, preferred.owner, now);
         let pid = attribution.pid;
         EventOwner {
             attribution,
             start_key: match class {
-                NetworkClass::Open { .. } => preferred.start_key_of(pid, timestamp),
+                NetworkClass::Open { .. } => preferred.start_key_of(pid, at),
                 NetworkClass::Close { .. } => 0,
                 NetworkClass::Bytes { .. } => bound_start_key(bound, pid),
             },
             unknown: (pid == 0)
-                .then(|| owners.why_unowned(&key, looked_up_at, bound))
+                .then(|| owners.why_unowned(&key, at, bound))
                 .flatten(),
         }
     });
@@ -496,7 +496,7 @@ pub(super) fn decode_network_event(
         NetworkClass::Close { .. } => BackendEvent::Closed {
             key,
             pid,
-            timestamp,
+            at: time.at,
         },
         NetworkClass::Bytes { received, .. } => {
             let size = parser
@@ -516,7 +516,7 @@ pub(super) fn decode_network_event(
                 }
             };
             if kept.is_none() {
-                recent.keep(key, payload_pid, owner, timestamp);
+                seen.recent.keep(key, payload_pid, owner, time.at);
             }
             BackendEvent::Bytes {
                 key,
@@ -547,15 +547,15 @@ pub(super) const fn tuple_is_reversed(class: NetworkClass) -> bool {
     )
 }
 
-/// How far kernel ETW event times run behind the system clock (see
-/// [`netmetrics_core::ClockLagGauge`]).
-pub(super) static ETW_CLOCK_LAG: ClockLagGauge = ClockLagGauge::new(60_000);
+/// How long after they happened the kernel session's events are decoded, over one-minute
+/// windows (see [`ClockLagGauge`]).
+pub(super) static ETW_CLOCK_LAG: ClockLagGauge = ClockLagGauge::new(Duration::from_secs(60));
 
-/// How far kernel ETW network event times run behind the system clock, measured
-/// over one-minute windows since the kernel session started.
+/// How long after they happened kernel ETW network events are decoded: the least of them in
+/// the last minute measured since the kernel session started.
 #[must_use]
-pub fn etw_clock_lag() -> ClockLag {
-    ETW_CLOCK_LAG.snapshot()
+pub fn etw_clock_lag() -> Option<Duration> {
+    ETW_CLOCK_LAG.latest()
 }
 
 /// The flow a network event of `class` names, seen from this host.

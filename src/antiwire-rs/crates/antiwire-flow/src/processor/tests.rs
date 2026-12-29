@@ -3,27 +3,30 @@ use crate::processor::hint_scopes::executable_key;
 use crate::system_services;
 use crate::test_support;
 use crate::test_support::{
-    dhcp_key, dhcp_server_key, owner, ownerless_meta, test_processor, user_app,
+    dhcp_key, dhcp_server_key, instant_of, owner, ownerless_meta, test_processor, timestamp_of,
+    user_app,
 };
-use crate::timestamps::unix_ms;
+use crate::timestamps::{from_unix_ms, unix_ms};
 use antiwire_events::NotificationHub;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_policy::{RuleDirection, RuleSnapshot, TargetType, normalize_rule};
 use antiwire_store::{ConnectionDomainUpgrade, Store};
-use netmetrics_core::{DnsHintAt, FlowMeta, ProcessIdentity, Protocol};
+use netmetrics_core::test_support::{at, moment};
+use netmetrics_core::{DnsHintAt, FlowMeta, ProcessIdentity, Protocol, Timestamp};
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 
 /// The opening of the connection `log` describes, by a process whose start
 /// time is unknown.
 fn opening_of(log: &NewConnectionLog) -> Opening {
-    Opening::at(unix_ms(log.timestamp))
+    Opening::at(instant_of(unix_ms(log.timestamp)))
 }
 
 /// What a lookup made as the connection `log` describes closed says of a
 /// name it could not confirm.
 fn unconfirmed(log: &NewConnectionLog) -> Naming {
     Naming {
-        complete_at_ms: opening_of(log).at_ms + domain_names::HINTS_ARRIVE_WITHIN_MS,
+        complete_at: domain_names::complete_at(opening_of(log)),
         lasting: false,
     }
 }
@@ -48,7 +51,7 @@ fn expired_shared_answer(query: &str, answers: Vec<String>) -> FlowEvent {
         query: query.to_owned(),
         answers,
         ttl_ms: 1_000,
-        observed_at: netmetrics_core::unix_now_ms().saturating_sub(120_000),
+        observed_at: timestamp_of(netmetrics_core::unix_now_ms().saturating_sub(120_000)),
     }
 }
 
@@ -59,7 +62,24 @@ fn answer(pid: u32, query: &str, address: IpAddr, observed_at: u64) -> FlowEvent
         query: query.to_owned(),
         answers: vec![address.to_string()],
         ttl_ms: 60_000,
-        observed_at,
+        observed_at: timestamp_of(observed_at),
+    }
+}
+
+/// The start of `pid` running `executable` under `name` at `start_ts`, reported at once.
+fn started_event(pid: u32, executable: &str, name: &str, start_ts: u64) -> FlowEvent {
+    FlowEvent::ProcessStarted {
+        process: netmetrics_core::ProcessInfo {
+            pid,
+            identity: ProcessIdentity {
+                executable: executable.to_owned(),
+                name: name.to_owned(),
+                start_ts,
+                replaced: false,
+                start_key: 0,
+            },
+        },
+        seen: timestamp_of(start_ts),
     }
 }
 
@@ -210,7 +230,7 @@ fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
                 query: query.to_owned(),
                 answers: vec![key.remote_addr.to_string()],
                 ttl_ms: 60_000,
-                observed_at,
+                observed_at: timestamp_of(observed_at),
             });
         }
         assert_eq!(
@@ -239,7 +259,7 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
             query: format!("short-{index}.example"),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 1,
-            observed_at,
+            observed_at: timestamp_of(observed_at),
         });
     }
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
@@ -343,17 +363,17 @@ fn dns_hint_uses_native_ttl_and_observation_time() {
         query: "short.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 50,
-        observed_at: 1_000,
+        observed_at: moment(1_000),
     });
 
     let hints = processor.dns_hints.read();
     let hints = hints.processes();
     assert_eq!(
-        hints.name_at(1234, key.remote_addr, 1_050, 1_050, 0),
+        hints.name_at(1234, key.remote_addr, at(1_050), at(1_050), None),
         DnsHintAt::Live("short.example")
     );
     assert_eq!(
-        hints.name_at(1234, key.remote_addr, 1_051, 1_051, 0),
+        hints.name_at(1234, key.remote_addr, at(1_051), at(1_051), None),
         DnsHintAt::Retained("short.example"),
         "the answer's own lifetime ended, so the name is only a kept one"
     );
@@ -370,7 +390,7 @@ fn stub_hint_names_the_querying_process_without_an_inferred_suffix() {
         "app.example",
         &[key.remote_addr],
         60_000,
-        netmetrics_core::unix_now_ms(),
+        Timestamp::now(),
     );
 
     assert_eq!(
@@ -538,7 +558,7 @@ fn app_meta(pid: u32, executable: &str, name: &str) -> FlowMeta {
                 start_key: 0,
             }),
         ),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     }
 }
@@ -556,7 +576,7 @@ fn verified_dhcp_meta(pid: u32, start_ts: u64) -> FlowMeta {
                 start_key: 0,
             }),
         ),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     }
 }
@@ -937,7 +957,7 @@ fn system_never_folds_daemon_pid() {
     let (_dir, _, _, _, processor) = system_test_fixture();
     let meta = FlowMeta {
         owner: owner(std::process::id(), None),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     };
     let (app_id, app_path, app_name) =
@@ -955,7 +975,7 @@ fn system_pid_four_returns_system_without_further_rule() {
 
     let meta = FlowMeta {
         owner: owner(4, None),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     };
     let (app_id, app_path, app_name) =
@@ -1083,14 +1103,13 @@ const EDITOR: &str = "/apps/editor/editor.exe";
 /// the host does not have cannot be resolved to its image, so the tests name
 /// the executable themselves.
 fn hint_from(processor: &FlowProcessor, pid: u32, executable: &str, query: &str, ip: IpAddr) {
-    let now_ms = netmetrics_core::unix_now_ms();
     processor.record_dns_resolution(query, &[ip]);
     processor.dns_hints.write().insert(
         pid,
         executable_key(executable),
         query,
         &[ip],
-        now_ms,
+        Instant::now(),
         60_000,
     );
     processor.note_named([ip]);
@@ -1234,23 +1253,28 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
         replaced: false,
         start_key: 0,
     };
-    processor.take_evidence(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
-        pid,
-        identity: identity.clone(),
-    }));
+    processor.take_evidence(&FlowEvent::ProcessStarted {
+        process: netmetrics_core::ProcessInfo {
+            pid,
+            identity: identity.clone(),
+        },
+        seen: timestamp_of(now_ms),
+    });
     let meta = FlowMeta {
         owner: owner(pid, Some(identity)),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     };
 
     let connection = processor.resolve_app(&meta);
-    let image = processor.hint_image(pid, now_ms);
+    let image = processor.hint_image(pid, instant_of(now_ms));
 
     assert_ne!(image.executable, 0, "a running process has an image");
     assert_eq!(image.executable, executable_key(&connection.app_path));
     assert_eq!(
-        processor.hint_image(u32::MAX - 7, now_ms).executable,
+        processor
+            .hint_image(u32::MAX - 7, instant_of(now_ms))
+            .executable,
         0,
         "a process that cannot be found shares its hints with no application"
     );
@@ -1263,32 +1287,19 @@ fn process_starts_dns_queries_and_answers_are_the_evidence() {
     let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_103;
-    let now = OffsetDateTime::now_utc();
-    let start_ts = unix_ms(now) - 10_000;
-    let started = FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
-        pid,
-        identity: ProcessIdentity {
-            executable: BROWSER.to_owned(),
-            name: "browser.exe".to_owned(),
-            start_ts,
-            replaced: false,
-            start_key: 0,
-        },
-    });
+    let now = Timestamp::now();
+    let started = started_event(pid, BROWSER, "browser.exe", now.unix_ms - 10_000);
     let asked = FlowEvent::DnsQuery(test_support::query_event(
         "asked.test",
         None,
         Some(pid),
         Some(test_support::NO_SUCH_PID),
         netmetrics_core::DnsCorrelationId::default(),
-        unix_ms(now),
+        now,
     ));
     let address = IpAddr::from([203, 0, 113, 77]);
-    let answered = answer(pid, "asked.test", address, unix_ms(now));
-    let stopped = FlowEvent::ProcessStopped {
-        pid,
-        stop_ts: unix_ms(now),
-    };
+    let answered = answer(pid, "asked.test", address, now.unix_ms);
+    let stopped = FlowEvent::ProcessStopped { pid, stopped: now };
 
     assert!(processor.take_evidence(&started));
     assert!(processor.take_evidence(&asked));
@@ -1298,12 +1309,14 @@ fn process_starts_dns_queries_and_answers_are_the_evidence() {
     assert_eq!(processor.lookup_domain(pid, &address), "asked.test");
 
     assert_eq!(
-        processor.hint_image(pid, unix_ms(now)).executable,
+        processor.hint_image(pid, now.at).executable,
         executable_key(BROWSER)
     );
-    let caller = processor
-        .correlator
-        .correlate("asked.test", test_support::NO_SUCH_PID, Some(now));
+    let caller = processor.correlator.correlate(
+        "asked.test",
+        test_support::NO_SUCH_PID,
+        from_unix_ms(now.unix_ms),
+    );
     assert_eq!(caller.requesting_pid, Some(pid));
 }
 
@@ -1341,31 +1354,26 @@ fn a_late_answer_to_an_earlier_holder_of_the_pid_does_not_name_its_successor() {
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_102;
     let now_ms = netmetrics_core::unix_now_ms();
-    let started = |executable: &str, name: &str, started_at: u64| {
-        processor.take_evidence(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
-            pid,
-            identity: ProcessIdentity {
-                executable: executable.to_owned(),
-                name: name.to_owned(),
-                start_ts: started_at,
-                replaced: false,
-                start_key: 0,
-            },
-        }));
+    let started = |executable, name, started_at| {
+        processor.take_evidence(&started_event(pid, executable, name, started_at));
     };
     started(EDITOR, "editor.exe", now_ms - 20_000);
     processor.handle_event(&FlowEvent::ProcessStopped {
         pid,
-        stop_ts: now_ms - 15_000,
+        stopped: timestamp_of(now_ms - 15_000),
     });
     started(BROWSER, "browser.exe", now_ms - 10_000);
 
     assert_eq!(
-        processor.hint_image(pid, now_ms - 18_000).executable,
+        processor
+            .hint_image(pid, instant_of(now_ms - 18_000))
+            .executable,
         executable_key(EDITOR)
     );
     assert_eq!(
-        processor.hint_image(pid, now_ms - 1_000).executable,
+        processor
+            .hint_image(pid, instant_of(now_ms - 1_000))
+            .executable,
         executable_key(BROWSER),
         "the browser has the PID now"
     );
@@ -1386,7 +1394,7 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
         query: "cached.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 1_000,
-        observed_at: now_ms - 120_000,
+        observed_at: timestamp_of(now_ms - 120_000),
     });
 
     let mut log = closed_log(&key, 1234, "app.exe", "");
@@ -1405,7 +1413,7 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
     // recorded: an earlier process had its PID, and the hint is not its own.
     let mut reused = closed_log(&key, 1234, "app.exe", "");
     let opening = Opening {
-        process_started_ms: now_ms - 60_000,
+        process_started: Some(instant_of(now_ms - 60_000)),
         ..opening_of(&reused)
     };
     processor.enrich_connection_log(
@@ -1434,7 +1442,7 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 300_000,
-            observed_at,
+            observed_at: timestamp_of(observed_at),
         });
     };
     hint(1234, "earlier.example", now_ms - 60_000);
@@ -1446,7 +1454,7 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
         1234,
         "app.exe",
         "app.exe",
-        NameRequest::adding(Opening::at(now_ms)),
+        NameRequest::adding(Opening::at(instant_of(now_ms))),
         &mut log,
     );
     assert_eq!(
@@ -1464,7 +1472,7 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
         1235,
         "app.exe",
         "app.exe",
-        NameRequest::adding(Opening::at(now_ms)),
+        NameRequest::adding(Opening::at(instant_of(now_ms))),
         &mut reused,
     );
     assert_eq!(reused.dst_domain, "");
@@ -1492,7 +1500,7 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 300_000,
-            observed_at,
+            observed_at: timestamp_of(observed_at),
         });
     };
     let own = crate::test_support::owner(1234, None);
@@ -1501,21 +1509,22 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
     // The name, and whether evidence arriving now could still change it.
     let name = |pid: u32, opened_at| {
         let mut log = closed_log(&key, 1234, "app.exe", "");
+        let opening = Opening::at(instant_of(opened_at));
         let naming = processor
             .enrich_connection_log(
                 &key,
                 pid,
                 "app.exe",
                 "app.exe",
-                NameRequest::adding(Opening::at(opened_at)),
+                NameRequest::adding(opening),
                 &mut log,
             )
             .expect("a lookup was made");
         assert_eq!(
-            naming.complete_at_ms,
-            opened_at + domain_names::HINTS_ARRIVE_WITHIN_MS
+            naming.complete_at,
+            opening.heard_at + domain_names::HINTS_ARRIVE_WITHIN
         );
-        (log.dst_domain, naming.open_at(now_ms))
+        (log.dst_domain, naming.open_at(Instant::now()))
     };
 
     assert_eq!(
@@ -1585,7 +1594,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
             pid,
             "app.exe",
             "app.exe",
-            request(Opening::at(now_ms)),
+            request(Opening::at(instant_of(now_ms))),
             &mut log,
         );
         (log.dst_domain, log.replace_domain)
@@ -1614,7 +1623,13 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
     );
 
     // The process's own hint names it.
-    processor.record_stub_hint(1234, "own.example", &[key.remote_addr], 60_000, now_ms - 50);
+    processor.record_stub_hint(
+        1234,
+        "own.example",
+        &[key.remote_addr],
+        60_000,
+        timestamp_of(now_ms - 50),
+    );
     assert_eq!(
         judge(1234, "earlier.example", NameRequest::replacing),
         ("own.example".to_owned(), true)
@@ -1631,7 +1646,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
         "own-too.example",
         &[key.remote_addr],
         60_000,
-        now_ms - 40,
+        timestamp_of(now_ms - 40),
     );
     assert_eq!(
         judge(1234, "own.example", NameRequest::replacing),
@@ -1656,11 +1671,17 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let mut log = closed_log(&key, 1234, "app.exe", "");
-    let opening = opening_of(&log);
+    let (opening, opened_ms) = (opening_of(&log), unix_ms(log.timestamp));
     let hint = |query: &str, answered_at_ms| {
-        processor.record_stub_hint(1234, query, &[key.remote_addr], 300_000, answered_at_ms);
+        processor.record_stub_hint(
+            1234,
+            query,
+            &[key.remote_addr],
+            300_000,
+            timestamp_of(answered_at_ms),
+        );
     };
-    hint("earlier.example", opening.at_ms - 60_000);
+    hint("earlier.example", opened_ms - 60_000);
 
     let naming = processor.enrich_connection_log(
         &key,
@@ -1683,7 +1704,7 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
     // Evidence the tick before the hint arrives is not about this address.
     settle_closed(&processor);
 
-    hint("just-asked.example", opening.at_ms - 100);
+    hint("just-asked.example", opened_ms - 100);
     settle_closed(&processor);
     let rows = store
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
@@ -1707,10 +1728,10 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
     let key = sample_key();
     let now_ms = netmetrics_core::unix_now_ms();
     // Opened a minute ago: nothing from before then is still on its way.
-    let opening = Opening::at(now_ms - 60_000);
+    let opening = Opening::at(instant_of(now_ms - 60_000));
     let complete = |lasting| {
         Some(Naming {
-            complete_at_ms: opening.at_ms + domain_names::HINTS_ARRIVE_WITHIN_MS,
+            complete_at: domain_names::complete_at(opening),
             lasting,
         })
     };
@@ -1751,13 +1772,25 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
     };
 
     // Another process's answer, after the close, is no reason to rename it.
-    processor.record_stub_hint(4321, "other.example", &[key.remote_addr], 60_000, now_ms);
+    processor.record_stub_hint(
+        4321,
+        "other.example",
+        &[key.remote_addr],
+        60_000,
+        timestamp_of(now_ms),
+    );
     settle_closed(&processor);
     assert_eq!(domain(), "guess.example (inferred)");
     assert_eq!(processor.closed_names.lock().len(), 1);
 
     // Its own process's is, and then nothing is left to wait for.
-    processor.record_stub_hint(1234, "own.example", &[key.remote_addr], 60_000, now_ms);
+    processor.record_stub_hint(
+        1234,
+        "own.example",
+        &[key.remote_addr],
+        60_000,
+        timestamp_of(now_ms),
+    );
     settle_closed(&processor);
     assert_eq!(domain(), "own.example");
     assert_eq!(processor.closed_names.lock().len(), 0);
@@ -1781,7 +1814,7 @@ fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
         "opened-with.example",
         &[key.remote_addr],
         60_000,
-        opened_at - 300,
+        timestamp_of(opened_at - 300),
     );
     // The process has since asked for another name at the same address.
     processor.record_stub_hint(
@@ -1789,7 +1822,7 @@ fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
         "asked-since.example",
         &[key.remote_addr],
         60_000,
-        now_ms - 100,
+        timestamp_of(now_ms - 100),
     );
 
     let mut log = closed_log(&key, 1234, "app.exe", "");
@@ -1798,7 +1831,7 @@ fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
         1234,
         "app.exe",
         "app.exe",
-        NameRequest::adding(Opening::at(opened_at)),
+        NameRequest::adding(Opening::at(instant_of(opened_at))),
         &mut log,
     );
     assert_eq!(log.dst_domain, "opened-with.example");
@@ -1814,22 +1847,15 @@ fn a_hint_from_a_process_that_has_exited_is_still_keyed_by_its_executable() {
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_001;
     let started_at = netmetrics_core::unix_now_ms() - 10_000;
-    processor.take_evidence(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
-        pid,
-        identity: ProcessIdentity {
-            executable: BROWSER.to_owned(),
-            name: "browser.exe".to_owned(),
-            start_ts: started_at,
-            replaced: false,
-            start_key: 0,
-        },
-    }));
+    processor.take_evidence(&started_event(pid, BROWSER, "browser.exe", started_at));
     processor.handle_event(&FlowEvent::ProcessStopped {
         pid,
-        stop_ts: started_at + 1_000,
+        stopped: timestamp_of(started_at + 1_000),
     });
     assert_eq!(
-        processor.hint_image(pid, started_at + 500).executable,
+        processor
+            .hint_image(pid, instant_of(started_at + 500))
+            .executable,
         executable_key(BROWSER)
     );
 }
@@ -1841,14 +1867,15 @@ fn a_connection_is_named_by_the_hints_that_stood_when_it_opened() {
     let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
-    let now_ms = netmetrics_core::unix_now_ms();
+    // Ahead, so that a host just started can say what was ten minutes before it.
+    let now_ms = netmetrics_core::unix_now_ms() + 600_000;
     let hint = |query: &str, observed_at| {
         processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
             attribution: crate::test_support::owner(1234, None),
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 5_000,
-            observed_at,
+            observed_at: timestamp_of(observed_at),
         });
     };
     hint("opened-with.example", now_ms - 600_000);
@@ -1856,7 +1883,7 @@ fn a_connection_is_named_by_the_hints_that_stood_when_it_opened() {
 
     // Opened ten minutes ago, one second after the first answer.
     let mut log = closed_log(&key, 1234, "app.exe", "");
-    let opening = Opening::at(now_ms - 599_000);
+    let opening = Opening::at(instant_of(now_ms - 599_000));
     processor.enrich_connection_log(
         &key,
         1234,
@@ -1908,7 +1935,7 @@ async fn a_late_confirmed_row_is_published_again_with_its_name() {
         "late.example",
         &[key.remote_addr],
         60_000,
-        netmetrics_core::unix_now_ms(),
+        Timestamp::now(),
     );
     settle_closed(&processor);
 
@@ -1963,19 +1990,10 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
     let pid = 919_101;
     let now_ms = netmetrics_core::unix_now_ms();
     let ran = |executable: &str, name: &str, started_at: u64, stopped_at: u64| {
-        processor.take_evidence(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
-            pid,
-            identity: ProcessIdentity {
-                executable: executable.to_owned(),
-                name: name.to_owned(),
-                start_ts: started_at,
-                replaced: false,
-                start_key: 0,
-            },
-        }));
+        processor.take_evidence(&started_event(pid, executable, name, started_at));
         processor.handle_event(&FlowEvent::ProcessStopped {
             pid,
-            stop_ts: stopped_at,
+            stopped: timestamp_of(stopped_at),
         });
     };
     // An editor had the PID, then a browser, whose own answer is recorded
@@ -1988,10 +2006,12 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         "browser.example",
         &[elsewhere],
         300_000,
-        now_ms - 9_000,
+        timestamp_of(now_ms - 9_000),
     );
     assert_eq!(
-        processor.hint_image(pid, now_ms - 9_000).executable,
+        processor
+            .hint_image(pid, instant_of(now_ms - 9_000))
+            .executable,
         executable_key(BROWSER)
     );
 
@@ -2001,15 +2021,19 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         "editor.example",
         &[key.remote_addr],
         300_000,
-        now_ms - 18_000,
+        timestamp_of(now_ms - 18_000),
     );
     assert_eq!(
-        processor.hint_image(pid, now_ms - 18_000).executable,
+        processor
+            .hint_image(pid, instant_of(now_ms - 18_000))
+            .executable,
         executable_key(EDITOR),
         "the editor had the PID when that answer was given"
     );
     assert_eq!(
-        processor.hint_image(pid, now_ms - 9_000).executable,
+        processor
+            .hint_image(pid, instant_of(now_ms - 9_000))
+            .executable,
         executable_key(BROWSER),
         "and the browser's answers are still its own"
     );
@@ -2021,7 +2045,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         4321,
         BROWSER,
         "browser.exe",
-        NameRequest::adding(Opening::at(now_ms - 8_000)),
+        NameRequest::adding(Opening::at(instant_of(now_ms - 8_000))),
         &mut log,
     );
     assert_eq!(
@@ -2043,7 +2067,8 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
         let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
         let key = sample_key();
         // Opened a minute ago: nothing from before then is still on its way.
-        let opening = Opening::at(netmetrics_core::unix_now_ms() - 60_000);
+        let opened_ms = netmetrics_core::unix_now_ms() - 60_000;
+        let opening = Opening::at(instant_of(opened_ms));
         let log = closed_log(&key, 1234, "app.exe", "guess.example (inferred)");
         store
             .insert_connection_logs(std::slice::from_ref(&log))
@@ -2054,7 +2079,7 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
             "app.exe",
             opening,
             Some(Naming {
-                complete_at_ms: opening.at_ms + domain_names::HINTS_ARRIVE_WITHIN_MS,
+                complete_at: domain_names::complete_at(opening),
                 lasting: false,
             }),
             &log,
@@ -2064,12 +2089,21 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
         // Two names its process held when it opened, one asked for just
         // before: a likely guess, and not a confirmation.
         let hint = |query: &str, answered_at_ms| {
-            processor.record_stub_hint(1234, query, &[key.remote_addr], 300_000, answered_at_ms);
+            processor.record_stub_hint(
+                1234,
+                query,
+                &[key.remote_addr],
+                300_000,
+                timestamp_of(answered_at_ms),
+            );
         };
-        hint("earlier.example", opening.at_ms - 60_000);
-        hint("just-asked.example", opening.at_ms - 100);
+        hint("earlier.example", opened_ms - 60_000);
+        hint("just-asked.example", opened_ms - 100);
         if let Some(after_ms) = arrived_after_opening_ms {
-            processor.note_named_at([key.remote_addr], opening.at_ms + after_ms);
+            processor.note_named_at(
+                [key.remote_addr],
+                opening.heard_at + Duration::from_millis(after_ms),
+            );
         }
         settle_closed(&processor);
         store
@@ -2092,7 +2126,7 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
 #[test]
 fn a_hint_from_pid_four_is_system_only_on_windows() {
     let (_dir, _, _, _, processor) = system_test_fixture();
-    let owner = processor.hint_process(4, 1_000).owner;
+    let owner = processor.hint_process(4, Instant::now()).owner;
     assert_eq!(
         owner == crate::domain_stats::HintOwner::System,
         cfg!(windows)

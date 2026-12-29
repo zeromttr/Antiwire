@@ -1,9 +1,10 @@
 //! Kernel provider setup and network callback wiring.
 
-use super::network::{ConnIdCache, OwnerSources, RecentOwners, decode_network_event};
+use super::network::{OwnerSources, SeenOwners, decode_network_event};
 use super::session::{
     EtwError, KERNEL_TRACE_BUFFER_MB, RunningTrace, report_decode_error_once, start_trace,
 };
+use super::session_clock::SessionClock;
 use super::tcpip_trace::TcpipOwners;
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
 use arc_swap::ArcSwap;
@@ -38,43 +39,49 @@ pub(super) fn start_kernel_trace(
     ignore_loopback: bool,
 ) -> Result<RunningTrace<KernelTrace>, EtwError> {
     start_trace(
-        KernelTrace::new()
-            .enable(
-                Provider::kernel(&kernel_providers::TCP_IP_PROVIDER)
+        |clock| {
+            KernelTrace::new()
+                .enable(
+                    Provider::kernel(&kernel_providers::TCP_IP_PROVIDER)
+                        .add_callback(network_callback(
+                            Protocol::Tcp,
+                            owners,
+                            clock,
+                            sink,
+                            "windows-kernel-tcpip",
+                            ignore_loopback,
+                        ))
+                        .build(),
+                )
+                .enable(
+                    Provider::kernel(&kernel_providers::KernelProvider::new(
+                        GUID::from(UDP_IP_GUID),
+                        kernel_providers::TCP_IP_PROVIDER.flags,
+                    ))
                     .add_callback(network_callback(
-                        Protocol::Tcp,
+                        Protocol::Udp,
                         owners,
+                        clock,
                         sink,
-                        "windows-kernel-tcpip",
+                        "windows-kernel-udpip",
                         ignore_loopback,
                     ))
                     .build(),
-            )
-            .enable(
-                Provider::kernel(&kernel_providers::KernelProvider::new(
-                    GUID::from(UDP_IP_GUID),
-                    kernel_providers::TCP_IP_PROVIDER.flags,
-                ))
-                .add_callback(network_callback(
-                    Protocol::Udp,
-                    owners,
-                    sink,
-                    "windows-kernel-udpip",
-                    ignore_loopback,
-                ))
-                .build(),
-            ),
+                )
+        },
         logger_name,
         KERNEL_TRACE_BUFFER_MB,
         "netmetrics-etw-kernel",
     )
 }
 
-/// Decodes `protocol`'s kernel network events into `sink`, owners taken from the table of
-/// that protocol, leaving out the flows that stay on this host when `ignore_loopback`.
+/// Decodes `protocol`'s kernel network events into `sink`, timed by `clock`, owners taken
+/// from the table of that protocol, leaving out the flows that stay on this host when
+/// `ignore_loopback`.
 fn network_callback(
     protocol: Protocol,
     owners: &KernelTraceOwners<'_>,
+    clock: &Arc<SessionClock>,
     sink: &EventSink,
     source: &'static str,
     ignore_loopback: bool,
@@ -85,17 +92,17 @@ fn network_callback(
         flows: Arc::clone(owners.flows),
         tcpip: Arc::clone(owners.tcpip),
     };
+    let clock = Arc::clone(clock);
     let sink = sink.clone();
-    let mut connids = ConnIdCache::default();
-    let mut recent = RecentOwners::default();
+    let mut seen = SeenOwners::default();
     let mut reported = false;
     move |record: &EventRecord, locator: &SchemaLocator| match decode_network_event(
         record,
         locator,
         protocol,
+        &clock,
         &owners,
-        &mut connids,
-        &mut recent,
+        &mut seen,
         ignore_loopback,
     ) {
         Ok(Some(event)) => {

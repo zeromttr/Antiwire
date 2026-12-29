@@ -1,12 +1,12 @@
 use crate::{EventSink, StopFlag};
 use netmetrics_core::{
     ByteDelta, ClosedUdpSocket, DegradeReason, DnsQueryObservation, FlowKey, ProcessIdentity,
-    ProcessInfo, Protocol, SocketCookie, UnknownCause, canonicalize_ip,
+    ProcessInfo, Protocol, SocketCookie, Timestamp, UnknownCause, canonicalize_ip,
 };
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Most flows the collector keeps at once. A backend sizes its own per-flow state to it.
 pub const MAX_FLOWS: usize = 65_536;
@@ -43,8 +43,8 @@ pub enum BackendEvent {
         /// The start key ([`ProcessIdentity::start_key`]) of the process `pid` names, or
         /// zero when the source does not give one.
         start_key: u64,
-        /// Unix epoch milliseconds.
-        timestamp: u64,
+        /// When it opened.
+        timestamp: Timestamp,
     },
     /// The start key ([`ProcessIdentity::start_key`]) of the process that opened a flow,
     /// learned apart from the flow's own events (Windows TCPIP), which may come first.
@@ -56,8 +56,8 @@ pub enum BackendEvent {
         pid: u32,
         /// That process's start key.
         start_key: u64,
-        /// When the source logged the flow's open, in Unix epoch milliseconds.
-        timestamp: u64,
+        /// When the source logged the flow's open.
+        at: Instant,
     },
     /// The process that bound a UDP socket to a local endpoint, with its start key, learned
     /// apart from the socket's own events (Windows TCPIP), which usually come first. A
@@ -74,8 +74,8 @@ pub enum BackendEvent {
         pid: u32,
         /// That process's start key.
         start_key: u64,
-        /// When the source logged the bind, in Unix epoch milliseconds.
-        timestamp: u64,
+        /// When the source logged the bind.
+        at: Instant,
     },
     /// Whether the source that gives flows their start keys ([`Self::OwnerKeyed`], and the
     /// keys on [`Self::Opened`] and [`Self::Bytes`]) gives them from now on: Windows TCPIP,
@@ -104,8 +104,8 @@ pub enum BackendEvent {
         unknown: Option<UnknownCause>,
         /// Resolved per-socket identity, or `None` when the source has none.
         cookie: Option<SocketCookie>,
-        /// Unix epoch milliseconds.
-        timestamp: u64,
+        /// When the source saw the owner.
+        timestamp: Timestamp,
     },
     /// Flow lifecycle end.
     Closed {
@@ -116,8 +116,8 @@ pub enum BackendEvent {
         /// Applied only when this flow is already tracked. A close must not
         /// create a row for a connection the collector never saw.
         pid: u32,
-        /// Unix epoch milliseconds.
-        timestamp: u64,
+        /// When it closed.
+        at: Instant,
     },
     /// A flow's TCP connection is no longer established, and its socket is still open:
     /// this end has sent its FIN. The flow keeps taking bytes until its `Closed`.
@@ -159,8 +159,8 @@ pub enum BackendEvent {
         unknown: Option<UnknownCause>,
         /// Incremental accounting.
         delta: ByteDelta,
-        /// Unix epoch milliseconds.
-        timestamp: u64,
+        /// When they were sent or received.
+        timestamp: Timestamp,
         /// Per-socket identity observed with this byte event, when available.
         ///
         /// The collector reconciles this cookie before applying the delta so a bind
@@ -171,30 +171,37 @@ pub enum BackendEvent {
         /// do). A flow these bytes open is named for it, as by [`Self::Opened`]'s.
         start_key: u64,
     },
-    /// Process lifecycle start.
-    ProcessStarted(ProcessInfo),
+    /// Process lifecycle start, or a process found running.
+    ProcessStarted {
+        /// The process.
+        process: ProcessInfo,
+        /// A moment it ran at: when it started, or when it was found running. The process
+        /// table orders the processes of a PID by it, and places the process's creation time
+        /// by its clock ([`ProcessTable::started`](netmetrics_core::ProcessTable::started)).
+        seen: Timestamp,
+    },
     /// Process lifecycle end.
     ProcessStopped {
         /// Process identifier.
         pid: u32,
-        /// Unix epoch milliseconds.
-        timestamp: u64,
+        /// When it ended.
+        stopped: Timestamp,
         /// Identity from the stop event when start/rundown was missed.
         identity: Option<ProcessIdentity>,
     },
     /// The source of a backend's process events has delivered what it logged up to
-    /// `timestamp`, as far as it can tell: it sends this after each of its own events.
+    /// `at`, as far as it can tell: it sends this after each of its own events.
     /// Only a backend whose process events come apart from its flows sends it (the Windows
     /// process-image session), and only that source: a process event that comes with the
     /// flows says nothing about how far the other source has come.
     ProcessEventsReached {
-        /// Unix epoch milliseconds, on the clock the backend's flow events are stamped by.
-        timestamp: u64,
+        /// When the latest event it delivered was logged.
+        at: Instant,
         /// The time of the earliest event the source lost since it last sent this that
         /// may have been a process start, because the queue had no room for it, it could
         /// not be decoded, or it named no image. The collector never sees that start, so
         /// this does not vouch for that time.
-        lost_since: Option<u64>,
+        lost_since: Option<Instant>,
     },
     /// Process-level DNS query attempt (from ETW or platform probe).
     DnsQuery(DnsQueryObservation),
@@ -208,8 +215,8 @@ pub enum BackendEvent {
         answers: Vec<IpAddr>,
         /// Cache lifetime. Zero asks the collector to apply its configured default.
         ttl_ms: u64,
-        /// Unix epoch milliseconds.
-        timestamp: u64,
+        /// When the answer was observed.
+        timestamp: Timestamp,
     },
     /// Backend-specific degradation that does not stop the stream.
     Degraded(DegradeReason),
@@ -242,7 +249,7 @@ impl BackendEvent {
                 *local_addr = canonicalize_ip(*local_addr);
             }
             Self::UdpClosed(socket) => socket.local_addr = canonicalize_ip(socket.local_addr),
-            Self::ProcessStarted(_)
+            Self::ProcessStarted { .. }
             | Self::StartKeys { .. }
             | Self::ProcessStopped { .. }
             | Self::ProcessEventsReached { .. }

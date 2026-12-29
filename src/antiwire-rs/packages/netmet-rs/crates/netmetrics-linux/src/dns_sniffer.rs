@@ -1,9 +1,8 @@
 use netmetrics_core::endpoint_owner::endpoint_owner_at;
-use netmetrics_core::unix_now_ms;
 use netmetrics_core::unspecified_address;
 use netmetrics_core::{
     ATTRIBUTION, AttributionCounters, DegradeReason, DnsCallerIdentity, DnsPacket, EndpointOwner,
-    FlowKey, LocalEndpoint, Protocol, SocketOwnerSnapshot,
+    FlowKey, LocalEndpoint, Protocol, SocketOwnerSnapshot, Timestamp,
 };
 use netmetrics_sys::endpoint_owner::ClockSample;
 use netmetrics_sys::{BackendEvent, DnsCapture, EventSink};
@@ -224,11 +223,11 @@ fn name_senders(
         if received.packet.is_empty() {
             continue;
         }
-        capture.observe(&received.packet, received.unix_ms, sink, |query| {
+        capture.observe(&received.packet, received.taken, sink, |query| {
             DnsCallerIdentity {
                 requesting_pid: received
                     .sent_here
-                    .then(|| owners.pid(&sender_socket(query), received.at))
+                    .then(|| owners.pid(&sender_socket(query), received.taken.at))
                     .filter(|pid| *pid != 0),
                 ..DnsCallerIdentity::default()
             }
@@ -241,10 +240,8 @@ struct Received {
     packet: Vec<u8>,
     /// Whether this host sent it.
     sent_here: bool,
-    /// When the kernel took it, on the endpoint-owner history's clock.
-    at: Instant,
-    /// When the kernel took it, in milliseconds since the epoch.
-    unix_ms: u64,
+    /// When the kernel took it.
+    taken: Timestamp,
 }
 
 /// Asks the kernel to stamp each packet `fd` receives with the time it took it
@@ -352,13 +349,16 @@ fn receive(fd: RawFd, buffer: &mut [u8]) -> Option<Received> {
     // SAFETY: recvmsg(2) returned a message, so `message` describes the control messages
     // it wrote to `control`, which is still alive.
     let stamped = unsafe { stamp_of(&message) };
-    let at = stamped
-        .zip(read)
-        .and_then(|(stamped, read)| read.event_time(stamped))
-        .unwrap_or_else(Instant::now);
-    let unix_ms = stamped
-        .and_then(|stamped| u64::try_from(stamped.as_millis()).ok())
-        .unwrap_or_else(unix_now_ms);
+    let now = Timestamp::now();
+    let taken = Timestamp {
+        at: stamped
+            .zip(read)
+            .and_then(|(stamped, read)| read.event_time(stamped))
+            .unwrap_or(now.at),
+        unix_ms: stamped
+            .and_then(|stamped| u64::try_from(stamped.as_millis()).ok())
+            .unwrap_or(now.unix_ms),
+    };
     // packet(7): a packet socket fills a whole `sockaddr_ll`, and `sll_pkttype` is
     // `PACKET_OUTGOING` for a packet this host sent. Only those name their sender through
     // a local socket: a query from another host can share a port number with one, and on
@@ -369,8 +369,7 @@ fn receive(fd: RawFd, buffer: &mut [u8]) -> Option<Received> {
     Some(Received {
         packet: buffer.get(..len)?.to_vec(),
         sent_here,
-        at,
-        unix_ms,
+        taken,
     })
 }
 
@@ -561,8 +560,7 @@ mod tests {
                 .send(Received {
                     packet: b"not a DNS packet".to_vec(),
                     sent_here: true,
-                    at: Instant::now(),
-                    unix_ms: 1,
+                    taken: Timestamp::now(),
                 })
                 .expect("queue");
         }
@@ -649,8 +647,7 @@ mod tests {
             .send(Received {
                 packet: Vec::new(),
                 sent_here: false,
-                at: Instant::now(),
-                unix_ms: 1,
+                taken: Timestamp::now(),
             })
             .expect("fill the queue");
         let stop = Arc::new(AtomicBool::new(false));
@@ -808,9 +805,9 @@ mod tests {
         assert!(!received.sent_here, "not a packet socket's outgoing packet");
         let tolerance = Duration::from_millis(5);
         assert!(
-            received.at + tolerance >= sent && received.at <= arrived + tolerance,
+            received.taken.at + tolerance >= sent && received.taken.at <= arrived + tolerance,
             "timed {:?} after the send, read 100 ms after it",
-            received.at.saturating_duration_since(sent)
+            received.taken.at.saturating_duration_since(sent)
         );
     }
 

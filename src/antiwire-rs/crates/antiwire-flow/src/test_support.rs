@@ -11,11 +11,12 @@ use antiwire_store::NewConnectionLog;
 use antiwire_store::Store;
 pub use fixtures::{build_processor, fixture, open_store};
 use netmetrics_core::{
-    DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, FlowKey, FlowMeta, Protocol,
+    DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, FlowKey, FlowMeta, Protocol, Timestamp,
 };
 use netmetrics_core::{Owner, ProcessIdentity, ProcessInfo, UnknownCause};
 use parking_lot::RwLock;
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
 use crate::{AppIdResolver, DnsQueryCorrelator, FlowProcessor};
@@ -33,6 +34,37 @@ pub fn owner(pid: u32, process: Option<ProcessIdentity>) -> Owner {
             name: None,
             start_ts: 0,
         },
+    }
+}
+
+/// The instant `unix_ms`, in Unix epoch milliseconds, is by the system clock. For a time
+/// before any the host can say, one of some while ago: a host up for minutes may know none
+/// from an hour before.
+pub fn instant_of(unix_ms: u64) -> Instant {
+    // Read together: a thread put off between the two readings tries again.
+    let (now, now_ms) = loop {
+        let Timestamp { at, unix_ms } = Timestamp::now();
+        if at.elapsed() < Duration::from_millis(1) {
+            break (at, unix_ms);
+        }
+    };
+    if let Some(ahead) = unix_ms.checked_sub(now_ms) {
+        return now + Duration::from_millis(ahead);
+    }
+    let mut ago = Duration::from_millis(now_ms - unix_ms);
+    loop {
+        if let Some(at) = now.checked_sub(ago) {
+            return at;
+        }
+        ago /= 2;
+    }
+}
+
+/// The moment `unix_ms`, in Unix epoch milliseconds, dates ([`instant_of`]).
+pub fn timestamp_of(unix_ms: u64) -> Timestamp {
+    Timestamp {
+        at: instant_of(unix_ms),
+        unix_ms,
     }
 }
 
@@ -210,7 +242,7 @@ pub fn dhcp_server_key() -> FlowKey {
 pub fn ownerless_meta() -> FlowMeta {
     FlowMeta {
         owner: owner(0, None),
-        open_ts: 0,
+        opened: Timestamp::now(),
         cookie: None,
     }
 }
@@ -284,7 +316,7 @@ pub fn query_event(
     requesting_pid: Option<u32>,
     resolver_pid: Option<u32>,
     correlation: DnsCorrelationId,
-    timestamp: u64,
+    timestamp: Timestamp,
 ) -> DnsQueryEvent {
     DnsQueryEvent {
         name: name.to_owned(),

@@ -92,10 +92,11 @@ pub fn take_hold_journal() -> HoldJournal {
         .unwrap_or_default()
 }
 
-/// Records the release of the flow `held` while the journal runs.
+/// Records the release of the flow `held`, opened at `open_ts`, while the journal runs.
 pub(super) fn record_flow(
     key: FlowKey,
     held: &HeldFlow,
+    open_ts: u64,
     why: Release,
     key_settled: Option<bool>,
     now: Option<Instant>,
@@ -109,7 +110,7 @@ pub(super) fn record_flow(
         journal.kept.releases.push(HoldRelease {
             key,
             pid: held.pid,
-            open_ts: held.open_ts,
+            open_ts,
             start_key: held.start_key,
             why,
             key_settled,

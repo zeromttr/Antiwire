@@ -9,8 +9,7 @@ use libc::{
     BIOCGBLEN, BIOCGDLT, BIOCGSTATS, BIOCIMMEDIATE, BIOCSBLEN, BIOCSETIF, O_NONBLOCK, c_ulong,
     ioctl,
 };
-use netmetrics_core::unix_now_ms;
-use netmetrics_core::{DegradeReason, Protocol};
+use netmetrics_core::{DegradeReason, Protocol, Timestamp};
 use netmetrics_sys::endpoint_owner::{ClockSample, EndpointOwnerSource};
 use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackendErrorKind, BackendEvent, BackgroundRead,
@@ -131,7 +130,7 @@ impl Backend for MacosBackend {
                     Ok::<(), Infallible>(())
                 },
             );
-            flows.close_all(unix_now_ms(), &sink);
+            flows.close_all(Timestamp::now(), &sink);
             return Ok(());
         };
         let mut sources = PktapSources {
@@ -149,7 +148,7 @@ impl Backend for MacosBackend {
             poll_interval,
             NATIVE_RETRY_INTERVAL,
         );
-        flows.close_all(unix_now_ms(), &sink);
+        flows.close_all(Timestamp::now(), &sink);
         result
     }
 }
@@ -230,7 +229,7 @@ impl FlowSources for PktapSources {
         // buffers to fill, and what arrives then is dropped. So it runs on a thread of its
         // own, and this one only applies each listing when it is ready.
         let mut socket_listing = BackgroundRead::start("netmetrics-socket-table", || {
-            (unix_now_ms(), socket_table(None))
+            (Timestamp::now(), socket_table(None))
         })
         .map_err(|error| {
             BackendError::new(
@@ -249,7 +248,7 @@ impl FlowSources for PktapSources {
                     ));
                 }
                 socket_listing.request();
-                self.processes.sweep(unix_now_ms(), sink);
+                self.processes.sweep(Timestamp::now(), sink);
                 report_capture_drops(file, &mut drops, sink);
                 next_socket_poll = Instant::now() + self.poll_interval;
             }
@@ -259,7 +258,7 @@ impl FlowSources for PktapSources {
                     reported_socket_error = false;
                 }
                 Some((_, Err(error))) => {
-                    flows.expire_idle_udp(unix_now_ms(), sink);
+                    flows.expire_idle_udp(Timestamp::now(), sink);
                     if !reported_socket_error {
                         reported_socket_error = true;
                         sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
@@ -270,7 +269,7 @@ impl FlowSources for PktapSources {
                 }
                 None => {}
             }
-            self.processes.apply_changes(unix_now_ms(), sink);
+            self.processes.apply_changes(Timestamp::now(), sink);
             owners.processing();
             // The whole buffer is offered: `bpf(4)` requires a read of exactly the length
             // `BIOCGBLEN` gave. The device was opened with `O_NONBLOCK`, so a read with
@@ -299,7 +298,7 @@ impl FlowSources for PktapSources {
             let malformed = parse_bpf_buffer(
                 &buffer[..count],
                 &ReadClock {
-                    unix_ms: unix_now_ms(),
+                    read_at: Timestamp::now(),
                     event_time: |captured| sample?.event_time(captured),
                 },
                 owners,
@@ -348,7 +347,7 @@ impl SocketTablePoll {
         processes: &mut Processes<KernelProcesses>,
         sink: &EventSink,
     ) {
-        let timestamp = unix_now_ms();
+        let timestamp = Timestamp::now();
         processes.apply_changes(timestamp, sink);
         match socket_table(None) {
             Ok(table) => {

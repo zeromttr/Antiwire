@@ -216,6 +216,7 @@ mod tests {
     use crate::BackendErrorKind;
     use crate::endpoint_owner::{EndpointOwnerSource, take_publishing_turn};
     use netmetrics_core::endpoint_owner::endpoint_owners_available;
+    use netmetrics_core::test_support::moment;
     use netmetrics_core::{FlowKey, Protocol};
     use std::collections::{BTreeSet, VecDeque};
     use std::convert::Infallible;
@@ -390,7 +391,6 @@ mod tests {
 
     /// The process every fake flow belongs to.
     const PID: u32 = 7;
-    const TIMESTAMP: u64 = 1_000_000;
     const NATIVE: &str = "test-native";
 
     /// A flow from one fixed local address, told apart by `local_port`.
@@ -418,7 +418,7 @@ mod tests {
                     pid: PID,
                     unknown: None,
                     cookie: None,
-                    timestamp: TIMESTAMP,
+                    timestamp: moment(0),
                     start_key: 0,
                 });
             }
@@ -436,7 +436,7 @@ mod tests {
                     sink.emit(BackendEvent::Closed {
                         key: key(*port),
                         pid: 0,
-                        timestamp: TIMESTAMP,
+                        at: moment(0).at,
                     });
                 }
                 listed

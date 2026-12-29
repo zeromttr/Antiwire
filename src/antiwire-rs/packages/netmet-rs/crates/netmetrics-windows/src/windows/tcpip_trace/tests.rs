@@ -460,11 +460,6 @@ fn the_self_test_never_blocks_its_poll() {
     assert_eq!(test.poll(true), None, "a verdict is given once");
 }
 
-/// The `FILETIME` of `unix_ms`, as TCPIP's events carry it.
-fn logged(unix_ms: u64) -> i64 {
-    i64::try_from(crate::filetime::FILETIME_UNIX_EPOCH + unix_ms * 10_000).unwrap()
-}
-
 fn unverified_feed() -> OwnerFeed {
     OwnerFeed::new(Arc::default(), Arc::default())
 }
@@ -489,19 +484,20 @@ fn the_feed_records_connection_owners_only_while_verified() {
     let scoped: SocketAddr = "[fe80::1%7]:50001".parse().unwrap();
     let connected = |local, remote| owner(SocketAction::Connected { local, remote }, PID, SEQUENCE);
     let v4 = connected(mapped, remote());
-    feed.feed(&v4, logged(1_000), &sink);
+    let logged = ago(1_000);
+    feed.feed(&v4, logged, &sink);
     assert_eq!(receiver.try_iter().count(), 0);
 
     feed.owners.start_reading();
-    feed.feed(&v4, logged(1_000), &sink);
+    feed.feed(&v4, logged, &sink);
     feed.feed(
         &connected(scoped, "[fe80::2%7]:443".parse().unwrap()),
-        logged(1_000),
+        logged,
         &sink,
     );
     feed.feed(
         &owner(SocketAction::UdpBound { local: local() }, PID, SEQUENCE),
-        logged(1_000),
+        logged,
         &sink,
     );
     let v4_key = FlowKey {
@@ -524,14 +520,14 @@ fn the_feed_records_connection_owners_only_while_verified() {
         key,
         pid: PID,
         start_key: SEQUENCE,
-        timestamp: 1_000,
+        at: logged.at,
     };
     let bound = BackendEvent::UdpBound {
         local_addr: local().ip(),
         local_port: local().port(),
         pid: PID,
         start_key: SEQUENCE,
-        timestamp: 1_000,
+        at: logged.at,
     };
     assert_eq!(
         receiver.try_iter().collect::<Vec<_>>(),
@@ -542,7 +538,7 @@ fn the_feed_records_connection_owners_only_while_verified() {
         let recorded = owners.find(&key, Instant::now()).expect("recorded");
         assert_eq!(
             (recorded.pid, recorded.start_key, recorded.logged_at),
-            (PID, SEQUENCE, 1_000)
+            (PID, SEQUENCE, logged.at)
         );
     }
 }
@@ -566,8 +562,8 @@ fn a_record_the_cache_drops_keys_no_flow() {
             start_key,
         )
     };
-    feed.feed(&connected(PID, SEQUENCE + 1), logged(2_000), &sink);
-    feed.feed(&connected(PID, SEQUENCE), logged(1_000), &sink);
+    feed.feed(&connected(PID, SEQUENCE + 1), ago(1_000), &sink);
+    feed.feed(&connected(PID, SEQUENCE), ago(2_000), &sink);
     let keys: Vec<u64> = receiver
         .try_iter()
         .filter_map(|event| match event {
@@ -777,7 +773,7 @@ fn a_dropped_word_about_start_keys_is_sent_again() {
             Ok(Running)
         });
     let filler = || BackendEvent::ProcessEventsReached {
-        timestamp: 0,
+        at: start,
         lost_since: None,
     };
     let told = || {
@@ -863,26 +859,30 @@ fn udp_binds_name_their_sockets_until_closed_by_endpoint() {
         feed.feed(&owner, at, &sink);
     };
     bind(PID, SEQUENCE, ENDPOINT, ago(4_000));
-    assert_eq!(owners.udp_owner_at(local, ago(3_000)), None, "not read yet");
+    assert_eq!(
+        owners.udp_owner_at(local, ago(3_000).at),
+        None,
+        "not read yet"
+    );
 
     owners.start_reading();
     bind(PID, SEQUENCE, ENDPOINT, ago(4_000));
     bind(PID + 1, SEQUENCE + 1, ENDPOINT + 1, ago(2_000));
     owners.udp_closed(bound, ENDPOINT, ago(3_000), &sink);
     assert_eq!(
-        owners.udp_owner_at(local, ago(3_500)),
+        owners.udp_owner_at(local, ago(3_500).at),
         Some((PID, SEQUENCE))
     );
-    assert_eq!(owners.udp_owner_at(local, ago(2_500)), None);
+    assert_eq!(owners.udp_owner_at(local, ago(2_500).at), None);
     assert_eq!(
-        owners.udp_owner_at(local, ago(1_000)),
+        owners.udp_owner_at(local, ago(1_000).at),
         Some((PID + 1, SEQUENCE + 1))
     );
 
     owners.stop_reading();
-    assert_eq!(owners.udp_owner_at(local, ago(1_000)), None);
+    assert_eq!(owners.udp_owner_at(local, ago(1_000).at), None);
     owners.start_reading();
-    assert_eq!(owners.udp_owner_at(local, ago(1_000)), None);
+    assert_eq!(owners.udp_owner_at(local, ago(1_000).at), None);
 }
 
 /// The kernel can give a closed socket's endpoint object to the next socket bound on its
@@ -896,7 +896,7 @@ fn a_reused_endpoint_object_names_each_socket_in_turn() {
     let feed = unverified_feed();
     let owners = &feed.owners;
     let (sink, receiver) = EventSink::channel(16);
-    let at = |bound: SocketAddr, ms| owners.udp_owner_at(endpoint_of(bound), ago(ms));
+    let at = |bound: SocketAddr, ms| owners.udp_owner_at(endpoint_of(bound), ago(ms).at);
     let bind = |bound: SocketAddr, pid, start_key, ms| {
         let owner = SocketOwner {
             endpoint: ENDPOINT,
@@ -988,56 +988,65 @@ fn a_closed_udp_socket_is_told_with_its_process() {
             local_port: bound.port(),
             pid: PID,
             start_key: SEQUENCE,
-            closed_at: timestamp_unix_ms(closed_at),
+            closed_at: closed_at.at,
         })],
         "told once"
     );
     feed.owners.stop_reading();
 }
 
-/// The system clock was set back an hour after the session started, so every event it logs
-/// is stamped an hour ahead. Its binds and closes are still recorded, each when it happened,
-/// and none makes TCPIP forget the others.
+/// The system clock was set after the session started, forward or back, by a little or by
+/// hours, so every event the session logs is stamped that far off. A socket bound, used and
+/// closed within milliseconds is still its process's at each query it made, and nobody's
+/// before its bind or after its close, and the collector is told when it did each.
 #[test]
-fn binds_stamped_ahead_of_the_system_clock_are_recorded() {
+fn a_short_lived_socket_keeps_its_owner_however_the_system_clock_was_set() {
+    const HOUR: i64 = 60 * 60 * 1_000;
     let _turn = publishing_turn();
     let feed = unverified_feed();
     let owners = &feed.owners;
-    let (sink, _receiver) = EventSink::channel(16);
+    let (sink, receiver) = EventSink::channel(64);
     owners.start_reading();
-    let ahead = |ms: i64| ago(ms - 60 * 60 * 1_000);
-    let first: SocketAddr = "192.0.2.1:55023".parse().unwrap();
-    let second: SocketAddr = "192.0.2.1:55024".parse().unwrap();
-    // One of the session's events comes at once, which tells how far ahead it runs.
-    owners.udp_closed(second, ENDPOINT + 1, ahead(0), &sink);
-    for (local, ms) in [(first, 5_000), (second, 4_000)] {
-        let bound = owner(SocketAction::UdpBound { local }, PID, SEQUENCE);
-        feed.feed(
-            &SocketOwner {
-                endpoint: ENDPOINT,
-                ..bound
-            },
-            ahead(ms),
-            &sink,
+    let steps = [0, 390, 1_613, -400, -770, -1_946, 8 * HOUR, -8 * HOUR];
+    for (port, set_by_ms) in (55_040..).zip(steps) {
+        let clock = SessionClock::before_a_step(Duration::from_secs(10), set_by_ms);
+        let now = crate::filetime::filetime_now();
+        let stamped = |ms: i64| clock.event_time(now - (ms + set_by_ms) * 10_000);
+        let local = SocketAddr::new("192.0.2.1".parse().unwrap(), port);
+        let bound = SocketOwner {
+            endpoint: ENDPOINT,
+            ..owner(SocketAction::UdpBound { local }, PID, SEQUENCE)
+        };
+        feed.feed(&bound, stamped(1_020), &sink);
+        owners.udp_closed(local, ENDPOINT, stamped(1_000), &sink);
+        let at = |ms| owners.udp_owner_at(endpoint_of(local), ago(ms).at);
+        assert_eq!(
+            [at(1_030), at(1_010), at(980)],
+            [None, Some((PID, SEQUENCE)), None],
+            "set by {set_by_ms} ms"
         );
+        let placed = |told: Instant, ms| {
+            let error = netmetrics_core::time_between(told, ago(ms).at);
+            assert!(error < Duration::from_millis(500), "set by {set_by_ms} ms");
+        };
+        for event in receiver.try_iter() {
+            match event {
+                BackendEvent::UdpBound { at, .. } => placed(at, 1_020),
+                BackendEvent::UdpClosed(closed) => placed(closed.closed_at, 1_000),
+                _ => {}
+            }
+        }
     }
-    owners.udp_closed(first, ENDPOINT, ahead(2_000), &sink);
-    let at = |local, ms| owners.udp_owner_at(endpoint_of(local), ago(ms));
-    let named = Some((PID, SEQUENCE));
-    assert_eq!(
-        [at(first, 6_000), at(first, 3_000), at(first, 1_000)],
-        [None, named, None]
-    );
-    assert_eq!([at(second, 4_500), at(second, 1_000)], [None, named]);
+    owners.stop_reading();
 }
 
-/// `ago` milliseconds before now, as a `FILETIME`.
-fn ago(ms: i64) -> i64 {
-    crate::filetime::filetime_now() - ms * 10_000
+/// The time of an event of `ms` milliseconds ago.
+fn ago(ms: u64) -> EventTime {
+    EventTime::ago(ms)
 }
 
 /// Binds the UDP socket at `local`, for this process, `ms` milliseconds ago, through `feed`.
-fn bind_udp(feed: &OwnerFeed, local: SocketAddr, ms: i64, sink: &EventSink) {
+fn bind_udp(feed: &OwnerFeed, local: SocketAddr, ms: u64, sink: &EventSink) {
     let owner = SocketOwner {
         endpoint: ENDPOINT,
         ..owner(SocketAction::UdpBound { local }, PID, SEQUENCE)
@@ -1074,19 +1083,19 @@ fn a_missed_bind_asks_for_one_flush_for_its_port_until_a_bind() {
     owners.start_reading();
 
     for _ in 0..3 {
-        assert_eq!(owners.udp_owner_at(endpoint_of(first), ago(10)), None);
+        assert_eq!(owners.udp_owner_at(endpoint_of(first), ago(10).at), None);
     }
     assert_eq!(flushes(), 1, "one port");
-    assert_eq!(owners.udp_owner_at(endpoint_of(second), ago(10)), None);
+    assert_eq!(owners.udp_owner_at(endpoint_of(second), ago(10).at), None);
     assert_eq!(flushes(), 2, "another port");
 
     bind_udp(&feed, first, 5, &sink);
     assert_eq!(
-        owners.udp_owner_at(endpoint_of(first), ago(1)),
+        owners.udp_owner_at(endpoint_of(first), ago(1).at),
         Some((PID, SEQUENCE))
     );
     assert_eq!(flushes(), 2, "a hit");
-    assert_eq!(owners.udp_owner_at(endpoint_of(first), ago(10)), None);
+    assert_eq!(owners.udp_owner_at(endpoint_of(first), ago(10).at), None);
     assert_eq!(flushes(), 3, "a miss after the port's bind");
 }
 
@@ -1145,7 +1154,7 @@ fn a_session_that_lost_events_forgets_its_udp_owners() {
         bind_udp(&feed, bound, 5, &sink);
         source.report_losses(&sink);
         feed.owners
-            .udp_owner_at(endpoint_of(bound), ago(1))
+            .udp_owner_at(endpoint_of(bound), ago(1).at)
             .is_some()
     }
     let _turn = publishing_turn();
@@ -1162,9 +1171,13 @@ fn publishing_turn() -> MutexGuard<'static, ()> {
 
 /// What an endpoint owner lookup of `local` at `ms` milliseconds ago answers, waiting up to
 /// `wait` for TCPIP.
-fn looked_up(local: SocketAddr, ms: i64, wait: Duration) -> netmetrics_core::EndpointOwner {
-    let at = crate::filetime::filetime_instant(ago(ms)).expect("a recent time");
-    netmetrics_core::endpoint_owner::endpoint_owner_at(Protocol::Udp, endpoint_of(local), at, wait)
+fn looked_up(local: SocketAddr, ms: u64, wait: Duration) -> netmetrics_core::EndpointOwner {
+    netmetrics_core::endpoint_owner::endpoint_owner_at(
+        Protocol::Udp,
+        endpoint_of(local),
+        ago(ms).at,
+        wait,
+    )
 }
 
 /// Both protocols share the lifecycle of the verified session.
@@ -1204,11 +1217,10 @@ fn endpoint_lookups_follow_the_verified_session() {
         feed.feed(&owner(action, pid, SEQUENCE), ago(ms), &sink);
     };
     let tcp = |address, ms| {
-        let at = filetime_instant(ago(ms)).unwrap();
         netmetrics_core::endpoint_owner::endpoint_owner_at(
             Protocol::Tcp,
             endpoint_of(address),
-            at,
+            ago(ms).at,
             Duration::ZERO,
         )
     };
@@ -1278,24 +1290,6 @@ fn a_waiting_lookup_is_answered_by_a_bind_delivered_meanwhile() {
     feed.owners.stop_reading();
 }
 
-#[test]
-fn a_close_without_a_usable_time_cannot_leave_an_old_owner_for_the_marker() {
-    use netmetrics_core::EndpointOwner;
-    let _turn = publishing_turn();
-    let feed = unverified_feed();
-    let (sink, _receiver) = EventSink::channel(16);
-    let bound = "192.0.2.1:55032".parse().unwrap();
-    feed.owners.start_reading();
-    bind_udp(&feed, bound, 2_000, &sink);
-    assert_eq!(
-        looked_up(bound, 10, Duration::ZERO),
-        EndpointOwner::Resolved(PID)
-    );
-    feed.owners.udp_closed(bound, ENDPOINT, 0, &sink);
-    assert_eq!(looked_up(bound, 10, Duration::ZERO), EndpointOwner::Behind);
-    feed.owners.stop_reading();
-}
-
 fn owner_poll_fixture() -> (TcpipOwners, crate::owner_module::CookiePoller) {
     let poller = crate::owner_module::CookiePoller::new(
         Arc::default(),
@@ -1352,7 +1346,7 @@ fn quiet_socket_poll_cost() {
     let (sink, _events) = EventSink::channel(65536);
     let poll = |poller: &mut crate::owner_module::CookiePoller, tcp, udp| {
         poller
-            .poll(&sink, netmetrics_core::unix_now_ms(), tcp, udp)
+            .poll(&sink, netmetrics_core::Timestamp::now(), tcp, udp)
             .unwrap();
     };
     for _ in 0..3 {

@@ -185,7 +185,7 @@ impl DnsQueryCorrelator {
             resolver_pid: event.caller.resolver_pid,
             activity_id: event.correlation.activity_id,
             query_blob: event.correlation.query_blob,
-            timestamp_ms: event.timestamp,
+            timestamp_ms: event.timestamp.unix_ms,
         };
 
         let mut lock = self.entries.lock();
@@ -449,6 +449,7 @@ mod tests {
     use crate::test_support::query_event;
     use crate::timestamps::from_unix_ms;
     use netmetrics_core::DnsCorrelationId;
+    use netmetrics_core::test_support::moment;
 
     #[test]
     fn single_query_correlates_to_requesting_pid() {
@@ -461,7 +462,7 @@ mod tests {
             Some(4242),
             Some(1000),
             DnsCorrelationId::default(),
-            now_ms,
+            moment(now_ms),
         ));
 
         // Query arrives from socket owned by Dnscache (pid 1000)
@@ -488,7 +489,7 @@ mod tests {
             Some(4242),
             Some(1000),
             DnsCorrelationId::default(),
-            now_ms,
+            moment(now_ms),
         ));
 
         // Query 2: from PID 9999 via resolver PID 2000
@@ -498,7 +499,7 @@ mod tests {
             Some(9999),
             Some(2000),
             DnsCorrelationId::default(),
-            now_ms,
+            moment(now_ms),
         ));
 
         // Correlate with socket owner 1000
@@ -520,7 +521,7 @@ mod tests {
             Some(4242),
             None,
             DnsCorrelationId::default(),
-            now_ms,
+            moment(now_ms),
         ));
 
         let result = correlator.correlate("example.com", 1000, Some(from_unix_ms(now_ms).unwrap()));
@@ -541,7 +542,7 @@ mod tests {
             Some(4242),
             None,
             DnsCorrelationId::default(),
-            now_ms,
+            moment(now_ms),
         ));
 
         let result = correlator.correlate("example.com", 4242, Some(from_unix_ms(now_ms).unwrap()));
@@ -562,7 +563,7 @@ mod tests {
             Some(1111),
             Some(1000),
             DnsCorrelationId::default(),
-            now_ms,
+            moment(now_ms),
         ));
         correlator.record_query(&query_event(
             "shared.example",
@@ -570,7 +571,7 @@ mod tests {
             Some(2222),
             Some(1000),
             DnsCorrelationId::default(),
-            now_ms,
+            moment(now_ms),
         ));
 
         let result =
@@ -592,7 +593,7 @@ mod tests {
             Some(4242),
             Some(1000),
             DnsCorrelationId::default(),
-            now_ms,
+            moment(now_ms),
         ));
 
         // Block event happens 10 seconds later
@@ -619,7 +620,7 @@ mod tests {
             Some(4242),
             Some(1000),
             DnsCorrelationId::default(),
-            1_000_000,
+            moment(1_000_000),
         ));
 
         let result = correlator.correlate(
@@ -686,7 +687,7 @@ mod tests {
                     Some(pid),
                     None,
                     DnsCorrelationId::default(),
-                    target_ms - offset,
+                    moment(target_ms - offset),
                 ));
             }
             let result = correlator.correlate(domain, 0, Some(from_unix_ms(target_ms).unwrap()));
@@ -715,7 +716,7 @@ mod tests {
             Some(4242),
             None,
             correlation,
-            now_ms,
+            moment(now_ms),
         ));
         // Response event for the same activity: the header PID is Dnscache.
         correlator.record_query(&query_event(
@@ -724,7 +725,7 @@ mod tests {
             Some(1000),
             None,
             correlation,
-            now_ms,
+            moment(now_ms),
         ));
 
         let result =
@@ -752,7 +753,7 @@ mod tests {
                     activity_id: Some(activity),
                     query_blob: None,
                 },
-                now_ms,
+                moment(now_ms),
             ));
         }
 
@@ -771,7 +772,7 @@ mod tests {
         let correlator = DnsQueryCorrelator::default();
         let target_ms = 1_000_000;
         let window = DEFAULT_CORRELATION_WINDOW_MS;
-        for (pid, timestamp) in [
+        for (pid, asked_ms) in [
             (3333, target_ms + CLOCK_SKEW_TOLERANCE_MS + 1),
             (1111, target_ms - window),
             (2222, target_ms - window - 1),
@@ -782,7 +783,7 @@ mod tests {
                 Some(pid),
                 None,
                 DnsCorrelationId::default(),
-                timestamp,
+                moment(asked_ms),
             ));
         }
         let timestamps: Vec<_> = correlator
@@ -808,7 +809,7 @@ mod tests {
     fn a_query_after_the_block_counts_only_within_the_clock_skew() {
         let target_ms = 1_000_000;
         let block_time = from_unix_ms(target_ms).unwrap();
-        let caller_at = |timestamp| {
+        let caller_at = |asked_ms| {
             let correlator = DnsQueryCorrelator::default();
             correlator.record_query(&query_event(
                 "later.example",
@@ -816,7 +817,7 @@ mod tests {
                 Some(4444),
                 None,
                 DnsCorrelationId::default(),
-                timestamp,
+                moment(asked_ms),
             ));
             correlator
                 .correlate("later.example", 0, Some(block_time))
@@ -840,7 +841,7 @@ mod tests {
             None,
             Some(3000),
             DnsCorrelationId::default(),
-            now_ms,
+            moment(now_ms),
         ));
         correlator.record_query(&query_event(
             "direct.example",
@@ -848,7 +849,7 @@ mod tests {
             Some(3000),
             None,
             DnsCorrelationId::default(),
-            now_ms,
+            moment(now_ms),
         ));
 
         let result =

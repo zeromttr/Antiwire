@@ -6,6 +6,7 @@ use super::tables::{
 };
 use super::*;
 use arc_swap::ArcSwap;
+use netmetrics_core::test_support::moment;
 use netmetrics_core::{Protocol, TcpState};
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashSet;
@@ -122,9 +123,9 @@ fn first_tcp_poll_opens_a_flow_and_later_polls_only_learn_the_cookie() {
         value: 7,
         source: CookieSource::WindowsCreateTimestamp,
     };
-    let opened = tcp_table_event(true, key, 42, cookie, 1);
+    let opened = tcp_table_event(true, key, 42, cookie, moment(1));
     assert!(matches!(opened, BackendEvent::Opened { pid: 42, .. }));
-    let learned = tcp_table_event(false, key, 42, cookie, 2);
+    let learned = tcp_table_event(false, key, 42, cookie, moment(2));
     assert!(matches!(
         learned,
         BackendEvent::CookieResolved { pid: 42, .. }
@@ -165,7 +166,7 @@ fn startup_seed_opens_only_established_and_close_wait() {
             seen_key(&owners),
             seen.pid,
             seen.cookie(),
-            1,
+            moment(1),
         );
         assert!(matches!(event, BackendEvent::CookieResolved { .. }));
     }
@@ -192,11 +193,17 @@ fn rejected_seed_open_is_retried_as_an_open() {
         established: true,
     };
     let mut pending = HashSet::new();
-    assert!(sink.emit(tcp_table_event(true, key, seen.pid, seen.cookie(), 1)));
-    emit_tcp_table_row(&sink, &mut pending, true, key, seen, 2);
+    assert!(sink.emit(tcp_table_event(
+        true,
+        key,
+        seen.pid,
+        seen.cookie(),
+        moment(1)
+    )));
+    emit_tcp_table_row(&sink, &mut pending, true, key, seen, moment(2));
     assert!(pending.contains(&key));
     let _ = receiver.try_recv().expect("first event");
-    emit_tcp_table_row(&sink, &mut pending, true, key, seen, 3);
+    emit_tcp_table_row(&sink, &mut pending, true, key, seen, moment(3));
     assert!(!pending.contains(&key));
     assert!(matches!(
         receiver.try_recv(),
@@ -242,13 +249,11 @@ fn a_fallback_connection_that_ended_before_etw_started_is_closed() {
     poller.working_tcp.insert(alive, seen(true));
     poller.working_tcp.insert(finishing, seen(false));
 
-    poller.close_ended_fallback_flows(&sink, 9);
+    poller.close_ended_fallback_flows(&sink, moment(9).at);
     let mut closed: Vec<u16> = receiver
         .try_iter()
         .map(|event| match event {
-            BackendEvent::Closed {
-                key, timestamp: 9, ..
-            } => key.local_port,
+            BackendEvent::Closed { key, at, .. } if at == moment(9).at => key.local_port,
             other => panic!("unexpected {other:?}"),
         })
         .collect();
@@ -256,7 +261,7 @@ fn a_fallback_connection_that_ended_before_etw_started_is_closed() {
     assert_eq!(closed, [2, 3]);
     assert!(poller.fallback_tcp.is_empty(), "each is settled once");
 
-    poller.close_ended_fallback_flows(&sink, 10);
+    poller.close_ended_fallback_flows(&sink, moment(10).at);
     assert!(receiver.try_recv().is_err());
 }
 
@@ -265,18 +270,18 @@ fn a_rejected_fallback_close_is_retried_at_the_next_poll() {
     let (sink, receiver) = EventSink::channel(1);
     let mut poller = poller_after_fallback(HashSet::from([fallback_key(1), fallback_key(2)]));
 
-    poller.close_ended_fallback_flows(&sink, 9);
+    poller.close_ended_fallback_flows(&sink, moment(9).at);
     assert_eq!(poller.fallback_tcp.len(), 1, "the full channel keeps one");
     assert!(matches!(
         receiver.try_recv(),
         Ok(BackendEvent::Closed { .. })
     ));
 
-    poller.close_ended_fallback_flows(&sink, 10);
+    poller.close_ended_fallback_flows(&sink, moment(10).at);
     assert!(poller.fallback_tcp.is_empty());
     assert!(matches!(
         receiver.try_recv(),
-        Ok(BackendEvent::Closed { timestamp: 10, .. })
+        Ok(BackendEvent::Closed { at, .. }) if at == moment(10).at
     ));
 }
 
@@ -325,6 +330,15 @@ fn ingest_tcp4_writes_rows_directly_into_the_working_map() {
     assert_eq!(seen.created, 133_000_000);
 }
 
+/// A reading at `valid_through`, by a system clock nothing has set.
+fn reading(valid_through: i64) -> Reading {
+    Reading {
+        valid_through,
+        read_at: valid_through,
+        clock_set_by: 0,
+    }
+}
+
 /// Fills a snapshot as the poller does: from the one it replaces.
 trait Repoll<K, V> {
     /// Makes this the snapshot of a poll at `now` that listed `live`, observed at
@@ -352,7 +366,8 @@ impl Repoll<FlowKey, TcpSeen> for TcpOwnerSnapshot {
     ) {
         let previous = std::mem::take(self);
         let listeners = &previous.listeners;
-        self.refresh(&previous, live, listeners, valid_through, now, validity);
+        let reading = reading(valid_through);
+        self.refresh(&previous, live, listeners, reading, now, validity);
     }
 }
 
@@ -367,7 +382,7 @@ impl Repoll<(IpAddr, u16), UdpBind> for UdpOwnerSnapshot {
         let previous = std::mem::take(self);
         let binds = &previous.binds;
         self.binds
-            .refresh(binds, live, valid_through, now, validity);
+            .refresh(binds, live, reading(valid_through), now, validity);
     }
 }
 
@@ -396,7 +411,7 @@ impl UdpOwnerSnapshot {
 /// A snapshot with no sockets whose observation reaches `valid_until`.
 fn listening_until(valid_until: i64) -> TcpOwnerSnapshot {
     let mut snapshot = TcpOwnerSnapshot::default();
-    *snapshot.owners.valid_until.get_mut() = valid_until;
+    snapshot.repoll(&HashMap::new(), valid_until, Duration::ZERO);
     snapshot
 }
 
@@ -445,6 +460,51 @@ fn a_live_owner_matches_events_within_its_observed_lifetime() {
             pid,
             "UDP {event}"
         );
+    }
+}
+
+/// A row dates its socket by the system clock, which can be set between the socket's
+/// creation, a poll, and the event. Its owner is still found, from the poll that lists the
+/// socket to the one that no longer does, and no other event is taken for its own.
+#[test]
+fn a_sockets_owner_is_found_however_the_system_clock_was_set() {
+    const HOUR: i64 = 60 * 60 * 10_000_000;
+    const SECOND: i64 = 10_000_000;
+    let (_, key) = tcp_owner_snapshot(100, 200);
+    let created = 10 * HOUR;
+    let (listed, gone) = (created + 10 * SECOND, created + 20 * SECOND);
+    for clock_set_by in [0, HOUR, -HOUR] {
+        // Whether the clock was set before the socket was created or after.
+        for dated in [created, created + clock_set_by] {
+            let read = |at| Reading {
+                clock_set_by,
+                ..reading(at)
+            };
+            let row = TcpSeen {
+                pid: 4242,
+                created: dated,
+                established: true,
+            };
+            let mut open = TcpOwnerSnapshot::default();
+            let (live, none) = (HashMap::from([(key, row)]), HashMap::new());
+            let now = Instant::now();
+            let previous = TcpOwnerSnapshot::default();
+            let validity = Duration::from_secs(1);
+            open.refresh(&previous, &live, &none, read(listed), now, validity);
+            let mut closed = TcpOwnerSnapshot::default();
+            closed.refresh(&open, &HashMap::new(), &none, read(gone), now, validity);
+            for (table, last) in [(&open, listed + SECOND), (&closed, gone)] {
+                let named = |at| table.lookup(&key, at).map(|owner| owner.pid);
+                let said = format!("set by {clock_set_by}, dated {dated}");
+                assert_eq!(named(listed), Some(4242), "{said}");
+                assert_eq!(named(last), Some(4242), "{said}");
+                assert_eq!(named(last + CLOCK_SKEW + 1), None, "{said}");
+                if dated == created + clock_set_by {
+                    assert_eq!(named(created), Some(4242), "{said}");
+                    assert_eq!(named(created - CLOCK_SKEW - 1), None, "{said}");
+                }
+            }
+        }
     }
 }
 
@@ -507,9 +567,11 @@ fn a_check_that_skips_its_reads_keeps_the_published_tables_current() {
         [by_tuple, by_port.map(|owner| owner.pid)]
     };
     let (sink, _receiver) = EventSink::channel(8);
-    let now = crate::filetime::filetime_now();
+    let now = steady_filetime(Instant::now());
     assert_eq!(owners(now), [None, None], "read long ago");
-    poller.poll(&sink, 1, false, false).expect("reads nothing");
+    poller
+        .poll(&sink, moment(1), false, false)
+        .expect("reads nothing");
     let next_check = valid_until(now, interval);
     assert_eq!(owners(next_check + 1), [Some(4242), Some(4242)]);
     assert_eq!(owners(valid_until(now, interval * 60)), [None, None]);
@@ -1368,6 +1430,7 @@ fn at_the_closed_owner_bound_the_ones_whose_grace_ends_first_are_dropped() {
         let (key, seen) = tcp_seen_on(port, 100);
         let closed = Closed {
             owner: seen,
+            opened: 100,
             valid_through: 200,
             keep_until: keep_until(port),
         };
@@ -1390,6 +1453,7 @@ fn at_the_closed_owner_bound_the_ones_whose_grace_ends_first_are_dropped() {
     for port in 1..=bound {
         let closed = Closed {
             owner: UdpBind::Unique(on(port)),
+            opened: 100,
             valid_through: 200,
             keep_until: keep_until(port),
         };
@@ -1441,7 +1505,7 @@ fn a_complete_poll_supplies_both_protocols_with_original_capture_times() {
     let mut poller = poller_after_fallback(HashSet::new());
     let (sink, _events) = EventSink::channel(256);
     let since = Instant::now();
-    poller.poll(&sink, 0, true, true).unwrap();
+    poller.poll(&sink, moment(0), true, true).unwrap();
     for (protocol, addr) in [
         (Protocol::Tcp, listener.local_addr().unwrap()),
         (Protocol::Udp, udp.local_addr().unwrap()),

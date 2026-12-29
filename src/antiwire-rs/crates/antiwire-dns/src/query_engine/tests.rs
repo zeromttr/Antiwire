@@ -358,7 +358,10 @@ fn spy_engine() -> QueryEngine<AllowAll> {
 
 /// Hints as `(pid, query, ttl_ms)`, and separately when each was answered.
 #[derive(Default)]
-struct RecordingHints(Mutex<Vec<(u32, String, u64)>>, Mutex<Vec<u64>>);
+struct RecordingHints(
+    Mutex<Vec<(u32, String, u64)>>,
+    Mutex<Vec<netmetrics_core::Timestamp>>,
+);
 
 impl crate::DnsHintSink for RecordingHints {
     fn record_hint(
@@ -367,10 +370,10 @@ impl crate::DnsHintSink for RecordingHints {
         query: &str,
         _answers: &[std::net::IpAddr],
         ttl_ms: u64,
-        answered_at_ms: u64,
+        answered_at: netmetrics_core::Timestamp,
     ) {
         self.0.lock().push((pid, query.to_owned(), ttl_ms));
-        self.1.lock().push(answered_at_ms);
+        self.1.lock().push(answered_at);
     }
 
     fn record_resolution(&self, _query: &str, _answers: &[std::net::IpAddr]) {}
@@ -425,7 +428,7 @@ fn cached_hint_uses_the_ttl_sent_to_the_client() {
     engine.owner_worker.settle();
 
     assert_eq!(&*hints.0.lock(), &[(0, "hint.example".to_owned(), 1_000)]);
-    let answered_at = hints.1.lock()[0];
+    let answered_at = hints.1.lock()[0].unix_ms;
     assert!(
         (before..=after).contains(&answered_at),
         "the hint is stamped when the answer was served: {before} <= {answered_at} <= {after}"
@@ -885,6 +888,7 @@ mod ai_gate {
             _ownership: netmetrics::Ownership,
             blocklist_names: &[String],
             _timestamp: time::OffsetDateTime,
+            _at: std::time::Instant,
         ) {
             *self.names.lock().expect("names") = blocklist_names.to_vec();
         }
@@ -1426,6 +1430,7 @@ mod new_domain_gate {
             _ownership: netmetrics::Ownership,
             blocklist_names: &[String],
             _timestamp: time::OffsetDateTime,
+            _at: std::time::Instant,
         ) {
             *self.names.lock().expect("names") = blocklist_names.to_vec();
         }

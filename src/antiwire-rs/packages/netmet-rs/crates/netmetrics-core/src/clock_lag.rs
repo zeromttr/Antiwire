@@ -1,140 +1,82 @@
-//! How far a source's event times run behind the system clock.
+//! How long after a source's events happened they are decoded.
 //!
-//! Some sources stamp events on a clock of their own and convert to wall time
-//! from a reference taken when they started. Windows kernel ETW is one: it uses
-//! the performance counter. Process creation times and socket-table times are
-//! system time, which the time service keeps adjusting, so the two can separate
-//! over a long-running session, and comparisons between them go wrong.
-//!
-//! Each event's time is compared with the system time it is decoded at. That
-//! gap is delivery latency plus drift. Its minimum over a window is close to the
-//! drift alone, because the quickest-delivered events have almost no latency.
-//! How far that minimum has moved since the session's first window is the drift.
+//! Each event's delay is delivery latency plus whatever the event waited behind others. Its
+//! minimum over a window is what even the quickest event of that window waited, so one slow
+//! event does not show, and a source that has fallen behind does.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-/// Minimum event-to-decode gaps a [`ClockLagGauge`] has measured.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ClockLag {
-    /// Smallest gap in the newest completed window, in milliseconds. Positive
-    /// means event times run behind the system clock.
-    pub latest_ms: Option<i64>,
-    /// Smallest gap in the session's first completed window.
-    pub baseline_ms: Option<i64>,
-    /// Windows completed since the session started.
-    pub windows: u64,
-}
+const NONE: u64 = u64::MAX;
 
-impl ClockLag {
-    /// How far event times have moved against the system clock since the
-    /// session started, in milliseconds. Positive means they now run further
-    /// behind it.
-    #[must_use]
-    pub fn drift_ms(&self) -> Option<i64> {
-        Some(self.latest_ms?.saturating_sub(self.baseline_ms?))
-    }
-}
-
-const NONE: i64 = i64::MIN;
-
-/// Lock-free minimum-gap tracker, cheap enough to feed from every event.
+/// Lock-free minimum-delay tracker, cheap enough to feed from every event.
 #[derive(Debug)]
 pub struct ClockLagGauge {
-    window_ms: u64,
+    window: Duration,
+    /// What the window starts are counted from: the first event ever observed.
+    origin: OnceLock<Instant>,
+    /// When the open window started, in milliseconds after `origin`.
     window_start_ms: AtomicU64,
-    current_min_ms: AtomicI64,
-    latest_ms: AtomicI64,
-    baseline_ms: AtomicI64,
-    windows: AtomicU64,
+    current_min_ms: AtomicU64,
+    latest_ms: AtomicU64,
 }
 
 impl ClockLagGauge {
-    /// A gauge that closes a window every `window_ms`.
+    /// A gauge that closes a window every `window`.
     #[must_use]
-    pub const fn new(window_ms: u64) -> Self {
+    pub const fn new(window: Duration) -> Self {
         Self {
-            window_ms,
-            window_start_ms: AtomicU64::new(0),
-            current_min_ms: AtomicI64::new(i64::MAX),
-            latest_ms: AtomicI64::new(NONE),
-            baseline_ms: AtomicI64::new(NONE),
-            windows: AtomicU64::new(0),
+            window,
+            origin: OnceLock::new(),
+            window_start_ms: AtomicU64::new(NONE),
+            current_min_ms: AtomicU64::new(NONE),
+            latest_ms: AtomicU64::new(NONE),
         }
     }
 
-    /// Starts a new session at `now_ms`: a restarted source converts from a new
-    /// reference, so earlier measurements no longer apply.
-    pub fn reset(&self, now_ms: u64) {
-        self.window_start_ms.store(now_ms, Ordering::Relaxed);
-        self.current_min_ms.store(i64::MAX, Ordering::Relaxed);
+    /// Starts over, for a restarted source: what the last one measured no longer applies.
+    pub fn reset(&self) {
+        self.window_start_ms.store(NONE, Ordering::Relaxed);
+        self.current_min_ms.store(NONE, Ordering::Relaxed);
         self.latest_ms.store(NONE, Ordering::Relaxed);
-        self.baseline_ms.store(NONE, Ordering::Relaxed);
-        self.windows.store(0, Ordering::Relaxed);
     }
 
-    /// Records an event stamped `event_ms` and decoded at `now_ms`, both Unix
-    /// milliseconds.
-    pub fn observe(&self, event_ms: u64, now_ms: u64) {
-        let gap = i64::try_from(i128::from(now_ms) - i128::from(event_ms)).unwrap_or(NONE);
-        if gap == NONE {
-            return;
-        }
+    /// Records an event that happened at `event` and was decoded at `now`.
+    pub fn observe(&self, event: Instant, now: Instant) {
+        let origin = *self.origin.get_or_init(|| now);
+        let now_ms = millis(now.saturating_duration_since(origin));
         let start = self.window_start_ms.load(Ordering::Relaxed);
-        if start == 0 {
-            // First event since construction without a reset.
-            let _ = self.window_start_ms.compare_exchange(
-                0,
-                now_ms,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-        } else if now_ms.saturating_sub(start) >= self.window_ms
-            && self
-                .window_start_ms
+        let start_window = || {
+            self.window_start_ms
                 .compare_exchange(start, now_ms, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
-        {
+        };
+        if start == NONE {
+            start_window();
+        } else if now_ms.saturating_sub(start) >= millis(self.window) && start_window() {
             // Only the thread that moved the window closes it.
-            let closed = self.current_min_ms.swap(i64::MAX, Ordering::Relaxed);
-            if closed != i64::MAX {
-                self.latest_ms.store(closed, Ordering::Relaxed);
-                let _ = self.baseline_ms.compare_exchange(
-                    NONE,
-                    closed,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-                self.windows.fetch_add(1, Ordering::Relaxed);
-            }
+            let closed = self.current_min_ms.swap(NONE, Ordering::Relaxed);
+            self.latest_ms.store(closed, Ordering::Relaxed);
         }
-        self.current_min_ms.fetch_min(gap, Ordering::Relaxed);
+        self.current_min_ms.fetch_min(
+            millis(now.saturating_duration_since(event)),
+            Ordering::Relaxed,
+        );
     }
 
-    /// How far event times run ahead of the system clock, in milliseconds: zero when none
-    /// came stamped later than it was decoded. No event is delivered before it happens, so
-    /// unlike a lag, which a slow delivery causes too, a lead is the clocks'. It is taken
-    /// from the open window as well as the last one closed, so that the event just observed
-    /// never leads by more.
+    /// The smallest delay in the newest completed window, or `None` before one completed.
     #[must_use]
-    pub fn ahead_ms(&self) -> u64 {
-        let current = self.current_min_ms.load(Ordering::Relaxed);
-        let gap = self
-            .snapshot()
-            .latest_ms
-            .map_or(current, |latest| latest.min(current));
-        u64::try_from(gap.saturating_neg()).unwrap_or(0)
+    pub fn latest(&self) -> Option<Duration> {
+        Some(self.latest_ms.load(Ordering::Relaxed))
+            .filter(|ms| *ms != NONE)
+            .map(Duration::from_millis)
     }
+}
 
-    /// The minimums measured so far.
-    #[must_use]
-    pub fn snapshot(&self) -> ClockLag {
-        let load = |value: &AtomicI64| Some(value.load(Ordering::Relaxed)).filter(|v| *v != NONE);
-        ClockLag {
-            latest_ms: load(&self.latest_ms),
-            baseline_ms: load(&self.baseline_ms),
-            windows: self.windows.load(Ordering::Relaxed),
-        }
-    }
+/// `duration` in whole milliseconds, less than [`NONE`].
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).map_or(NONE - 1, |ms| ms.min(NONE - 1))
 }
 
 #[cfg(test)]
@@ -142,63 +84,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_minimum_gap_per_window_tracks_drift_from_the_first_window() {
-        let gauge = ClockLagGauge::new(1_000);
-        gauge.reset(10_000);
-        // First window: delivery latency 3..40 ms, so its minimum is 3.
-        for (event, now) in [(10_000, 10_040), (10_100, 10_103), (10_500, 10_520)] {
-            gauge.observe(event, now);
+    fn the_latest_is_the_least_delay_of_the_last_window_that_closed() {
+        let gauge = ClockLagGauge::new(Duration::from_secs(1));
+        let start = Instant::now();
+        let observe = |happened_ms, decoded_ms| {
+            let at = |ms| start + Duration::from_millis(ms);
+            gauge.observe(at(happened_ms), at(decoded_ms));
+        };
+        for (happened, decoded) in [(0, 40), (100, 103), (500, 520)] {
+            observe(happened, decoded);
         }
-        assert_eq!(gauge.snapshot().latest_ms, None, "no window closed yet");
-        // Events now arrive 250 ms behind as well: the clock has drifted.
-        for (event, now) in [(10_800, 11_060), (11_000, 11_253), (11_500, 11_900)] {
-            gauge.observe(event, now);
+        assert_eq!(gauge.latest(), None, "no window closed yet");
+        // Every event of the next window waited 250 ms behind others.
+        for (happened, decoded) in [(800, 1_060), (1_000, 1_253), (1_500, 1_900)] {
+            observe(happened, decoded);
         }
-        gauge.observe(12_000, 12_300); // closes the second window
-        let lag = gauge.snapshot();
-        assert_eq!(lag.baseline_ms, Some(3));
-        assert_eq!(lag.latest_ms, Some(253));
-        assert_eq!(lag.windows, 2);
-        assert_eq!(lag.drift_ms(), Some(250));
+        assert_eq!(gauge.latest(), Some(Duration::from_millis(3)));
+        observe(2_000, 2_300);
+        assert_eq!(gauge.latest(), Some(Duration::from_millis(253)));
     }
 
     #[test]
-    fn event_times_ahead_of_the_system_clock_are_a_negative_gap() {
-        let gauge = ClockLagGauge::new(1_000);
-        gauge.reset(10_000);
-        gauge.observe(10_020, 10_000);
-        gauge.observe(11_500, 11_500);
-        assert_eq!(gauge.snapshot().latest_ms, Some(-20));
-    }
-
-    /// The lead is known from its first event, outlives the window it was measured in, and
-    /// goes once events have stopped leading for a whole window.
-    #[test]
-    fn a_lead_is_measured_at_once_and_a_lag_is_none() {
-        let gauge = ClockLagGauge::new(1_000);
-        gauge.reset(10_000);
-        assert_eq!(gauge.ahead_ms(), 0, "nothing observed");
-        gauge.observe(10_000, 10_040);
-        assert_eq!(gauge.ahead_ms(), 0, "a lag");
-        gauge.observe(13_500, 10_500);
-        assert_eq!(gauge.ahead_ms(), 3_000);
-        gauge.observe(10_600, 10_600);
-        assert_eq!(gauge.ahead_ms(), 3_000, "the least gap");
-        gauge.observe(11_100, 11_100);
-        assert_eq!(gauge.ahead_ms(), 3_000, "the last window's");
-        gauge.observe(12_200, 12_200);
-        assert_eq!(gauge.ahead_ms(), 0);
-    }
-
-    #[test]
-    fn a_reset_starts_a_new_session() {
-        let gauge = ClockLagGauge::new(1_000);
-        gauge.reset(10_000);
-        gauge.observe(10_000, 10_005);
-        gauge.observe(11_000, 11_005);
-        assert!(gauge.snapshot().baseline_ms.is_some());
-        gauge.reset(20_000);
-        assert_eq!(gauge.snapshot(), ClockLag::default());
-        assert_eq!(gauge.snapshot().drift_ms(), None);
+    fn a_reset_starts_over() {
+        let gauge = ClockLagGauge::new(Duration::from_secs(1));
+        let start = Instant::now();
+        let later = start + Duration::from_secs(2);
+        gauge.observe(start, start);
+        gauge.observe(later, later);
+        assert_eq!(gauge.latest(), Some(Duration::ZERO));
+        gauge.reset();
+        assert_eq!(gauge.latest(), None);
+        gauge.observe(later, later);
+        assert_eq!(gauge.latest(), None, "its first window is still open");
     }
 }

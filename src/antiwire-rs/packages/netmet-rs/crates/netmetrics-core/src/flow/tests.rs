@@ -1,9 +1,11 @@
 use super::*;
+use crate::test_support::moment;
 use crate::{
     CookieSource, Owner, ProcessIdentity, ProcessInfo, ProcessTable, Protocol, SocketCookie,
-    UnknownCause,
+    Timestamp, UnknownCause,
 };
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 
 mod accounting;
 mod attribution;
@@ -14,7 +16,7 @@ mod sharing;
 
 impl FlowTable {
     /// A byte observation that carries no attribution.
-    fn add_bytes(&mut self, key: FlowKey, timestamp: u64) -> UpsertOutcome {
+    fn add_bytes(&mut self, key: FlowKey, timestamp: Timestamp) -> UpsertOutcome {
         self.add_attributed_bytes_ref(key, 0, |_| None, UnknownCause::NoSource, timestamp, None)
     }
 }

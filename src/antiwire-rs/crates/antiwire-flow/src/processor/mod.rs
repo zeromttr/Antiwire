@@ -2,6 +2,7 @@ use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use antiwire_events::{
     Alert, AlertKind, AlertPublisher, Severity, TrafficEvent, TrafficEventKind, TrafficStreamingHub,
@@ -54,25 +55,25 @@ pub(crate) use newly_named::NewlyNamed;
 /// Once the answer is complete it only gets stronger, and one that is
 /// confirmed, or was left open because the process's own names competed, is
 /// final. Nothing recorded after the connection opened changes either.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Naming {
     /// When every hint recorded before the connection opened will have
-    /// arrived, in Unix epoch milliseconds on the system clock.
-    pub(crate) complete_at_ms: u64,
+    /// arrived.
+    pub(crate) complete_at: Instant,
     /// Whether the answer is final once it is complete.
     pub(crate) lasting: bool,
 }
 
 impl Naming {
-    /// Whether evidence that arrives at `at_ms` may be from before the
+    /// Whether evidence that arrives at `at` may be from before the
     /// connection opened, so that what is found then replaces the answer.
-    pub(crate) fn provisional_at(self, at_ms: u64) -> bool {
-        at_ms < self.complete_at_ms
+    pub(crate) fn provisional_at(self, at: Instant) -> bool {
+        at < self.complete_at
     }
 
-    /// Whether evidence that arrives at `at_ms` could change the answer.
-    pub(crate) fn open_at(self, at_ms: u64) -> bool {
-        !self.lasting || self.provisional_at(at_ms)
+    /// Whether evidence that arrives at `at` could change the answer.
+    pub(crate) fn open_at(self, at: Instant) -> bool {
+        !self.lasting || self.provisional_at(at)
     }
 }
 
@@ -222,14 +223,16 @@ impl FlowProcessor {
                     self.correlator.record_query(query);
                 }
             }
-            FlowEvent::ProcessStarted(process) => {
-                self.app_resolver.processes().process_started(process);
+            FlowEvent::ProcessStarted { process, seen } => {
+                self.app_resolver
+                    .processes()
+                    .process_started(process, *seen);
                 // A reused PID must not inherit its predecessor's names as
                 // confirmed. Hints recorded since the start are this process's.
-                if process.identity.start_ts > 0 {
+                if let Some(started) = self.process_start(process.pid, process.identity.start_ts) {
                     self.dns_hints
                         .write()
-                        .forget_before(process.pid, process.identity.start_ts);
+                        .forget_before(process.pid, netmetrics::counting_sleep(started));
                 }
             }
             #[cfg(windows)]
@@ -240,7 +243,7 @@ impl FlowProcessor {
             } if self
                 .app_resolver
                 .processes()
-                .must_ask(ReportedOwner::of(attribution).pid, *observed_at) =>
+                .must_ask(ReportedOwner::of(attribution).pid, observed_at.at) =>
             {
                 return false;
             }
@@ -277,10 +280,10 @@ impl FlowProcessor {
                     *observed_at,
                 );
             }
-            FlowEvent::ProcessStopped { pid, stop_ts } => {
+            FlowEvent::ProcessStopped { pid, stopped } => {
                 self.app_resolver
                     .processes()
-                    .process_stopped(*pid, *stop_ts);
+                    .process_stopped(*pid, *stopped);
             }
             _ => {}
         }
@@ -291,6 +294,11 @@ impl FlowProcessor {
     pub(crate) fn resolve_app(&self, meta: &FlowMeta) -> ResolvedApplication {
         let identity = self.app_resolver.processes().identity_of(&meta.owner);
         self.app_resolver.application_for(identity)
+    }
+
+    /// When the process of `pid` that netmet dates `start_ts` started, if it reported it.
+    pub(crate) fn process_start(&self, pid: u32, start_ts: u64) -> Option<Instant> {
+        self.app_resolver.processes().start_of(pid, start_ts)
     }
 
     /// Canonical identity for a flow with no observed PID at persist time.

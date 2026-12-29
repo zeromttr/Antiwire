@@ -9,7 +9,7 @@ use fallback::{IP_HELPER_SOURCE, IpHelperFallback};
 use ferrisetw::trace::KernelTrace;
 use flush::FlushedTrace;
 use kernel_trace::{KernelTraceOwners, start_kernel_trace};
-use netmetrics_core::{DegradeReason, Protocol, SocketCount, unix_now_ms};
+use netmetrics_core::{DegradeReason, Protocol, SocketCount, Timestamp};
 use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackendErrorKind, BackendEvent, EventSink, FallbackExit,
     NATIVE_RETRY_INTERVAL, SnapshotFallback, StopFlag,
@@ -29,6 +29,7 @@ mod network;
 mod orphan_sweep;
 mod process_trace;
 mod session;
+mod session_clock;
 mod tcpip_trace;
 #[cfg(test)]
 mod tests;
@@ -170,7 +171,7 @@ impl Backend for WindowsBackend {
                 reported_cookie_error,
                 &cookie_poller,
             ) {
-                match cookie_poller.poll(&sink, unix_now_ms(), tcp, udp) {
+                match cookie_poller.poll(&sink, Timestamp::now(), tcp, udp) {
                     Ok(()) => reported_cookie_error = false,
                     Err(detail) if !reported_cookie_error => {
                         reported_cookie_error = true;
@@ -459,8 +460,8 @@ impl WindowsBackend {
         let udp_owners = Arc::new(ArcSwap::from_pointee(UdpOwnerSnapshot::default()));
         let flow_owners = Arc::new(Mutex::new(crate::flow_owner::FlowOwnerCache::default()));
         let tcpip_owners = Arc::new(TcpipOwners::default());
-        // A new session converts its timestamps from a new reference.
-        ETW_CLOCK_LAG.reset(unix_now_ms());
+        // What a session before this one fell behind by says nothing of this one.
+        ETW_CLOCK_LAG.reset();
         let owners = KernelTraceOwners {
             tcp: &tcp_owners,
             udp: &udp_owners,

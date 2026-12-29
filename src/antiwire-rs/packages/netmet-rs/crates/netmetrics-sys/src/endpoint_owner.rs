@@ -128,11 +128,11 @@ const NARROW_BRACKET: Duration = Duration::from_micros(20);
 /// native time from no later than the reading maps onto the lookup clock. The native
 /// clock is `CLOCK_MONOTONIC` for Linux eBPF records, which `bpf_ktime_get_ns` reads, and
 /// Unix time for captured packets, which the kernel stamps on Linux and BPF on macOS, and
-/// for the Windows ETW events whose `FILETIME`s are mapped to it.
+/// on Windows, whose ETW sessions keep a clock of their own that is paired with both.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClockSample {
-    sampled: Duration,
-    now: Instant,
+    pub(crate) sampled: Duration,
+    pub(crate) now: Instant,
 }
 
 impl ClockSample {
@@ -164,7 +164,7 @@ impl ClockSample {
     /// through the sample is off by at most half that bracket, either way, rather than
     /// always earlier by the whole of it. Of up to [`BRACKET_TRIES`] tries the narrowest is
     /// kept, and one within [`NARROW_BRACKET`] ends them.
-    fn paired_with(read: impl Fn() -> Option<Duration>) -> Option<Self> {
+    pub(crate) fn paired_with(read: impl Fn() -> Option<Duration>) -> Option<Self> {
         let mut narrowest: Option<(Duration, Self)> = None;
         for _ in 0..BRACKET_TRIES {
             let before = Instant::now();
@@ -196,15 +196,13 @@ impl ClockSample {
         instant_from_sample(timestamp, self.sampled, self.now)
     }
 
-    /// The native time `timestamp` on the lookup clock, as [`Self::event_time`] gives it,
-    /// except that a time after this reading by no more than `skew` is taken for the
-    /// reading itself: the clock that stamped it ran up to `skew` ahead of the one read
-    /// here.
+    /// What the native clock reads at `at`, as this reading gives it: what it read then, or
+    /// will read, were it not set in between.
     #[cfg(windows)]
-    pub fn event_time_within(&self, timestamp: Duration, skew: Duration) -> Option<Instant> {
-        match timestamp.checked_sub(self.sampled) {
-            Some(ahead) if !ahead.is_zero() => (ahead <= skew).then_some(self.now),
-            _ => self.event_time(timestamp),
+    pub fn reading_at(&self, at: Instant) -> Duration {
+        match at.checked_duration_since(self.now) {
+            Some(later) => self.sampled.saturating_add(later),
+            None => self.sampled.saturating_sub(self.now.duration_since(at)),
         }
     }
 }
@@ -212,12 +210,19 @@ impl ClockSample {
 /// Reads `CLOCK_MONOTONIC`, the clock `bpf_ktime_get_ns` reads (`bpf-helpers(7)`), or
 /// `None` when the call fails.
 #[cfg(target_os = "linux")]
-#[expect(unsafe_code, reason = "calls clock_gettime(2)")]
 pub fn monotonic_now() -> Option<Duration> {
+    clock_now(libc::CLOCK_MONOTONIC)
+}
+
+/// Reads the system clock `clock`, or `None` when the call fails.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(unsafe_code, reason = "calls clock_gettime(2)")]
+pub(crate) fn clock_now(clock: libc::clockid_t) -> Option<Duration> {
     let mut sample = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    // SAFETY: clock_gettime(2) writes one timespec through its pointer and returns 0 on
-    // success, -1 on failure; `sample` is a writable timespec for the duration of the call.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, sample.as_mut_ptr()) } != 0 {
+    // SAFETY: clock_gettime(2), clock_gettime(3) on macOS, writes one timespec through its
+    // pointer and returns 0 on success, -1 on failure; `sample` is a writable timespec for
+    // the duration of the call.
+    if unsafe { libc::clock_gettime(clock, sample.as_mut_ptr()) } != 0 {
         return None;
     }
     // SAFETY: the call returned 0, so it initialized the complete timespec.
@@ -274,6 +279,21 @@ mod tests {
             None
         );
         assert_eq!(instant_from_sample(Duration::ZERO, sample, now), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reading_gives_the_native_time_of_moments_before_and_after_it() {
+        let now = Instant::now();
+        let sample = ClockSample {
+            sampled: Duration::from_secs(100),
+            now,
+        };
+        let second = Duration::from_secs(1);
+        assert_eq!(sample.reading_at(now), Duration::from_secs(100));
+        assert_eq!(sample.reading_at(now + second), Duration::from_secs(101));
+        let before = now.checked_sub(second).expect("an earlier instant");
+        assert_eq!(sample.reading_at(before), Duration::from_secs(99));
     }
 
     /// PKTAP and kernel-context records can lack a PID. That is no evidence

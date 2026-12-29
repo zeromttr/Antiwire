@@ -272,7 +272,7 @@ impl<E> Drop for CollectorForwarder<E> {
 mod tests {
     use super::*;
     use crate::test_support::owner;
-    use netmetrics_core::{FlowMeta, Protocol};
+    use netmetrics_core::{FlowMeta, Protocol, Timestamp};
     use std::time::{Duration, Instant};
 
     fn key() -> FlowKey {
@@ -289,7 +289,7 @@ mod tests {
     fn meta() -> FlowMeta {
         FlowMeta {
             owner: owner(42, None),
-            open_ts: 0,
+            opened: Timestamp::now(),
             cookie: None,
         }
     }
@@ -394,7 +394,7 @@ mod tests {
         assert!(matches!(
             queue.push(FlowEvent::ProcessStopped {
                 pid: 43,
-                stop_ts: 2,
+                stopped: Timestamp::now(),
             }),
             Some(FlowEvent::ProcessStopped { pid: 43, .. })
         ));
@@ -489,7 +489,8 @@ mod tests {
     fn evidence_does_not_wait_for_the_tracker() {
         let (tx, mut rx) = mpsc::channel(1);
         let (evidence_tx, evidence_rx) = std::sync::mpsc::channel();
-        let stopped = |pid| FlowEvent::ProcessStopped { pid, stop_ts: 0 };
+        let at = Timestamp::now();
+        let stopped = move |pid| FlowEvent::ProcessStopped { pid, stopped: at };
         let take_even = move |event: &FlowEvent| match event {
             FlowEvent::ProcessStopped { pid, .. } if pid % 2 == 0 => {
                 evidence_tx.send(*pid).unwrap();

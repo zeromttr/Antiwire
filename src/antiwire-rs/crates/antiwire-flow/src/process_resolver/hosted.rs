@@ -19,7 +19,7 @@ use super::ResolvedIdentity;
 use super::path::{
     has_path_separators, is_synthetic_path, is_system_host_binary, path_ends_with_ignore_ascii_case,
 };
-use netmetrics_core::PROCESS_CLOCK_SKEW_MS;
+use netmetrics_core::PROCESS_CLOCK_SKEW;
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -161,7 +161,7 @@ impl Host {
 /// sources may differ by the skew netmet allows, and zero means unknown, which is never a
 /// mismatch.
 fn same_process(held: u64, asked: u64) -> bool {
-    held == 0 || asked == 0 || held.abs_diff(asked) < PROCESS_CLOCK_SKEW_MS
+    held == 0 || asked == 0 || Duration::from_millis(held.abs_diff(asked)) < PROCESS_CLOCK_SKEW
 }
 
 /// The identity of one workload inside a host. The `exe::label` path keeps the

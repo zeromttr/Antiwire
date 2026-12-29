@@ -694,7 +694,7 @@ fn open_times(events: &[FlowEvent], key: FlowKey) -> Vec<u64> {
     events
         .iter()
         .filter_map(|event| match event {
-            FlowEvent::Opened(opened, meta) if *opened == key => Some(meta.open_ts),
+            FlowEvent::Opened(opened, meta) if *opened == key => Some(meta.opened.unix_ms),
             _ => None,
         })
         .collect()
