@@ -1,7 +1,7 @@
 //! Which process had each PID and which asked each DNS question, as a collector learned it,
 //! for its consumer to ask.
 
-use crate::collector::system_resolver::asks_for_others;
+use crate::collector::system_resolver::{asks_for_itself, asks_for_others};
 use crate::dns_hints::Opener;
 use netmetrics_core::{
     DnsQueries, DnsQueryObservation, Owner, Ownership, ProcessIdentity, ProcessInfo, ProcessTable,
@@ -41,10 +41,13 @@ pub struct Asker {
     pub owner: Owner,
     /// The resolver that sent the question for the owner, when it was another process.
     pub via: Option<Owner>,
-    /// Whether a query names the owner. Otherwise one heard of later still can: the Windows
+    /// Whether nothing heard of later is to change this. A query names the owner, or the
+    /// sender runs a program that is no system resolver and so asked for itself, and more
+    /// than its PID is known of either. Otherwise ask again a moment later: the Windows
     /// source reports queries up to a second late, or sooner after
-    /// [`request_dns_event_flush`](crate::request_dns_event_flush).
-    pub by_query: bool,
+    /// [`request_dns_event_flush`](crate::request_dns_event_flush), and the start of a
+    /// process can be reported after its first question.
+    pub settled: bool,
 }
 
 impl Default for Owners {
@@ -84,12 +87,14 @@ impl Owners {
     ///
     /// Most programs leave their questions to a system resolver, whose socket is the one the
     /// server sees. The queries the collector heard of around then tell which program asked.
-    /// Say that a sender asks `for_itself` when it is known to be no resolver: a question of
-    /// its own is then not put down to another process that asked for the same name.
+    /// A sender known to be no system resolver asked for itself: its question is not put down
+    /// to another process that asked for the same name.
     ///
     /// Processes are named as of `at`, as [`at`](Self::at) names them.
     #[must_use]
-    pub fn asker(&self, name: &str, sender: Ownership, at: Instant, for_itself: bool) -> Asker {
+    pub fn asker(&self, name: &str, sender: Ownership, at: Instant) -> Asker {
+        let sent_by = self.at(sender, at);
+        let for_itself = asks_for_itself(&sent_by);
         let processes = self.processes();
         let relays = |pid, at| asks_for_others(&processes.owner_at(pid, at));
         let told = self
@@ -99,10 +104,14 @@ impl Owners {
             .unwrap_or_else(PoisonError::into_inner)
             .asker(name, sender, at, for_itself, relays);
         let named = |pid| processes.owner_at(pid, at);
+        let owner = told.asker.map_or_else(Owner::Unknown, named);
+        let more_than_a_pid = |owner: &Owner| !matches!(owner, Owner::Partial { name: None, .. });
         Asker {
-            owner: told.asker.map_or_else(Owner::Unknown, named),
+            settled: (for_itself || told.by_query)
+                && more_than_a_pid(&sent_by)
+                && more_than_a_pid(&owner),
+            owner,
             via: told.via.map(named),
-            by_query: told.by_query,
         }
     }
 
@@ -213,6 +222,7 @@ impl Owners {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collector::system_resolver::a_system_resolver;
     use netmetrics_core::test_support::{at, moment};
     use netmetrics_core::{DnsCallerIdentity, DnsCorrelationId, UnknownCause};
 
@@ -305,33 +315,60 @@ mod tests {
         }
     }
 
-    /// A question is its asker's, and its sender's while no query tells who asked. Both are
-    /// named as the processes that had the PIDs then.
+    /// A question a resolver sent is its asker's, and the resolver's while no query tells who
+    /// asked. Both are named as the processes that had the PIDs then.
     #[test]
     fn a_question_is_named_for_the_process_that_asked_it() {
         let owners = Owners::new();
         let app = process(42, "/usr/bin/curl", 10_000);
-        let resolver = process(53, "/usr/lib/systemd/systemd-resolved", 10_000);
+        let resolver = process(53, &a_system_resolver(), 10_000);
         for running in [&app, &resolver] {
             owners.started(running.clone(), moment(10_000));
         }
-        let asked = || owners.asker("Example.test.", Ownership::Resolved(53), at(15_000), false);
+        let asked = || owners.asker("Example.test.", Ownership::Resolved(53), at(15_000));
         let sent = Asker {
             owner: resolver.clone().into(),
             via: None,
-            by_query: false,
+            settled: false,
         };
         assert_eq!(asked(), sent);
         owners.queried(query(42, Some(53)));
         let through = Asker {
             owner: app.into(),
             via: Some(resolver.into()),
-            by_query: true,
+            settled: true,
         };
         assert_eq!(asked(), through);
         // A source that starts over reports the processes again, and not the queries.
         owners.clear();
-        assert_eq!(asked().owner, unheard_of(42));
+        let unnamed = Asker {
+            owner: unheard_of(42),
+            via: Some(unheard_of(53)),
+            settled: false,
+        };
+        assert_eq!(asked(), unnamed);
+    }
+
+    /// A program that is no system resolver asked what it sent, whoever else asked for the
+    /// name. While its start has not been heard of, it could be a resolver.
+    #[test]
+    fn a_program_s_question_is_its_own_once_it_is_known() {
+        let owners = Owners::new();
+        let (app, other) = (
+            process(42, "/usr/bin/curl", 10_000),
+            process(43, "/bin/b", 1),
+        );
+        owners.started(other.clone(), moment(1));
+        owners.queried(query(43, None));
+        let asked = || owners.asker("example.test", Ownership::Resolved(42), at(15_000));
+        let settled = |owner: ProcessInfo, settled| Asker {
+            owner: owner.into(),
+            via: None,
+            settled,
+        };
+        assert_eq!(asked(), settled(other, false));
+        owners.started(app.clone(), moment(10_000));
+        assert_eq!(asked(), settled(app, true));
     }
 
     /// A Linux system resolver asks only for others, so a query of its own names no asker.
@@ -339,21 +376,25 @@ mod tests {
     #[test]
     fn a_system_resolver_s_own_query_names_no_asker_on_linux() {
         let owners = Owners::new();
-        let resolver = process(53, "/usr/lib/systemd/systemd-resolved", 10_000);
+        let resolver = process(53, &a_system_resolver(), 10_000);
         owners.started(resolver.clone(), moment(10_000));
         owners.queried(query(53, None));
-        let asked = owners.asker("example.test", Ownership::NotFound, at(15_000), false);
         let resolver = Owner::from(resolver);
         let expected = if cfg!(target_os = "linux") {
-            (
-                Owner::Unknown(UnknownCause::NoSource),
-                Some(resolver),
-                false,
-            )
+            Asker {
+                owner: Owner::Unknown(UnknownCause::NoSource),
+                via: Some(resolver),
+                settled: false,
+            }
         } else {
-            (resolver, None, true)
+            Asker {
+                owner: resolver,
+                via: None,
+                settled: true,
+            }
         };
-        assert_eq!((asked.owner, asked.via, asked.by_query), expected);
+        let asked = owners.asker("example.test", Ownership::NotFound, at(15_000));
+        assert_eq!(asked, expected);
     }
 
     /// Clones are one record, and two records are two.

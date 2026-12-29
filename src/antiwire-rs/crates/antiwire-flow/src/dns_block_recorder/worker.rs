@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Instant;
 
 use antiwire_events::{Alert, AlertKind, Severity};
-use antiwire_policy::{AppIdentity, AppKind};
+use antiwire_policy::AppIdentity;
 use antiwire_store::NewConnectionLog;
 use antiwire_tuning::{DNS_BLOCK_DEDUP_WINDOW, RECENT_DNS_BLOCKS_CAP};
 use netmetrics::{Asker, Owner, UnknownCause};
@@ -19,7 +19,6 @@ use super::{
     is_daemon_executable,
 };
 use crate::history::{FlowStore, RowChange};
-use crate::system_services::{ResolverHost, is_dns_resolver};
 use crate::timestamps::{from_unix_ms, unix_secs};
 
 impl DnsBlockWorker {
@@ -59,49 +58,18 @@ impl DnsBlockWorker {
         waiting: &mut VecDeque<(Instant, PendingBlock)>,
         recent: &mut RecentLru,
     ) {
-        // A sender no process start has named yet may still be named by the
-        // time its block is written, so the block waits rather than go to
-        // another process that asked for the same name.
-        let Some(direct) = self.sent_by_its_owner(&item) else {
-            self.put_off(item, waiting, recent);
-            return;
-        };
-        let asker = self.asker(&item, direct);
-        if direct || (asker.by_query && self.is_known(&asker.owner)) {
+        let asker = self.asker(&item);
+        if asker.settled {
             self.record(&item, &asker, recent);
         } else {
             self.put_off(item, waiting, recent);
         }
     }
 
-    /// Who asked for `item`, by what netmet has heard so far. `direct` says that its sender
-    /// is taken to have asked (see [`sent_its_own_query`]).
-    pub(super) fn asker(&self, item: &PendingBlock, direct: bool) -> Asker {
-        self.app_resolver.processes().owners().asker(
-            &item.domain,
-            item.ownership,
-            item.blocked_at.at,
-            direct,
-        )
-    }
-
-    /// Whether more than its PID is known of `owner`. The start of one of which no more is
-    /// may not have been heard of yet.
-    fn is_known(&self, owner: &Owner) -> bool {
-        self.app_resolver.processes().identity_of(owner).kind != AppKind::Unidentified
-    }
-
-    /// Whether `item`'s socket owner, the process that had its PID when the
-    /// query was sent, is taken to have sent the query itself (see
-    /// [`sent_its_own_query`]), so its block need not wait for caller
-    /// evidence. `None` when nothing is known of the process that had the PID
-    /// then: its start may not have been heard of yet.
-    fn sent_by_its_owner(&self, item: &PendingBlock) -> Option<bool> {
-        let processes = self.app_resolver.processes();
-        let sender = processes.owners().at(item.ownership, item.blocked_at.at);
-        let owner = processes.identity_of(&sender);
-        (owner.kind != AppKind::Unidentified)
-            .then(|| sent_its_own_query(ResolverHost::CURRENT, &owner))
+    /// Who asked for `item`, by what netmet has heard so far.
+    pub(super) fn asker(&self, item: &PendingBlock) -> Asker {
+        let owners = self.app_resolver.processes().owners();
+        owners.asker(&item.domain, item.ownership, item.blocked_at.at)
     }
 
     /// Leaves `item` to wait for the evidence that names who asked, and asks
@@ -118,6 +86,7 @@ impl DnsBlockWorker {
             self.record_oldest(waiting, recent);
         }
         waiting.push_back((Instant::now() + self.reconciliation_delay, item));
+        #[cfg(test)]
         self.pending_reconciliations.fetch_add(1, Ordering::Relaxed);
         // The queries of one lookup, and of others within milliseconds, share a flush.
         netmetrics::request_dns_event_flush();
@@ -132,13 +101,9 @@ impl DnsBlockWorker {
         let Some((_, item)) = waiting.pop_front() else {
             return;
         };
+        #[cfg(test)]
         self.pending_reconciliations.fetch_sub(1, Ordering::Relaxed);
-        // A block waits because it could not be judged at once or because its
-        // sender was not known yet. The second kind was never judged, so the
-        // sender is asked for again. One still unknown is not taken as direct.
-        let direct = self.sent_by_its_owner(&item).unwrap_or(false);
-        let asker = self.asker(&item, direct);
-        self.record(&item, &asker, recent);
+        self.record(&item, &self.asker(&item), recent);
     }
 
     /// Counts a block written before late evidence could reach it. The record
@@ -228,14 +193,4 @@ impl DnsBlockWorker {
             .at(unix_secs(at)),
         );
     }
-}
-
-/// Whether a blocked query from a socket `owner` held is taken as its own, so
-/// it is written at once, rather than one a resolver sent for others, which
-/// waits for the caller's evidence (#32). Only the resolvers
-/// [`is_dns_resolver`] knows wait: a forwarder it does not know is taken as
-/// the sender. An owner whose executable is not known tells nothing, so its
-/// block waits.
-pub(super) fn sent_its_own_query(host: ResolverHost, owner: &AppIdentity) -> bool {
-    owner.executable().is_some() && !is_dns_resolver(host, owner)
 }

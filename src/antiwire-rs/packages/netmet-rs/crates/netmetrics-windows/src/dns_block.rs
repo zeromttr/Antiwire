@@ -29,16 +29,13 @@
 //! this process ends without dropping it. A block left behind would leave the host without
 //! DNS, and this one cannot be.
 
-use std::ffi::OsString;
 use std::net::IpAddr;
-use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
 
 use netmetrics_core::{DivertReport, Protocol};
 use netmetrics_sys::{DivertRules, DivertWatch};
-use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use crate::dns_bypass::{DNS_PORT, ENCRYPTED_DNS_PORT};
+use crate::system_directory::system_directory;
 
 #[cfg(test)]
 mod tests;
@@ -84,26 +81,6 @@ fn filter_plan(exempt: &[Vec<u8>]) -> Vec<FilterSpec<'_>> {
         }
     }
     plan
-}
-
-/// The system directory, as Windows reports it. The environment is not asked: whoever
-/// starts this process chooses its variables.
-/// <https://learn.microsoft.com/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemdirectoryw>
-#[expect(unsafe_code, reason = "calls GetSystemDirectoryW")]
-fn system_directory() -> Result<PathBuf, String> {
-    let mut buffer = [0_u16; 260];
-    // SAFETY: the buffer is a live, writable slice, and the binding passes its length.
-    let written = unsafe { GetSystemDirectoryW(Some(&mut buffer)) };
-    // The call returns 0 on failure, and the size it needs when the buffer is too small.
-    match usize::try_from(written) {
-        Ok(length) if length > 0 && length < buffer.len() => {
-            Ok(PathBuf::from(OsString::from_wide(&buffer[..length])))
-        }
-        _ => Err(format!(
-            "GetSystemDirectoryW returned {written}: {}",
-            std::io::Error::last_os_error()
-        )),
-    }
 }
 
 /// The WFP ids of the programs the block lets through: this one, and the service host.

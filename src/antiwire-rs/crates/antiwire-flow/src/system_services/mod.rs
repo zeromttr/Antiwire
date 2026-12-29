@@ -38,61 +38,6 @@ use antiwire_policy::AppIdentity;
 
 mod tables;
 
-/// A host, as far as telling its DNS resolver from other processes goes.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ResolverHost {
-    #[cfg(any(test, windows))]
-    Windows,
-    #[cfg(any(test, target_os = "macos"))]
-    Macos,
-    #[cfg(target_os = "linux")]
-    Linux,
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    Other,
-}
-
-impl ResolverHost {
-    #[cfg(windows)]
-    pub(crate) const CURRENT: Self = Self::Windows;
-    #[cfg(target_os = "macos")]
-    pub(crate) const CURRENT: Self = Self::Macos;
-    #[cfg(target_os = "linux")]
-    pub(crate) const CURRENT: Self = Self::Linux;
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    pub(crate) const CURRENT: Self = Self::Other;
-}
-
-/// Whether `owner` is, or may be, `host`'s DNS resolver, which sends queries
-/// for the processes that ask it: on Windows and macOS a `SystemDns` owner of
-/// the host's allowlist (the DNS Client, `dns.exe` and Internet Connection
-/// Sharing on Windows, `mDNSResponder` on macOS), and on Linux a system
-/// resolver as netmet knows one (`netmetrics::is_system_resolver`).
-///
-/// The set is closed, and the resolvers a user runs are not in it: a
-/// forwarder such as `dnsmasq` or Pi-hole outside a system directory, Acrylic,
-/// or `tailscaled` counts as any other process. A block it sends for a caller
-/// is then filed under the forwarder, not the caller. Telling those apart by
-/// the port-53 listener they hold would need the socket table, which the block
-/// recorder does not read.
-pub(crate) fn is_dns_resolver(host: ResolverHost, owner: &AppIdentity) -> bool {
-    let path = owner.path.as_str();
-    match host {
-        #[cfg(any(test, windows))]
-        // A service host whose services are not known yet (the SCM lookup
-        // failed) may be the DNS Client's, so it counts as one.
-        ResolverHost::Windows => {
-            windows().allows(SystemService::SystemDns, path, &owner.name)
-                || is_system_host_binary(path, "svchost.exe")
-        }
-        #[cfg(any(test, target_os = "macos"))]
-        ResolverHost::Macos => macos().allows(SystemService::SystemDns, path, &owner.name),
-        #[cfg(target_os = "linux")]
-        ResolverHost::Linux => netmetrics::is_system_resolver(path),
-        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-        ResolverHost::Other => false,
-    }
-}
-
 /// Whether `owner` is the service host running the Windows DNS Client
 /// (`Dnscache`), which resolves names for other processes, as the allowlist
 /// names it ([`tables::DNS_CLIENT`]).

@@ -36,8 +36,6 @@ pub use collector::journal::{
     HoldCounts, HoldJournal, HoldRelease, Release as HoldReason, hold_counts, start_hold_journal,
     take_hold_journal,
 };
-#[cfg(target_os = "linux")]
-pub use collector::system_resolver::is_system_resolver;
 pub use collector::{Collector, FlowConsumer};
 pub use config::CollectorBuilder;
 pub use dns_hints::{DnsHints, HintedName, Opener};
@@ -49,8 +47,6 @@ pub use netmetrics_core::{
     MetricsError, Owner, Ownership, ProcessIdentity, ProcessInfo, Protocol, Timestamp,
     UnknownCause, time_between,
 };
-#[cfg(target_os = "linux")]
-pub use netmetrics_linux::process_executable;
 #[cfg(target_os = "macos")]
 pub use netmetrics_macos::PfReference;
 pub use owners::{Asker, Owners};

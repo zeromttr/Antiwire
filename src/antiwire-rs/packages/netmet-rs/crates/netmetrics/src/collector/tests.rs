@@ -1673,12 +1673,12 @@ fn a_dns_query_is_recorded_for_the_owners_to_answer_from() {
         at: moment(1_500).at,
     });
     let asker = || {
-        let asked = owners.asker("example.test", Ownership::NotFound, moment(1_500).at, false);
-        (asked.by_query, asked.owner)
+        let asked = owners.asker("example.test", Ownership::NotFound, moment(1_500).at);
+        (asked.settled, asked.owner)
     };
     let mut events = Vec::new();
     engine.apply(query, moment(1_500).at, &mut events);
-    assert_eq!(asker(), (true, meta(42, 0).owner));
+    assert_eq!(asker(), (false, meta(42, 0).owner));
     engine.apply(started(42, identity(1_490)), moment(1_501).at, &mut events);
     assert_eq!(asker(), (true, named(42, identity(1_490), 1_490).owner));
     assert_eq!(events, []);

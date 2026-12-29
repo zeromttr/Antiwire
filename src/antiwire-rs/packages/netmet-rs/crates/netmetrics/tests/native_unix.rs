@@ -467,10 +467,8 @@ fn elevated_a_process_that_exits_at_once_is_reported_and_stopped() {
 fn refused_lookup_was_put_down_to_its_asker(session: &Session, name: &str) -> bool {
     let asked_at = Instant::now();
     let put_down = || {
-        let asked = session
-            .owners
-            .asker(name, Ownership::NotFound, asked_at, false);
-        asked.by_query && asked.owner.pid() == Some(std::process::id())
+        let asked = session.owners.asker(name, Ownership::NotFound, asked_at);
+        asked.owner.pid() == Some(std::process::id())
     };
     common::wait_until(WAIT, put_down);
     let resolved = session.events.lock().expect("events").iter().any(|event| {

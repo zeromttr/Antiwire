@@ -935,7 +935,7 @@ impl Run {
                     continue;
                 };
                 let at = now.back_to(truth.first).expect("a moment since the start");
-                let found = self.owners.asker(name, Ownership::NotFound, at, false);
+                let found = self.owners.asker(name, Ownership::NotFound, at);
                 truth.asker = Some(found.owner);
             }
             asked.extend(truths);
@@ -1070,9 +1070,8 @@ fn wait_until_collecting(events: &Mutex<Vec<FlowEvent>>, owners: &Owners) {
     };
     let warmup = "warmup.gt.invalid";
     let heard = || {
-        owners
-            .asker(warmup, Ownership::NotFound, Instant::now(), false)
-            .by_query
+        let asked = owners.asker(warmup, Ownership::NotFound, Instant::now());
+        asked.owner.pid().is_some()
     };
     let ready = || heard() || any(&failed);
     // Asks again each second: a question asked before the DNS session started is never seen.

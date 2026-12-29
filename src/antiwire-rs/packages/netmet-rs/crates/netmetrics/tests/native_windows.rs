@@ -286,9 +286,9 @@ fn elevated_dns_etw_emits_resolved_answers() {
         }),
         "DNS-Client ETW did not publish an address-bearing result: {events:#?}"
     );
-    let asked = owners.asker(queries[0], Ownership::NotFound, asked_at, false);
+    let asked = owners.asker(queries[0], Ownership::NotFound, asked_at);
     assert!(
-        asked.by_query && asked.owner.pid() == Some(std::process::id()) && asked.via.is_none(),
+        asked.owner.pid() == Some(std::process::id()) && asked.via.is_none(),
         "the question for {} is not this process's own: {asked:?}",
         queries[0]
     );

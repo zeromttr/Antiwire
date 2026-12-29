@@ -81,9 +81,7 @@ fn a_blocked_lookup_names_who_asked_while_the_tracker_is_stalled() {
         recorder.record_blocked_query(&name, Ownership::Resolved(dns_client), &[], blocked_at);
         let asker = || {
             let owners = fixture.resolver.processes().owners();
-            owners
-                .asker(&name, Ownership::NotFound, blocked, false)
-                .owner
+            owners.asker(&name, Ownership::NotFound, blocked).owner
         };
         while asker().pid() != Some(asking.id()) {
             assert!(

@@ -71,6 +71,7 @@ struct DnsBlockWorker {
     /// Says which blocks notify the user.
     settings: SettingsFeed,
     reconciliation_delay: Duration,
+    #[cfg(test)]
     pending_reconciliations: Arc<AtomicU64>,
     /// Canonical path of the running daemon, so its own blocks are identified by
     /// where it is installed rather than by a file name any process can adopt.
@@ -110,6 +111,7 @@ impl DnsBlockRecorder {
         siem: SiemExporter,
         reconciliation_delay: Duration,
     ) -> Arc<Self> {
+        #[cfg(test)]
         let pending_reconciliations = Arc::new(AtomicU64::new(0));
         let (blocks, queued) = mpsc::sync_channel(BLOCK_QUEUE_CAPACITY);
         let state = DnsBlockWorker {
@@ -120,6 +122,7 @@ impl DnsBlockRecorder {
             siem,
             settings,
             reconciliation_delay,
+            #[cfg(test)]
             pending_reconciliations: Arc::clone(&pending_reconciliations),
             daemon_path: daemon_executable_path(),
             early_reconciliations: AtomicU64::new(0),

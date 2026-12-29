@@ -17,7 +17,6 @@ mod ebpf;
 mod process;
 mod procfs;
 
-pub use process::process_executable;
 use procfs::ProcfsListing;
 pub use procfs::{active_socket_count, socket_owner_scan};
 

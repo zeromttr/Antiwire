@@ -5,7 +5,6 @@ use crate::test_support::{
 };
 use crate::timestamps::{from_unix_ms, unix_ms};
 use antiwire_events::{AlertKind, NotificationHub};
-use antiwire_policy::AppIdentity;
 
 use crate::test_support;
 use antiwire_platform::{SiemConfig, SiemExporter};
@@ -441,59 +440,6 @@ fn a_block_whose_owner_started_after_the_query_waits() {
     }
     let logs = store.query_connection_logs(&ConnectionLogQuery::default());
     assert_eq!(logs.expect("query logs").total_count, 0);
-}
-
-/// Who sent a query, as each host can tell it when the block arrives: a
-/// resolver's block waits for its callers, any other process's is its own.
-#[test]
-fn only_a_known_resolver_is_held_for_its_callers() {
-    use super::worker::sent_its_own_query;
-    use crate::system_services::ResolverHost;
-
-    let own = |host: ResolverHost, path: &str, name: &str| {
-        sent_its_own_query(host, &AppIdentity::program(path, name))
-    };
-
-    let windows = ResolverHost::Windows;
-    assert!(own(windows, r"C:\apps\direct.exe", "direct.exe"));
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    let dns_client = format!(r"{root}\System32\svchost.exe::Dnscache,NlaSvc");
-    assert!(!own(windows, &dns_client, "Dnscache,NlaSvc (svchost.exe)"));
-    let unlabelled = format!(r"{root}\System32\svchost.exe");
-    assert!(!own(windows, &unlabelled, "svchost.exe"));
-    let impostor = r"C:\Users\me\svchost.exe::Dnscache";
-    assert!(own(windows, impostor, "Dnscache (svchost.exe)"));
-    let bits = format!(r"{root}\System32\svchost.exe::BITS");
-    assert!(own(windows, &bits, "BITS (svchost.exe)"));
-    let sharing = format!(r"{root}\System32\svchost.exe::SharedAccess");
-    assert!(!own(windows, &sharing, "SharedAccess (svchost.exe)"));
-    let dns_server = format!(r"{root}\System32\dns.exe");
-    assert!(!own(windows, &dns_server, "dns.exe"));
-    assert!(own(windows, r"C:\Users\me\dns.exe", "dns.exe"));
-
-    let macos = ResolverHost::Macos;
-    assert!(own(macos, "/Applications/direct", "direct"));
-    assert!(!own(macos, "/usr/sbin/mDNSResponder", "mDNSResponder"));
-    assert!(own(macos, "/tmp/mDNSResponder", "mDNSResponder"));
-
-    #[cfg(target_os = "linux")]
-    {
-        let linux = ResolverHost::Linux;
-        assert!(own(linux, "/usr/bin/curl", "curl"));
-        assert!(!own(
-            linux,
-            "/usr/lib/systemd/systemd-resolved",
-            "systemd-resolve"
-        ));
-        assert!(own(linux, "/tmp/systemd-resolved", "systemd-resolve"));
-    }
-
-    for host in [windows, macos] {
-        assert!(!sent_its_own_query(
-            host,
-            &AppIdentity::name_only("direct.exe")
-        ));
-    }
 }
 
 /// With neither caller nor socket-owner evidence the record must stay
@@ -1118,7 +1064,7 @@ async fn a_block_notifies_as_the_settings_last_saved_say() {
         });
         saved.expect("save");
         let block = socket_owned_test_block(domain, pid, OffsetDateTime::now_utc());
-        worker.record(&block, &worker.asker(&block, true), &mut recent);
+        worker.record(&block, &worker.asker(&block), &mut recent);
     };
     block("app-off.example", app.0, false, true);
     block("daemon-off.example", daemon.0, true, false);
@@ -1245,7 +1191,7 @@ async fn a_resolver_started_after_the_query_is_not_named() {
         let block = pending_test_block(domain, timestamp);
         let owners = worker.app_resolver.processes().owners();
         owners.report_query(domain, caller, Some(resolver), block.blocked_at.at);
-        worker.record(&block, &worker.asker(&block, false), &mut recent);
+        worker.record(&block, &worker.asker(&block), &mut recent);
         let message = loop {
             let alert = notifications.recv().await.expect("notification");
             if alert.kind == AlertKind::MaliciousFlow {

@@ -126,14 +126,6 @@ pub(super) fn read_start_ticks(process: &Path) -> Option<u64> {
     parse_proc_start_ticks(&fs::read_to_string(process.join("stat")).ok()?)
 }
 
-/// The path of the program process `pid` runs, as its `/proc/<pid>/exe` link names it,
-/// without the " (deleted)" the kernel appends once the file was unlinked. `None` when the
-/// process is gone or its link cannot be read: a kernel thread has none, and another
-/// user's process needs `CAP_SYS_PTRACE`.
-pub fn process_executable(pid: u32) -> Option<PathBuf> {
-    executable_path(&Path::new("/proc").join(pid.to_string())).map(|found| found.path)
-}
-
 /// The program a process runs, as its `exe` link names it.
 struct Executable {
     path: PathBuf,
