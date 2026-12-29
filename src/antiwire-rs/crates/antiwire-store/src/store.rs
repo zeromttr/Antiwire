@@ -65,6 +65,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         15,
         include_str!("../migrations/015_application_signatures.sql"),
     ),
+    (16, include_str!("../migrations/016_signer_changes.sql")),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.
@@ -81,6 +82,10 @@ pub(crate) const APPLICATION_PATH_HISTORY_LIMIT: i64 = 10;
 
 /// How many periods of one signature are retained per application. Few ever have a second.
 pub(crate) const APPLICATION_SIGNATURE_LIMIT: i64 = 50;
+
+/// How many changes of signer that nobody has to decide on any more are retained per
+/// application.
+pub(crate) const RESOLVED_SIGNER_CHANGE_LIMIT: i64 = 50;
 
 /// How many other programs of one name are listed beside an application.
 pub(crate) const SAME_NAME_LIMIT: i64 = 50;
@@ -325,6 +330,22 @@ fn random_key_bytes() -> std::result::Result<Vec<u8>, KeyStoreError> {
 fn get_timestamp(row: &Row<'_>, index: usize) -> rusqlite::Result<OffsetDateTime> {
     let raw: String = row.get(index)?;
     parse_timestamp(&raw).map_err(|_| rusqlite::Error::InvalidColumnIndex(index))
+}
+
+/// Reads a value stored by its name, which `parse` knows.
+fn get_stored<T>(
+    row: &Row<'_>,
+    index: usize,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> rusqlite::Result<T> {
+    let stored: String = row.get(index)?;
+    parse(&stored).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            format!("this version does not know the name {stored:?}").into(),
+        )
+    })
 }
 
 /// Reads a time stored by [`to_unix_nanos`](crate::models::to_unix_nanos).

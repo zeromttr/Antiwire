@@ -29,7 +29,7 @@ impl SignatureVerifier for SystemVerifier {
         use crate::authenticode::check;
         #[cfg(target_os = "macos")]
         use crate::codesign::check;
-        use crate::finding::UnknownReason;
+        use crate::finding::{Finding, UnknownReason};
         use crate::local_file::LocalFile;
 
         let file = match LocalFile::open(path) {
@@ -40,8 +40,14 @@ impl SignatureVerifier for SystemVerifier {
             Ok(stamp) => stamp,
             Err(reason) => return Verification::unknown(reason),
         };
+        let finding = check(&file, path);
+        let sha256 = match finding {
+            Finding::Verified(_) | Finding::Unknown(_) | Finding::Unsupported => None,
+            _ => file.sha256(),
+        };
         let verification = Verification {
-            finding: check(&file, path),
+            finding,
+            sha256,
             stamp: Some(stamp),
         };
         if self.is_current(path, &verification) {
@@ -68,6 +74,7 @@ impl SignatureVerifier for SystemVerifier {
     fn verify(&self, _path: &Path) -> Verification {
         Verification {
             finding: crate::finding::Finding::Unsupported,
+            sha256: None,
             stamp: None,
         }
     }
@@ -108,6 +115,10 @@ mod tests {
         std::fs::write(&path, b"MZ not really a program").expect("write");
         let verification = SystemVerifier.verify(&path);
         assert_eq!(verification.finding, Finding::Unsigned);
+        assert_eq!(
+            verification.sha256.as_deref(),
+            Some("1f339cd60f753834a1e4b316d2467f8a40053e8f344d8b54a660b58cbe1bcbf3")
+        );
         assert!(SystemVerifier.is_current(&path, &verification));
 
         std::fs::write(&path, b"MZ another one").expect("replace");

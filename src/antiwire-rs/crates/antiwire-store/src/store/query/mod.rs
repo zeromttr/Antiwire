@@ -31,6 +31,7 @@ mod history;
 mod network;
 mod retention;
 mod settings;
+mod signer_changes;
 mod subdomains;
 
 pub use data_syncs::SyncedData;

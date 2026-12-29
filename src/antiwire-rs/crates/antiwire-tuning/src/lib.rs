@@ -335,6 +335,12 @@ pub const CHECKED_PROGRAMS_CACHE_CAP: u64 = 1024;
 /// certificate that has since expired or been refused.
 pub const CHECKED_PROGRAM_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
+// ---- SignerChangeService ----
+/// How often, and for how long, a program with an expected signer has to fail its check before
+/// the user is told that it cannot be checked.
+pub const UNCHECKED_PROGRAM_CHECKS: u32 = 3;
+pub const UNCHECKED_PROGRAM_PERIOD: Duration = Duration::from_secs(30 * 60);
+
 // ---- RuleEngine ----
 /// Interval between managed firewall checks and retries of rejected rules.
 pub const FIREWALL_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);

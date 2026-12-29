@@ -3,11 +3,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use antiwire_code_signing::{
-    Comparison, Finding, SignatureVerifier, Signer, Signers, UnknownReason, Verification,
-};
+use antiwire_code_signing::{Finding, SignatureVerifier, UnknownReason, Verification};
 use antiwire_store::{
-    Application, ApplicationPathHistoryEntry, RecordedSignature, SignatureStatus, Store, StoreError,
+    Application, ApplicationPathHistoryEntry, SignatureStatus, Store, StoreError,
 };
 use antiwire_tuning::{CHECKED_PROGRAM_TTL, CHECKED_PROGRAMS_CACHE_CAP, PROGRAM_REPORT_INTERVAL};
 use moka::sync::Cache;
@@ -15,6 +13,7 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::bounded_verifier::BoundedVerifier;
+use crate::recorded_signature::{Conclusion, signer_of};
 
 /// Keeps and reads the history of each application.
 pub struct ApplicationHistoryService {
@@ -71,7 +70,8 @@ impl ApplicationHistoryService {
     }
 
     /// Records that the application `app_id` ran the program at `path` at `seen_at`, and the
-    /// signature that program has now. A signature that cannot be told is not recorded.
+    /// signature that program has now, and returns what was found of it. A signature that cannot
+    /// be told is not recorded.
     ///
     /// Reads the whole program unless it is the one last checked, so it can take seconds. A
     /// program that is started again and again is recorded once in a while.
@@ -84,38 +84,34 @@ impl ApplicationHistoryService {
         app_id: i32,
         path: &str,
         seen_at: OffsetDateTime,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Verification, StoreError> {
         let file = Path::new(path);
         let earlier = self
             .checked
             .get(path)
             .filter(|earlier| self.signatures.is_current(file, earlier));
         let recorded = (app_id, path.to_owned());
-        if earlier.is_some()
+        if let Some(earlier) = &earlier
             && let Some(at) = self.recorded.get(&recorded)
             && std::time::Duration::try_from(seen_at - at)
                 .is_ok_and(|since| since < PROGRAM_REPORT_INTERVAL)
         {
-            return Ok(());
+            return Ok(earlier.clone());
         }
         self.store
             .record_application_location(app_id, path, seen_at)?;
         let verification = earlier.unwrap_or_else(|| self.check(path));
-        if let Some((status, signers)) = conclusion(verification.finding) {
-            let signature = RecordedSignature {
-                status,
-                signer_key: signers.as_ref().map(|signers| signers.first().to_key()),
-            };
+        if let Some(found) = Conclusion::of(&verification.finding) {
             self.store.record_application_signature(
                 app_id,
                 path,
-                &signature,
+                &found.signature,
                 seen_at,
-                |recorded| is_same(recorded, &signature, signers.as_ref()),
+                |recorded| found.is(recorded),
             )?;
         }
         self.recorded.insert(recorded, seen_at);
-        Ok(())
+        Ok(verification)
     }
 
     /// What is on record of `app_id`, or `None` when there is no such application.
@@ -134,11 +130,7 @@ impl ApplicationHistoryService {
             .map(|period| SignaturePeriod {
                 app_path: period.app_path,
                 status: period.signature.status,
-                signer: period
-                    .signature
-                    .signer_key
-                    .and_then(|key| Signer::from_key(&key))
-                    .map(|signer| signer.to_string()),
+                signer: signer_of(&period.signature).map(|signer| signer.to_string()),
                 first_seen: period.first_seen,
                 last_seen: period.last_seen,
             })
@@ -165,38 +157,6 @@ impl ApplicationHistoryService {
         }
         check
     }
-}
-
-/// What `finding` says about the signature, and the signers it names. `None` when the check
-/// said nothing.
-fn conclusion(finding: Finding) -> Option<(SignatureStatus, Option<Signers>)> {
-    Some(match finding {
-        Finding::Verified(signers) => (SignatureStatus::Verified, Some(signers)),
-        Finding::Expired(signer) => (SignatureStatus::Expired, Some(signer.into())),
-        Finding::Unsigned => (SignatureStatus::Unsigned, None),
-        Finding::AdHoc => (SignatureStatus::AdHoc, None),
-        Finding::Invalid => (SignatureStatus::Invalid, None),
-        Finding::Untrusted => (SignatureStatus::Untrusted, None),
-        Finding::Distrusted => (SignatureStatus::Distrusted, None),
-        Finding::Unknown(_) | Finding::Unsupported => return None,
-    })
-}
-
-/// Whether `now`, by `signers`, is the signature on record. One that only may be by the same
-/// signer is not.
-fn is_same(
-    recorded: &RecordedSignature,
-    now: &RecordedSignature,
-    signers: Option<&Signers>,
-) -> bool {
-    if recorded == now {
-        return true;
-    }
-    let earlier = recorded.signer_key.as_deref().and_then(Signer::from_key);
-    recorded.status == now.status
-        && earlier
-            .zip(signers)
-            .is_some_and(|(earlier, now)| now.closest_to(&earlier).0 == Comparison::Same)
 }
 
 #[cfg(test)]

@@ -32,6 +32,8 @@ pub enum AlertKind {
     FirewallEnforcement,
     /// An application moved but its rules could not follow it.
     ApplicationRulesNotMoved,
+    /// A program is not signed by whoever had signed its application.
+    ApplicationSignerChanged,
     /// Some configured DNS upstreams were invalid and are not used.
     DnsUpstreamSkipped,
     /// The DNS resolver runs, but some lookups bypass it unfiltered.
@@ -60,6 +62,7 @@ impl AlertKind {
             Self::FirewallRuleDrift => "FIREWALL_RULE_DRIFT",
             Self::FirewallEnforcement => "FIREWALL_ENFORCEMENT",
             Self::ApplicationRulesNotMoved => "APP_RULES_NOT_MOVED",
+            Self::ApplicationSignerChanged => "APP_SIGNER_CHANGED",
             Self::DnsUpstreamSkipped => "DNS_UPSTREAM_SKIPPED",
             Self::DnsEnforcementIncomplete => "DNS_ENFORCEMENT_INCOMPLETE",
             Self::NotificationsLagged => "NOTIFICATIONS_LAGGED",
@@ -166,6 +169,7 @@ mod tests {
             (AlertKind::HostsSyncFailed, "HOSTS_SYNC_FAIL"),
             (AlertKind::GeoIpSyncFailed, "GEOIP_SYNC_FAIL"),
             (AlertKind::ApplicationRulesNotMoved, "APP_RULES_NOT_MOVED"),
+            (AlertKind::ApplicationSignerChanged, "APP_SIGNER_CHANGED"),
         ] {
             assert_eq!(kind.as_str(), name);
         }

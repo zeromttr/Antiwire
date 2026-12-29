@@ -21,6 +21,7 @@ mod firewall;
 mod migrations;
 mod network;
 mod settings;
+mod signer_changes;
 
 struct MemoryKeyStore;
 

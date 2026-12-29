@@ -130,7 +130,9 @@ fn check_in_package(package: &AppPackage, file: &LocalFile, path: &Path) -> Find
             .and_then(|certificate| certificate.subject())
             .map_or(Finding::Unknown(UnknownReason::CheckFailed), |publisher| {
                 let name = package.publisher_name();
-                Finding::Verified(Signer::from(PackageSigner { publisher, name }).into())
+                Finding::Verified(Signers::of_catalog(
+                    PackageSigner { publisher, name }.into(),
+                ))
             }),
         Finding::Unsigned | Finding::Unknown(_) => NOT_COVERED,
         other => other,
@@ -386,7 +388,12 @@ impl<'file> TrustCheck<'file> {
 
     fn finding(&self) -> Finding {
         match classify(self.status, self.last_error, self.chain_errors()) {
-            Verdict::Verified => self.signer().map(|signer| Finding::Verified(signer.into())),
+            Verdict::Verified => self.signer().map(|signer| {
+                Finding::Verified(match self.subject {
+                    Subject::File { .. } => signer.into(),
+                    Subject::Catalog { .. } => Signers::of_catalog(signer),
+                })
+            }),
             Verdict::Expired => self.signer().map(Finding::Expired),
             Verdict::Unsigned => Some(Finding::Unsigned),
             Verdict::Invalid => Some(Finding::Invalid),
@@ -705,6 +712,7 @@ mod tests {
             panic!("the kernel is {}", check_file(&kernel()));
         };
         assert_eq!(signers.to_string(), "Microsoft Corporation");
+        assert!(signers.in_file());
         let key = signers.first().to_key();
         assert!(key.contains(r#""microsoft_root":true"#), "{key}");
         assert_eq!(check_damaged(|_| {}), Finding::Verified(signers));
@@ -807,6 +815,7 @@ mod tests {
             panic!("{} is {}", path.display(), check(&file, &path));
         };
         assert_eq!(signers.to_string(), "Microsoft Corporation");
+        assert!(!signers.in_file());
     }
 
     /// The catalog lists what is in the file, so a copy elsewhere is as good, and one that was

@@ -23,3 +23,4 @@ pub use retarget::RetargetOutcome;
 pub use rules::DomainBlock;
 pub use service::RuleService;
 pub use signer::HeldAllow;
+pub(crate) use signer::ProgramAllows;

@@ -39,6 +39,7 @@ enum Identity {
 pub struct Signers {
     first: Signer,
     others: Vec<Signer>,
+    in_file: bool,
 }
 
 /// How a signer relates to one recorded earlier, the closest first.
@@ -93,12 +94,23 @@ impl Signers {
         Some(Self {
             first: signers.next()?,
             others: signers.collect(),
+            in_file: true,
         })
+    }
+
+    /// The signer of a catalog that lists the file.
+    #[cfg(any(windows, test, feature = "test-support"))]
+    pub(crate) fn of_catalog(signer: Signer) -> Self {
+        Self {
+            in_file: false,
+            ..signer.into()
+        }
     }
 
     /// These, and after them `others`.
     #[cfg(windows)]
     pub(crate) fn followed_by(mut self, others: Self) -> Self {
+        self.in_file |= others.in_file;
         self.others.push(others.first);
         self.others.extend(others.others);
         self
@@ -108,6 +120,13 @@ impl Signers {
     #[must_use]
     pub const fn first(&self) -> &Signer {
         &self.first
+    }
+
+    /// Whether the file carries a signature of one of these itself. Otherwise it is listed in a
+    /// catalog, and is without a signer as soon as that catalog is gone.
+    #[must_use]
+    pub const fn in_file(&self) -> bool {
+        self.in_file
     }
 
     fn iter(&self) -> impl Iterator<Item = &Signer> {
@@ -136,6 +155,7 @@ impl From<Signer> for Signers {
         Self {
             first,
             others: Vec::new(),
+            in_file: true,
         }
     }
 }
@@ -261,6 +281,7 @@ mod tests {
         let signed = |first: &Signer, other: &Signer| Signers {
             first: first.clone(),
             others: vec![other.clone()],
+            in_file: true,
         };
         let stranger = company("Fabrikam", "ab");
         let doubtful = company("Contoso", "another");

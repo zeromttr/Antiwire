@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::finding::{Finding, UnknownReason, Verification};
-use crate::signer::{Signer, WindowsSigner};
+use crate::signer::{Signer, Signers, WindowsSigner};
 use crate::stamp::FileStamp;
 use crate::verifier::SignatureVerifier;
 
@@ -30,6 +30,12 @@ pub fn doubtful_signer(company: &str) -> Signer {
         ..WindowsSigner::default()
     }
     .into()
+}
+
+/// `signer`, for a file that only a catalog of theirs lists.
+#[must_use]
+pub fn in_catalog(signer: Signer) -> Signers {
+    Signers::of_catalog(signer)
 }
 
 /// Files that exist only here, with the findings a test gives them.
@@ -57,10 +63,16 @@ impl Files {
             written: 0,
             changed: 0,
         };
+        // No two files here have the same contents.
+        let sha256 = match finding {
+            Finding::Verified(_) | Finding::Unknown(_) | Finding::Unsupported => None,
+            _ => Some(format!("{:064x}", self.versions)),
+        };
         self.by_path.insert(
             path.to_owned(),
             Verification {
                 finding,
+                sha256,
                 stamp: Some(stamp),
             },
         );
@@ -105,10 +117,11 @@ impl SignatureVerifier for ScriptedSignatures {
     fn verify(&self, path: &Path) -> Verification {
         let mut files = self.files();
         files.checked.push(path.to_owned());
-        let verification = files.by_path.get(path).cloned().unwrap_or(Verification {
-            finding: Finding::Unknown(UnknownReason::Unreadable),
-            stamp: None,
-        });
+        let verification = files
+            .by_path
+            .get(path)
+            .cloned()
+            .unwrap_or(Verification::unknown(UnknownReason::Unreadable));
         if let Some(finding) = files.replaced_after_check.remove(path) {
             files.put(path, finding);
         }

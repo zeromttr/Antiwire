@@ -18,6 +18,8 @@ pub struct RetargetOutcome {
     pub moved: usize,
     /// Why each allow rule that was left on its old path was, oldest rule first.
     pub held_allows: Vec<HeldAllow>,
+    /// What was found about the new executable, when it was checked for the sake of an allow.
+    pub found: Option<Finding>,
 }
 
 impl RuleService {
@@ -91,16 +93,20 @@ impl RuleService {
             .then(|| self.signatures.verify(executable));
 
         let guard = self.begin_change();
-        let finding = check.map_or(Finding::Unknown(UnknownReason::CheckFailed), |check| {
-            self.still_valid(executable, check)
-        });
+        let found = check.map(|check| self.still_valid(executable, check));
+        let finding = found
+            .clone()
+            .unwrap_or(Finding::Unknown(UnknownReason::CheckFailed));
         let family_rules = self.family_rules(&family)?;
         let blocks_follow = family_rules.last().is_some_and(|latest| {
             !may_have_signer(latest) || reason_to_hold(latest, &finding).is_none()
         });
 
         let in_effect = self.store.get_settings()?.uses_packet_rules();
-        let mut outcome = RetargetOutcome::default();
+        let mut outcome = RetargetOutcome {
+            found,
+            ..RetargetOutcome::default()
+        };
         let mut failures = Vec::new();
         for rule in &family_rules {
             if antiwire_policy::same_app_path(&rule.target_value, &new_path) {
@@ -150,7 +156,7 @@ impl RuleService {
 
     /// The saved rules on any version of the application `family`. Saved order is precedence
     /// order, so the last one is what the family currently resolves to.
-    fn family_rules(&self, family: &str) -> Result<Vec<FirewallRule>> {
+    pub(super) fn family_rules(&self, family: &str) -> Result<Vec<FirewallRule>> {
         let mut rules = self.store.list_application_rules()?;
         rules.retain(|rule| antiwire_policy::app_rule_identity(&rule.target_value) == family);
         Ok(rules)

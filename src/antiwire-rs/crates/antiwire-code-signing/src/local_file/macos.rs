@@ -38,6 +38,10 @@ impl LocalFile {
         }
     }
 
+    pub(super) const fn file(&self) -> &File {
+        &self.0
+    }
+
     pub(crate) fn stamp(&self) -> Result<FileStamp, UnknownReason> {
         const NANOS: i128 = 1_000_000_000;
         let metadata = self.0.metadata().map_err(|_| UnknownReason::Unreadable)?;

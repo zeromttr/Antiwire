@@ -9,9 +9,10 @@ use std::fmt;
 use std::path::Path;
 
 use antiwire_code_signing::{Comparison, Finding, Signer, UnknownReason, Verification};
-use antiwire_policy::{RuleTargetKind, Verdict};
+use antiwire_policy::{RuleTargetKind, TargetType, Verdict, app_rule_identity, same_app_path};
 use antiwire_store::{FirewallRule, RuleSigner};
 
+use super::classify::normalize_target;
 use super::error::Result;
 use super::service::RuleService;
 
@@ -46,6 +47,15 @@ impl fmt::Display for HeldAllow {
             Self::NotVerified(finding) => write!(f, "is {finding}"),
         }
     }
+}
+
+/// The allow rules that matter to one program of an application.
+#[derive(Debug, Default)]
+pub(crate) struct ProgramAllows {
+    /// Those on its own path, which are for whatever program is there.
+    pub(crate) here: Vec<FirewallRule>,
+    /// Those given to another version of the application, which may not be given to this one.
+    pub(crate) held: Vec<FirewallRule>,
 }
 
 /// Whether `rule` is one that a signer is recorded with: an allow on an application. Any other
@@ -103,6 +113,20 @@ impl RuleService {
             self.store.record_rule_signer(rule, &signer)?;
         }
         Ok(signer)
+    }
+
+    /// The allow rules that matter to the program at `path`, which `finding` is about.
+    pub(crate) fn allows_for(&self, path: &str, finding: &Finding) -> Result<ProgramAllows> {
+        let path = normalize_target(TargetType::App, path)?;
+        let _gate = self.hold_gate();
+        let (here, others) = self
+            .family_rules(&app_rule_identity(&path))?
+            .into_iter()
+            .filter(may_have_signer)
+            .partition(|rule| same_app_path(&rule.target_value, &path));
+        let mut held: Vec<_> = others;
+        held.retain(|rule| reason_to_hold(rule, finding).is_some());
+        Ok(ProgramAllows { here, held })
     }
 
     /// What `check` found about the program at `path`, unless the program has been replaced

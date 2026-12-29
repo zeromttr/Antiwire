@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 
 use crate::error::Result;
 use crate::models::{ApplicationSignature, RecordedSignature, SignatureStatus, to_unix_nanos};
-use crate::store::{APPLICATION_SIGNATURE_LIMIT, get_unix_nanos, same_app_path};
+use crate::store::{APPLICATION_SIGNATURE_LIMIT, get_stored, get_unix_nanos, same_app_path};
 
 impl crate::store::Store {
     /// Records that the program of `app_id` at `app_path` carried `signature` at `seen_at`,
@@ -101,16 +101,8 @@ fn get_signature(
     status: usize,
     signer_key: usize,
 ) -> rusqlite::Result<RecordedSignature> {
-    let stored: String = row.get(status)?;
-    let known = SignatureStatus::from_stored(&stored).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            status,
-            rusqlite::types::Type::Text,
-            format!("no signature status is called {stored:?}").into(),
-        )
-    })?;
     Ok(RecordedSignature {
-        status: known,
+        status: get_stored(row, status, SignatureStatus::from_stored)?,
         signer_key: row.get(signer_key)?,
     })
 }

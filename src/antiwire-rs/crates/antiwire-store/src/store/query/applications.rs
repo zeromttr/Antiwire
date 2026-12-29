@@ -9,7 +9,8 @@ use crate::models::{
     Application, ApplicationPathHistoryEntry, ApplicationSighting, format_timestamp,
 };
 use crate::store::{
-    APPLICATION_PATH_HISTORY_LIMIT, SAME_NAME_LIMIT, get_timestamp, row_id_to_i32, same_app_path,
+    APPLICATION_PATH_HISTORY_LIMIT, SAME_NAME_LIMIT, get_stored, get_timestamp, row_id_to_i32,
+    same_app_path,
 };
 
 impl crate::store::Store {
@@ -385,19 +386,8 @@ fn fallback_app_name(app_name: &str, app_path: &str) -> String {
 
 row_mapper!(map_application(row) -> Application {
     id: 0, app_path: 1, app_name: 2, signature_fingerprint: 3,
-    first_seen: (get_timestamp(row, 4)?), kind: (get_kind(row, 5)?),
+    first_seen: (get_timestamp(row, 4)?), kind: (get_stored(row, 5, AppKind::from_stored)?),
 });
-
-fn get_kind(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<AppKind> {
-    let stored: String = row.get(index)?;
-    AppKind::from_stored(&stored).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Text,
-            format!("no application kind is called {stored:?}").into(),
-        )
-    })
-}
 
 row_mapper!(map_application_path_history(row) -> ApplicationPathHistoryEntry {
     app_path: 0,

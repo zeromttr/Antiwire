@@ -19,8 +19,9 @@ use crate::sanitize;
 /// live above it, so the wiring is injected as a callback. Implementations
 /// must be best-effort: the resolver cannot recover from a failed retarget.
 pub trait AppRuleRetargeter: Send + Sync {
-    /// Points rules targeting `previous_path` at `new_path`.
-    fn retarget_app_rules(&self, previous_path: &str, new_path: &str);
+    /// Points rules targeting `previous_path` at `new_path`, where the application `app_id`
+    /// runs from now.
+    fn retarget_app_rules(&self, app_id: i32, previous_path: &str, new_path: &str);
 }
 
 /// Is told which programs use the network, to keep a history of them.
@@ -213,7 +214,7 @@ impl AppIdResolver {
             Some(previous_path) => {
                 self.notify_path_change(&app.name, previous_path, &app.path, Severity::Info);
                 if let Some(retargeter) = &self.rule_retargeter {
-                    retargeter.retarget_app_rules(previous_path, &app.path);
+                    retargeter.retarget_app_rules(sighting.app_id, previous_path, &app.path);
                 }
             }
             None if sighting.is_new_application => {
@@ -297,7 +298,7 @@ mod tests {
     }
 
     impl AppRuleRetargeter for RecordingRetargeter {
-        fn retarget_app_rules(&self, previous_path: &str, new_path: &str) {
+        fn retarget_app_rules(&self, _app_id: i32, previous_path: &str, new_path: &str) {
             self.calls
                 .lock()
                 .expect("calls")

@@ -93,6 +93,9 @@ impl fmt::Display for UnknownReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verification {
     pub finding: Finding,
+    /// SHA-256 of the file, in hexadecimal, when it was read and nobody vouches for it: then
+    /// its contents are all there is to know it by.
+    pub sha256: Option<String>,
     /// The file as it was when checked. `None` when there was none to describe.
     pub(crate) stamp: Option<FileStamp>,
 }
@@ -103,6 +106,7 @@ impl Verification {
     pub const fn unknown(reason: UnknownReason) -> Self {
         Self {
             finding: Finding::Unknown(reason),
+            sha256: None,
             stamp: None,
         }
     }

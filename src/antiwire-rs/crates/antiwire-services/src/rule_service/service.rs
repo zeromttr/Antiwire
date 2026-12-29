@@ -89,7 +89,7 @@ impl RuleService {
 
     /// Has `signatures` tell who signed a program, in place of the operating system.
     #[cfg(test)]
-    pub(super) fn with_signatures(mut self, signatures: Arc<dyn SignatureVerifier>) -> Self {
+    pub(crate) fn with_signatures(mut self, signatures: Arc<dyn SignatureVerifier>) -> Self {
         self.signatures = signatures;
         self
     }
