@@ -140,7 +140,7 @@ impl Engine {
                 at,
             } => self.key_flow(key, pid, start_key, at, drain_at, out),
             bound @ BackendEvent::UdpBound { .. } => self.key_bound(&bound, drain_at, out),
-            BackendEvent::StartKeys { expected } => self.expect_start_keys(expected, drain_at, out),
+            BackendEvent::StartKeys { since } => self.expect_start_keys(since, drain_at, out),
             BackendEvent::CookieResolved {
                 key,
                 pid,
@@ -661,7 +661,7 @@ impl Engine {
             return;
         };
         let awaits_key =
-            hold.keys_expected() && awaits_key(key.protocol, &meta.owner, &self.processes);
+            hold.keys_given(opened) && awaits_key(key.protocol, &meta.owner, &self.processes);
         hold.own_flow(key, pid, awaits_key);
         if !awaits_key && hold.settled(pid, opened, None) {
             self.settle_held(key, now, out);
@@ -679,15 +679,20 @@ impl Engine {
         }
     }
 
-    /// Tells the hold whether start keys are given from now on
+    /// Tells the hold from when start keys are given, if they are
     /// ([`BackendEvent::StartKeys`]).
     ///
     /// When they stop, what waited for a key alone and the progress already vouches for is
     /// released.
-    fn expect_start_keys(&mut self, expected: bool, now: Instant, out: &mut Vec<FlowEvent>) {
+    fn expect_start_keys(
+        &mut self,
+        since: Option<Instant>,
+        now: Instant,
+        out: &mut Vec<FlowEvent>,
+    ) {
         if let Some(hold) = self.hold.as_mut() {
-            hold.expect_keys(expected);
-            if !expected {
+            hold.expect_keys(since);
+            if since.is_none() {
                 self.release_reached(now, out);
             }
         }
@@ -903,7 +908,7 @@ impl Engine {
         {
             let owner = &record.meta.owner;
             let pid = owner.pid();
-            let awaits_key = hold.keys_expected()
+            let awaits_key = hold.keys_given(opened)
                 && start_key == 0
                 && awaits_key(outcome.key.protocol, owner, &self.processes);
             let keyed = if awaits_key {
@@ -1150,7 +1155,7 @@ impl Engine {
 }
 
 /// Whether a new flow without a start key, which `owner` owns, waits for its key rather than
-/// the process events' progress, while keys are given.
+/// the process events' progress, when it opened while keys are given.
 ///
 /// A TCP flow of a PID the table knows processes of by key does: TCPIP names its process
 /// about a second after the kernel names the flow, and the time may name the PID's next

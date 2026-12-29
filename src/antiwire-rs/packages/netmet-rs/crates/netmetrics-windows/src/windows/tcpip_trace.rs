@@ -14,7 +14,7 @@
 //! the process session nothing. It shares a buffer across CPUs so a progress
 //! marker follows the events already logged. Keep claims in event-time order.
 
-mod marker;
+mod progress;
 
 use super::flush::{FlushedTrace, TCPIP_EVENTS};
 use super::orphan_sweep::start_sweeping_orphans;
@@ -393,10 +393,13 @@ impl TcpipOwners {
         self.verified.load(Ordering::Acquire)
     }
 
-    /// Publish a fresh history only once the session has passed its self-test.
-    fn start_reading(&self) {
+    /// Publish a fresh history only once the session has passed its self-test. Returns when
+    /// that was: what TCPIP logs from then on is read, and what it delivered before is not.
+    fn start_reading(&self) -> Instant {
         self.verified.store(true, Ordering::Release);
+        let since = Instant::now();
         self.reset_endpoints();
+        since
     }
 
     /// A lost event may have replaced an owner. Invalidate both protocols,
@@ -617,13 +620,13 @@ impl OwnerFeed {
 /// `readers`. When no more sessions can enable the provider, it stops the sessions dead
 /// collectors left behind and tries once more.
 fn start(name: &str, sink: &EventSink, readers: &Readers) -> Result<FlushedTrace, BackendError> {
-    let (progress, markers) = marker::channel();
+    let (reader, markers) = progress::channel();
     let trace = start_sweeping_orphans("TCPIP ETW", || {
         start_trace(
             |clock| {
                 UserTrace::new()
                     .enable(provider(sink, clock, readers))
-                    .enable(progress.provider())
+                    .enable(reader.provider())
             },
             name,
             SIDE_TRACE_BUFFER_MB,
@@ -710,9 +713,11 @@ pub(super) struct TcpipSource<T = FlushedTrace> {
     /// The self-test of the session's last start, cancelled when the session stops.
     self_test: SelfTest,
     retry: RetrySchedule,
-    /// Whether the collector was last told, by a word it received, that start keys are
-    /// given ([`BackendEvent::StartKeys`]).
-    keys_told: bool,
+    /// From when TCPIP's owners are read, while they are.
+    reading_since: Option<Instant>,
+    /// What the collector was last told of that, by a word it received
+    /// ([`BackendEvent::StartKeys`]).
+    keys_told: Option<Instant>,
 }
 
 impl TcpipSource {
@@ -761,7 +766,8 @@ impl<T: SideSession> TcpipSource<T> {
             readers,
             self_test_wait,
             retry: self_test_retry(),
-            keys_told: false,
+            reading_since: None,
+            keys_told: None,
         }
     }
 
@@ -779,9 +785,9 @@ impl<T: SideSession> TcpipSource<T> {
         self.poll_session(sink, now, start);
         // Told only once the collector has it: a word the full queue dropped is sent again
         // at the next poll.
-        let reading = self.readers.feed.owners.verified();
-        if reading != self.keys_told && sink.emit(BackendEvent::StartKeys { expected: reading }) {
-            self.keys_told = reading;
+        let since = self.reading_since;
+        if since != self.keys_told && sink.emit(BackendEvent::StartKeys { since }) {
+            self.keys_told = since;
         }
     }
 
@@ -809,7 +815,7 @@ impl<T: SideSession> TcpipSource<T> {
         match self.self_test.poll(trace.is_running()) {
             Some(Ok(())) => {
                 self.retry = self_test_retry();
-                self.readers.feed.owners.start_reading();
+                self.start_reading();
             }
             Some(Err(detail)) => {
                 self.stop_until_retry(now);
@@ -821,9 +827,15 @@ impl<T: SideSession> TcpipSource<T> {
         }
     }
 
+    /// Starts reading TCPIP's owners, once the self-test passed.
+    fn start_reading(&mut self) {
+        self.reading_since = Some(self.readers.feed.owners.start_reading());
+    }
+
     /// Stops the session and its self-test at `now` until the retry.
     fn stop_until_retry(&mut self, now: Instant) {
         self.readers.feed.owners.stop_reading();
+        self.reading_since = None;
         self.trace = None;
         self.self_test.cancel();
         self.retry.failed(now);

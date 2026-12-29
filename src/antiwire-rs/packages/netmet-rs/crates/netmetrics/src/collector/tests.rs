@@ -967,6 +967,13 @@ fn windows_cookie(value: u64) -> netmetrics_core::SocketCookie {
     }
 }
 
+/// The word that start keys are given to every flow of a test, or to none.
+fn start_keys(given: bool) -> BackendEvent {
+    BackendEvent::StartKeys {
+        since: given.then(|| moment(0).at),
+    }
+}
+
 fn opened(key: netmetrics_core::FlowKey, ms: u64) -> BackendEvent {
     opened_keyed(key, ms, 0)
 }
@@ -2003,7 +2010,7 @@ fn a_start_long_before_a_held_flow_opened_does_not_settle_it() {
 fn a_start_does_not_settle_a_flow_that_waits_for_its_key() {
     let key = test_key(false, 50_045);
     let (events, counted) = trace_held_counted(vec![
-        Event(0, BackendEvent::StartKeys { expected: true }),
+        Event(0, start_keys(true)),
         Event(1, started(42, keyed(1_000, 7))),
         Event(2, opened(key, 1_500)),
         Event(3, started(42, keyed(1_470, 8))),
@@ -2257,7 +2264,7 @@ fn both_ends_of_a_connection_on_this_host_are_told_apart() {
             Event(3, keyed)
         };
         let events = trace_held(vec![
-            Event(0, BackendEvent::StartKeys { expected: true }),
+            Event(0, start_keys(true)),
             Event(0, started(client.0, client.1.clone())),
             Event(0, started(server.0, server.1.clone())),
             open(client_end, &client),
@@ -2842,7 +2849,7 @@ fn a_flow_whose_start_key_is_in_the_table_is_not_held() {
 fn an_open_with_a_start_key_settles_a_flow_its_bytes_hold() {
     let key = test_key(false, 51_052);
     let (events, counted) = trace_held_counted(vec![
-        Event(0, BackendEvent::StartKeys { expected: true }),
+        Event(0, start_keys(true)),
         Event(1, started(42, keyed(1_000, 7))),
         Event(2, traffic(key, 42, 10, 0, 1_500)),
         Event(3, opened_keyed(key, 1_500, 7)),
@@ -3075,7 +3082,7 @@ fn a_flow_no_event_names_is_held_until_its_opener_is_named() {
         protocol: Protocol::Udp,
         ..tcp
     };
-    let keys = |expected| Event(0, BackendEvent::StartKeys { expected });
+    let keys = |given| Event(0, start_keys(given));
     let opener = || Event(1, started(42, keyed(1_000, 7)));
     for key in [tcp, udp] {
         let named = || FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500));
@@ -3145,7 +3152,7 @@ fn a_flow_no_event_names_is_not_given_another_sockets_process() {
     ] {
         for held in [true, false] {
             let mut steps = vec![
-                Event(0, BackendEvent::StartKeys { expected: true }),
+                Event(0, start_keys(true)),
                 Event(1, started(42, keyed(1_000, 7))),
                 Event(2, unowned(key, 2_500)),
                 Event(if held { 3 } else { 311 }, other.clone()),
@@ -3164,7 +3171,7 @@ fn a_flow_no_event_names_is_not_given_another_sockets_process() {
 
     let shared = UnknownCause::SharedPort;
     let events = trace_held(vec![
-        Event(0, BackendEvent::StartKeys { expected: true }),
+        Event(0, start_keys(true)),
         Event(1, started(42, keyed(1_000, 7))),
         Event(
             2,
@@ -3204,7 +3211,7 @@ fn a_held_flow_its_later_events_name_waits_as_its_process_s_flows_do() {
     let process = || named(42, keyed(1_000, 7), 1_500);
     let begun = |key| {
         vec![
-            Event(0, BackendEvent::StartKeys { expected: true }),
+            Event(0, start_keys(true)),
             Event(1, started(42, keyed(1_000, 7))),
             Event(2, unowned(key, 1_500)),
         ]
@@ -3226,7 +3233,7 @@ fn a_held_flow_its_later_events_name_waits_as_its_process_s_flows_do() {
 
     // Its start settles it, as it would any flow of its PID.
     let events = trace_held(vec![
-        Event(0, BackendEvent::StartKeys { expected: true }),
+        Event(0, start_keys(true)),
         Event(2, unowned(udp, 1_500)),
         Event(3, traffic(udp, 42, 5, 0, 1_520)),
         Event(4, started(42, keyed(1_490, 7))),
@@ -3269,7 +3276,7 @@ fn a_flow_of_the_system_process_is_held_until_tcpip_says_whose_it_is() {
             (4, Owner::Kernel),
         ] {
             let (events, counted) = trace_held_counted(vec![
-                Event(0, BackendEvent::StartKeys { expected: true }),
+                Event(0, start_keys(true)),
                 Event(1, started(42, keyed(1_000, 7))),
                 Event(2, by_system.clone()),
                 Event(3, traffic(key, 4, 1, 0, 1_505)),
@@ -3701,7 +3708,6 @@ fn a_held_udp_flow_keyed_by_its_datagrams_settles_and_counts_once() {
 #[test]
 fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
     let key = test_key(false, 51_049);
-    let expecting = |expected| BackendEvent::StartKeys { expected };
     let keyed_by = |start_key| BackendEvent::OwnerKeyed {
         key,
         pid: 42,
@@ -3712,7 +3718,7 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
     // The PID's next process opened it, its key and start delivered after the progress:
     // the progress does not name it for the process before, and the start settles it.
     let (events, counted) = trace_held_counted(vec![
-        Event(0, expecting(true)),
+        Event(0, start_keys(true)),
         Event(1, started(42, keyed(1_000, 7))),
         Event(2, opened(key, 1_500)),
         Event(3, reached(1_600)),
@@ -3728,7 +3734,7 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
 
     // No key comes: the limit releases it.
     let (events, counted) = trace_held_counted(vec![
-        Event(0, expecting(true)),
+        Event(0, start_keys(true)),
         Event(1, started(42, keyed(1_000, 7))),
         Event(2, opened(key, 1_500)),
         Event(3, reached(1_600)),
@@ -3741,7 +3747,7 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
     // Still without its key halfway through the limit, it is asked for once more, once.
     for (timers, asked) in [(&[151][..], 0), (&[152, 200, 250][..], 1)] {
         let mut steps = vec![
-            Event(0, expecting(true)),
+            Event(0, start_keys(true)),
             Event(1, started(42, keyed(1_000, 7))),
             Event(2, opened(key, 1_500)),
         ];
@@ -3755,7 +3761,7 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
 
     // Its key comes, but its start does not: the limit releases it, counted as expired.
     let (_, counted) = trace_held_counted(vec![
-        Event(0, expecting(true)),
+        Event(0, start_keys(true)),
         Event(1, started(42, keyed(1_000, 7))),
         Event(2, opened(key, 1_500)),
         Event(3, keyed_by(8)),
@@ -3765,7 +3771,7 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
 
     // It closes, and a new flow opens on its addresses: it ended, counted as other.
     let (_, counted) = trace_held_counted(vec![
-        Event(0, expecting(true)),
+        Event(0, start_keys(true)),
         Event(1, started(42, keyed(1_000, 7))),
         Event(2, opened(key, 1_500)),
         Event(3, closed(key, 42, 1_550)),
@@ -3775,7 +3781,7 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
 
     // The hold is full: the flow held longest is released, counted as other.
     let mut steps = vec![
-        Event(0, expecting(true)),
+        Event(0, start_keys(true)),
         Event(1, started(42, keyed(1_000, 7))),
     ];
     let flows = 4_097;
@@ -3785,7 +3791,7 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
 
     // The backend stops while it waits: the wait ended otherwise.
     let (_, counted) = trace_held_counted(vec![
-        Event(0, expecting(true)),
+        Event(0, start_keys(true)),
         Event(1, started(42, keyed(1_000, 7))),
         Event(2, opened(key, 1_500)),
         BackendEnded,
@@ -3795,7 +3801,7 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
     // Keys not given, or no key known for the PID: the progress settles it.
     for (expected, start) in [(false, keyed(1_000, 7)), (true, identity(1_000))] {
         let (events, counted) = trace_held_counted(vec![
-            Event(0, expecting(expected)),
+            Event(0, start_keys(expected)),
             Event(1, started(42, start)),
             Event(2, opened(key, 1_500)),
             Event(3, reached(1_600)),
@@ -3815,7 +3821,6 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
 #[test]
 fn a_flow_waiting_for_its_key_is_let_go_when_keys_stop() {
     let key = test_key(false, 51_063);
-    let keys = |expected| BackendEvent::StartKeys { expected };
     let keyed_by = |start_key| BackendEvent::OwnerKeyed {
         key,
         pid: 42,
@@ -3824,11 +3829,11 @@ fn a_flow_waiting_for_its_key_is_let_go_when_keys_stop() {
     };
     let held_until_keys_stop = |reach, then: Vec<Step>| {
         let mut steps = vec![
-            Event(0, keys(true)),
+            Event(0, start_keys(true)),
             Event(1, started(42, keyed(1_000, 7))),
             Event(2, opened(key, 1_500)),
             Event(3, reached(reach)),
-            Event(4, keys(false)),
+            Event(4, start_keys(false)),
         ];
         steps.extend(then);
         trace_held_counted(steps)
@@ -3848,19 +3853,21 @@ fn a_flow_waiting_for_its_key_is_let_go_when_keys_stop() {
     assert_eq!(waits(&counted), (1, 0, 0, 1));
 
     // Keys given again: it does not wait again, and the progress releases it.
-    let (events, counted) =
-        held_until_keys_stop(1_400, vec![Event(5, keys(true)), Event(6, reached(1_600))]);
+    let (events, counted) = held_until_keys_stop(
+        1_400,
+        vec![Event(5, start_keys(true)), Event(6, reached(1_600))],
+    );
     assert_eq!(opened_in(&events).len(), 1, "{events:?}");
     assert_eq!(waits(&counted), (1, 0, 0, 1));
 
     // A flow with its key waits on for its start, which settles it.
     let (events, counted) = trace_held_counted(vec![
-        Event(0, keys(true)),
+        Event(0, start_keys(true)),
         Event(1, started(42, keyed(1_000, 7))),
         Event(2, opened(key, 1_500)),
         Event(3, keyed_by(8)),
         Event(4, reached(1_600)),
-        Event(5, keys(false)),
+        Event(5, start_keys(false)),
         Event(6, started(42, keyed(1_450, 8))),
     ]);
     assert_eq!(
@@ -3868,6 +3875,35 @@ fn a_flow_waiting_for_its_key_is_let_go_when_keys_stop() {
         [FlowEvent::Opened(key, named(42, keyed(1_450, 8), 1_500))]
     );
     assert_eq!(waits(&counted), (1, 1, 0, 0));
+}
+
+/// A flow that opened before the source kept its keys waits for none, though the collector
+/// hears of it after it is told keys are given: the progress settles it, or, when its events
+/// named no process, nothing holds it. One that opened since then waits for its key.
+///
+/// The regression this guards: Windows delivers a connection up to a second after it opened,
+/// so each one opened shortly before TCPIP's self-test passed was held for the hold's whole
+/// limit, for a key TCPIP had named before anything kept it.
+#[test]
+fn a_flow_opened_before_keys_were_given_does_not_wait_for_one() {
+    let key = test_key(false, 51_075);
+    let since = moment(1_500).at;
+    let waited = |open: BackendEvent| {
+        let (events, counted) = trace_held_counted(vec![
+            Event(1, started(42, keyed(1_000, 7))),
+            Event(2, BackendEvent::StartKeys { since: Some(since) }),
+            Event(3, open),
+            Event(4, reached(1_600)),
+            Timer(310),
+        ]);
+        assert_eq!(opened_in(&events).len(), 1, "{events:#?}");
+        assert_eq!(counted.holds_expired, waits(&counted).2);
+        waits(&counted)
+    };
+    for open in [opened, unowned] {
+        assert_eq!(waited(open(key, 1_499)), (0, 0, 0, 0));
+        assert_eq!(waited(open(key, 1_500)), (1, 0, 1, 0));
+    }
 }
 
 /// A flow still waiting for its key halfway through the hold is asked for once more, while
@@ -3884,7 +3920,7 @@ fn a_flow_waiting_for_its_key_is_asked_for_again_halfway() {
             hold.hold_flow(test_key(false, 51_060), flow, awaits_key, start)
                 .is_none()
         );
-        hold.expect_keys(true);
+        hold.expect_keys(Some(start));
         hold
     };
 
@@ -3897,7 +3933,7 @@ fn a_flow_waiting_for_its_key_is_asked_for_again_halfway() {
     );
 
     let mut hold = holding_one(0, true);
-    hold.expect_keys(false);
+    hold.expect_keys(None);
     assert!(!hold.ask_again_for_keys(half), "keys not given");
     for (start_key, awaits_key) in [(7, true), (0, false)] {
         assert!(

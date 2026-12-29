@@ -11,7 +11,8 @@
 //!   flush with [`request_dns_event_flush`].
 //! - A new flow arrives before the start of the process that opened it. The
 //!   collector holds the flow, and asks for a flush with
-//!   [`request_process_event_flush`] so the start arrives sooner.
+//!   [`request_process_event_flush`] so the start arrives sooner, or the word
+//!   that there is none: a marker ([`super::marker`]) goes before that flush.
 //!
 //! Requests are served by one thread per running trace, so asking never blocks,
 //! and requests close together share a flush.
@@ -29,7 +30,7 @@ use windows::Win32::System::Diagnostics::Etw::EVENT_TRACE_CONTROL_FLUSH;
 /// to be logged first, by the DNS Client service or the kernel; a flush that
 /// ran first would deliver nothing and leave it to the timer. Requests in this
 /// window share the flush, which also bounds the flush rate.
-const FLUSH_DELAY: Duration = Duration::from_millis(25);
+pub(super) const FLUSH_DELAY: Duration = Duration::from_millis(25);
 
 /// Requests made, and how the flushes went, for one kind of session.
 #[derive(Debug)]
@@ -119,7 +120,8 @@ pub fn request_dns_event_flush() {
 }
 
 /// Asks for the process starts and stops logged so far to be delivered now
-/// instead of on the session's flush timer, by every running process trace.
+/// instead of on the session's flush timer, by every running process trace,
+/// followed by its word of how far it has come, though there were none.
 /// Returns at once, like [`request_dns_event_flush`].
 pub fn request_process_event_flush() {
     PROCESS_EVENTS.request();

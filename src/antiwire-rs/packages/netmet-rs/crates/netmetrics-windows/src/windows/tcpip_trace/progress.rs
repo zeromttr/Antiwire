@@ -1,9 +1,10 @@
-//! A private provider writes one empty event per batch into the TCPIP session.
-//! Its callback only acknowledges delivery. The flush thread checks loss and
-//! publishes progress through the instant *before* the write, never the event's
-//! wall-clock timestamp. Neither a successful write nor a flush proves delivery.
+//! Confirms how far the TCPIP session has delivered, with one marker
+//! ([`super::super::marker`]) per batch of requests. Its callback only acknowledges
+//! delivery. The flush thread checks loss and publishes progress through the instant
+//! *before* the write.
 
 use super::super::flush::{SessionFlusher, flush_session};
+use super::super::marker::TCPIP_MARKERS;
 use super::super::session::{SessionLosses, session_losses};
 use super::{EndpointOwnerFeed, TCPIP_EVENTS, TcpipOwners};
 use ferrisetw::provider::Provider;
@@ -14,13 +15,8 @@ use std::sync::{
     mpsc,
 };
 use std::time::{Duration, Instant};
-use windows::Win32::System::Diagnostics::Etw::{
-    EVENT_DESCRIPTOR, EventRegister, EventUnregister, EventWriteTransfer,
-};
 use windows::core::GUID;
 
-const PROVIDER: GUID = GUID::from_u128(0xbc33_6aee_c447_4d9f_80b0_1742_c62f_9dc0);
-const MARKER: u16 = 1;
 // Concurrent traces in this process enable the same provider.
 static NEXT: AtomicU64 = AtomicU64::new(1);
 // A connect or bind precedes the client's send. Coalesce nearby lookups,
@@ -28,61 +24,6 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 const BATCH: Duration = Duration::from_millis(5);
 // Bound the flusher's wait even when the trace has stopped consuming.
 const ACK_LIMIT: Duration = Duration::from_millis(50);
-
-struct Registration(u64);
-
-impl Registration {
-    /// <https://learn.microsoft.com/windows/win32/api/evntprov/nf-evntprov-eventregister>
-    #[expect(unsafe_code, reason = "Register the private ETW marker provider")]
-    fn new() -> Option<Self> {
-        let mut handle = 0;
-        // SAFETY: the GUID and output live through the call. No callback or
-        // context is registered. Only a successfully registered handle is owned.
-        let status = unsafe { EventRegister(&PROVIDER, None, None, &raw mut handle) };
-        if status == 0 {
-            Some(Self(handle))
-        } else {
-            None
-        }
-    }
-
-    /// <https://learn.microsoft.com/windows/win32/api/evntprov/nf-evntprov-eventwritetransfer>
-    #[expect(
-        unsafe_code,
-        reason = "Write an empty ETW event with a batch activity ID"
-    )]
-    fn write(&self, activity: GUID) -> bool {
-        let event = EVENT_DESCRIPTOR {
-            Id: MARKER,
-            Level: 4,
-            Keyword: 1,
-            ..Default::default()
-        };
-        // SAFETY: self owns the registration. ETW copies the descriptor and
-        // activity during this call. No related activity or payload is supplied.
-        unsafe {
-            EventWriteTransfer(
-                self.0,
-                &raw const event,
-                Some(&raw const activity),
-                None,
-                None,
-            ) == 0
-        }
-    }
-}
-
-impl Drop for Registration {
-    /// <https://learn.microsoft.com/windows/win32/api/evntprov/nf-evntprov-eventunregister>
-    #[expect(unsafe_code, reason = "Release the ETW marker registration")]
-    fn drop(&mut self) {
-        // SAFETY: this registration was created by EventRegister, was never
-        // transferred, and the last write has returned.
-        if unsafe { EventUnregister(self.0) } != 0 {
-            AttributionCounters::count(&ATTRIBUTION.tcpip_marker_failures);
-        }
-    }
-}
 
 #[derive(Clone)]
 pub(super) struct Reader {
@@ -116,26 +57,15 @@ impl Reader {
 
     pub(super) fn provider(&self) -> Provider {
         let reader = self.clone();
-        Provider::by_guid(PROVIDER)
-            .level(4)
-            .any(1)
-            .add_callback(move |event, _| {
-                if event.process_id() == std::process::id()
-                    && event.event_id() == MARKER
-                    && event.version() == 0
-                {
-                    // A full or disconnected channel can only delay confirmation.
-                    reader.acknowledge(event.activity_id());
-                }
-            })
-            .build()
+        // A full or disconnected channel can only delay confirmation.
+        TCPIP_MARKERS.provider(move |marker| reader.acknowledge(marker.activity_id()))
     }
 }
 
 impl Writer {
     pub(super) fn start(self, name: &str, owners: Arc<TcpipOwners>) -> Option<SessionFlusher> {
         let session = name.to_owned();
-        let registration = Registration::new();
+        let markers = TCPIP_MARKERS.writer();
         let mut previous = SessionLosses::default();
         SessionFlusher::register(&TCPIP_EVENTS, BATCH, move || {
             let feed = owners.endpoints.load_full();
@@ -143,8 +73,7 @@ impl Writer {
             let batch = NEXT.fetch_add(1, Ordering::Relaxed);
             self.expected.store(batch, Ordering::Release);
             let activity = GUID::from_u128(u128::from(batch));
-            let marked =
-                owners.verified() && registration.as_ref().is_some_and(|r| r.write(activity));
+            let marked = owners.verified() && markers.as_ref().is_some_and(|m| m.write(activity));
             let flushed = flush_session(&session);
             AttributionCounters::count(&ATTRIBUTION.tcpip_flushes);
             if !flushed {
@@ -264,11 +193,5 @@ mod tests {
             !finish(mark, loss),
             "a replaced feed cannot confirm a batch"
         );
-    }
-
-    #[test]
-    fn registration_can_emit_an_empty_marker() {
-        let registration = Registration::new().expect("ETW registration");
-        assert!(registration.write(GUID::from_u128(42)));
     }
 }

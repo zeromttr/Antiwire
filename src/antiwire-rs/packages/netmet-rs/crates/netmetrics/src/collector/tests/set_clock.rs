@@ -105,12 +105,7 @@ fn owner_keyed(key: FlowKey, start_key: u64, ms: u64) -> BackendEvent {
 
 /// Whether the source gives start keys, said before all else.
 fn keys_expected(start_key: u64) -> Step {
-    Event(
-        0,
-        BackendEvent::StartKeys {
-            expected: start_key != 0,
-        },
-    )
+    Event(0, start_keys(start_key != 0))
 }
 
 /// Every script, each with what it is of, the processes known by the start key `start_key`

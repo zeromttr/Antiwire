@@ -735,7 +735,7 @@ fn the_collector_is_told_when_start_keys_are_given() {
         receiver
             .try_iter()
             .filter_map(|event| match event {
-                BackendEvent::StartKeys { expected } => Some(expected),
+                BackendEvent::StartKeys { since } => Some(since),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -746,18 +746,19 @@ fn the_collector_is_told_when_start_keys_are_given() {
         });
     };
     poll(&mut source);
-    assert_eq!(told(), [false; 0], "not read before the self-test passes");
+    assert_eq!(told(), [None; 0], "not read before the self-test passes");
 
     // As the self-test's pass does.
-    source.readers.feed.owners.start_reading();
+    source.start_reading();
     poll(&mut source);
     poll(&mut source);
-    assert_eq!(told(), [true]);
+    assert_eq!(told(), [source.reading_since]);
+    assert!(source.reading_since.is_some());
 
     source.stop_until_retry(start);
     poll(&mut source);
     poll(&mut source);
-    assert_eq!(told(), [false]);
+    assert_eq!(told(), [None]);
 }
 
 /// A word about start keys the full queue dropped is sent again at the next poll, so the
@@ -780,7 +781,7 @@ fn a_dropped_word_about_start_keys_is_sent_again() {
         receiver
             .try_iter()
             .filter_map(|event| match event {
-                BackendEvent::StartKeys { expected } => Some(expected),
+                BackendEvent::StartKeys { since } => Some(since),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -791,18 +792,19 @@ fn a_dropped_word_about_start_keys_is_sent_again() {
         });
     };
     while sink.emit(filler()) {}
-    source.readers.feed.owners.start_reading();
+    source.start_reading();
     poll(&mut source);
-    assert_eq!(told(), [false; 0], "the full queue dropped it");
+    assert_eq!(told(), [None; 0], "the full queue dropped it");
     poll(&mut source);
-    assert_eq!(told(), [true]);
+    assert_eq!(told(), [source.reading_since]);
+    assert!(source.reading_since.is_some());
 
     while sink.emit(filler()) {}
     source.stop_until_retry(start);
     poll(&mut source);
-    assert_eq!(told(), [false; 0], "the full queue dropped it");
+    assert_eq!(told(), [None; 0], "the full queue dropped it");
     poll(&mut source);
-    assert_eq!(told(), [false]);
+    assert_eq!(told(), [None]);
 }
 
 /// On this system, TCPIP names the self-test's sockets in time, at the production flush

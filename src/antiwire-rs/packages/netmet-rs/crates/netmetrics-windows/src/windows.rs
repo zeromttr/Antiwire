@@ -25,6 +25,7 @@ mod dns_trace;
 mod fallback;
 mod flush;
 mod kernel_trace;
+mod marker;
 mod network;
 mod orphan_sweep;
 mod process_trace;
