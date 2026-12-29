@@ -145,7 +145,7 @@ fn a_closed_udp_socket_ends_only_its_own_flows() {
     open(&mut table, others[4], 42, no_source, 7);
     open(&mut table, others[5], 42, no_source, 7);
 
-    // The last event of a flow can be timed just after the close, on another clock.
+    // The last datagram of a flow can be timed just after its socket's close.
     table.add_bytes(its_own[0], moment(2_050));
     let closed = ClosedUdpSocket {
         local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -160,7 +160,7 @@ fn a_closed_udp_socket_ends_only_its_own_flows() {
         ..closed
     };
     let ended: Vec<_> = table
-        .close_udp_sockets(&[closed, elsewhere], Duration::from_millis(50))
+        .close_udp_sockets(&[closed, elsewhere])
         .into_iter()
         .map(|record| record.key)
         .collect();

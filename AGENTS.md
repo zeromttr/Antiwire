@@ -156,4 +156,3 @@ not push nightly tags by hand, and do not bump the version on `main` to a nightl
 - The `feed-beta` and `feed-nightly` releases are update feeds that CI rewrites. Never delete
   or edit them, and never create one while immutable releases is on (see the top of
   `release.yml`).
-- The design is in `tasks/update-plan.md`, section 6.

@@ -16,9 +16,8 @@ Three Cargo workspaces, and they do not share settings:
 `firew-rs` and `netmet-rs` are nested but are **not** members of this workspace. They are
 reached by path dependency, and each has its own `Cargo.lock` and `target/`.
 
-**Run `cargo fmt` from inside the workspace you are editing.** `cargo fmt --all` from here
-reformats the edition-2021 crates in `firew-rs` to edition-2024 style, which their own
-`cargo fmt --check` then rejects. To format one file: `rustfmt --edition 2024 <path>`.
+**Run `cargo fmt` from inside the workspace you are editing.** To format one file:
+`rustfmt --edition 2024 <path>`, or `--edition 2021` in `firew-rs`.
 
 ```bash
 cargo test --workspace --all-features     # what CI runs
@@ -40,21 +39,21 @@ All under `crates/`. The name prefix `antiwire-` is dropped below.
 | `runtime` | `AntiwireRuntime`: starts and stops DNS redirection, firewall rules, flow collection and the schedulers. `context.rs` is the service graph, `host_revert.rs` reverts DNS and firewall state, `rule_retarget.rs` moves an application's rules to its updated executable. |
 | `ipc` | The gRPC server. `handlers/` has one file per API area, `proto_bridge/` converts between domain and wire types, `auth.rs` is the token, `ipc_tls.rs` the certificate, `endpoint.rs` where it listens, `stream.rs` the streaming RPCs. |
 | `proto` | `proto/antiwire.proto`, the one `AntiwireService`, and its generated types. The client loads the same file at runtime. |
-| `services` | What the handlers call; nothing here knows about gRPC. `rule_service/`, `hosts_blocklist/`, `geo_database/`, `network_mapping/`, `ai_decisions/`, `domain_lookup/`, `doh.rs` (the block on public DoH resolvers), `settings_service.rs` and `settings_feed.rs`, `sync_runner.rs` and `background.rs` (scheduled downloads), `assemble.rs` (wires them together). |
+| `services` | What the handlers call; nothing here knows about gRPC. `rule_service/` (its `doh.rs` is the block on public DoH resolvers), `hosts_blocklist/`, `geo_database/`, `network_mapping/`, `ai_decisions/`, `domain_lookup/`, `settings_service.rs`, `sync_runner.rs` and `background.rs` (scheduled downloads), `assemble.rs` (wires them together). |
 | `events` | Domain events and fan-out hubs. Producers publish here; `ipc` subscribes and converts. |
 
 ### DNS
 
 | Crate | What it holds |
 |---|---|
-| `dns` | The resolver stub. `udp_server.rs`, `tcp_server.rs` and `listener.rs` take queries, `query_engine/` answers them, `upstream/` forwards, `response_cache/` caches. Blocking: `policy_adapter.rs` (rules and blocklists), `block/` (responses and signals), `ai/` (the AI gate), `new_domain.rs` (young domains), `rebinding.rs`, `special_use.rs`, `provider_block.rs` (an upstream's own block). Attribution: `port_mapper.rs` and `bounded_worker.rs`. `interceptor.rs` starts and stops it, and `lifecycle.rs` does so when settings change; `network_watch.rs` handles network changes and resume. |
+| `dns` | The resolver stub. `udp_server.rs`, `tcp_server.rs` and `listener.rs` take queries, `query_engine/` answers them, `upstream/` forwards, `response_cache/` caches. Blocking: `policy_adapter.rs` (rules and blocklists), `block/` (responses and signals), `ai/` (the AI gate), `new_domain.rs` (young domains), `rebinding.rs`, `special_use.rs`, `provider_block.rs` (an upstream's own block). Attribution: `port_mapper.rs` asks `netmetrics` which process sent a query. `bounded_worker.rs` runs what can wait until after the reply. `interceptor.rs` starts and stops it, and `lifecycle.rs` does so when settings change; `network_watch.rs` handles network changes and resume. |
 | `dns-redirect` | **The only way to change the host's DNS settings.** Holds the per-OS calls privately under `os/` (`linux.rs`, `macos.rs`, `windows/` including `boot_heal.rs`, `redirect_journal.rs`). See [system DNS](#system-dns). |
 
 ### Traffic
 
 | Crate | What it holds |
 |---|---|
-| `flow` | netmetrics events to `connection_logs`. `bridge/` consumes the collector, `tracker/` owns flows (`attribution.rs`, `lifecycle.rs`, `persistence.rs`, `degradation.rs`), `process_resolver/` and `app_resolver.rs` name the process, `system_services/` attributes OS-originated requests, `correlator.rs` and `dns_block_recorder/` record blocked DNS queries, `domain_stats.rs` aggregates. |
+| `flow` | netmetrics events to `connection_logs`. `bridge/` consumes the collector, `tracker/` owns flows (`attribution.rs`, `lifecycle.rs`, `persistence.rs`, `degradation.rs`), `process_resolver/` and `app_resolver.rs` name the process, `processor/` names each connection's remote address, `system_services/` attributes OS-originated requests, `dns_block_recorder/` records blocked DNS queries, `history.rs` is the one writer of connections and DNS answers, `domain_stats.rs` counts how names were found. |
 | `capture` | On-demand packet capture through Npcap or libpcap: `session.rs`, `native.rs`, `app_filter.rs`. |
 | `netmap` | LAN device discovery: `scan.rs`, `state.rs`. |
 | `geo` | GeoIP (`geo.rs`, MaxMind databases on disk) and MAC vendor lookups (`oui.rs`). |
@@ -64,19 +63,19 @@ All under `crates/`. The name prefix `antiwire-` is dropped below.
 | Crate | What it holds |
 |---|---|
 | `policy` | Pure evaluation, no I/O. Rules: `rule.rs`, `rule_engine/` (`evaluate.rs`, `mutate.rs`, `dns_index.rs`, `boot_gate.rs`), `rule_index.rs`. Blocklists: `blocklist.rs`, `blocklist_line.rs`, `hosts.rs`, and `blocklist_catalog.rs` (the built-in list catalog). `app_identity.rs` decides which executable paths are the same application; `normalize.rs` normalizes rules, hostnames and networks. |
-| `enforce` | Turns `policy::EnforcementOp` into host firewall rules through `firew-rs`: `mapping.rs`, `country.rs`, `filter.rs`, `worker.rs`. |
+| `enforce` | Turns `policy::EnforcementOp` into host firewall rules through `firew-rs`: `mapping.rs`, `country.rs`, `filter.rs`, `firew.rs`, `worker.rs`. `packet_filter.rs` keeps pf running on macOS. |
 
 ### Storage, secrets and outbound requests
 
 | Crate | What it holds |
 |---|---|
-| `store` | The libSQL database. `migrations/` has the numbered SQL schema changes, `db.rs` is the connection, `models/` has the row types, one file per table group, `store/query/` has one file per table group (`connection_logs.rs`, `firewall.rs`, `dns.rs`, `dns_redirect.rs`, `settings.rs`, `alerts.rs`, `history.rs`, `retention.rs`, and others), `crypto.rs` encrypts sensitive settings. |
+| `store` | The libSQL database. `migrations/` has the numbered SQL schema changes, `db.rs` is the connection, `models/` has the row types, one file per table group, `settings_feed.rs` publishes the saved settings to every service, `remote_name.rs` decides which name a connection keeps, `store/query/` has one file per table group (`connection_logs.rs`, `firewall.rs`, `dns.rs`, `dns_redirect.rs`, `settings.rs`, `alerts.rs`, `history.rs`, `retention.rs`, and others), `crypto.rs` encrypts sensitive settings. |
 | `secrets` | The key store (`keystore.rs`), zeroized secret types, private files (`private_file.rs`, `acl.rs`), and the local group allowed to use the daemon (`group.rs`). |
 | `http` | **The only outbound HTTP client.** It refuses destinations on this machine or the local network, so every request goes through it. |
 | `downloader` | Blocklist and hosts downloads: size limits, gunzip, hash checks (`hosts/`). |
 | `lookup` | Domain registration records from IANA, RDAP and WHOIS, plus certificate transparency (`ct.rs`). |
 | `ai` | The TypeSafe AI client (`client.rs`) and domain classification on top of it. |
-| `update` | The self-updater. `trust.rs` (repository and signing key), `channel.rs`, `manifest.rs`, `service.rs` (checks and status), `apply.rs` (the swap, run by the helper), `package*.rs` (Linux packages), `service_control/` (systemd, launchd). Design: `tasks/update-plan.md`. |
+| `update` | The self-updater. `trust.rs` (repository and signing key), `channel.rs`, `manifest.rs`, `service/` (checks and status), `apply/` (the swap, run by the helper), `package*.rs` (Linux packages), `service_control/` (systemd, launchd). |
 
 ### Shared homes
 
@@ -106,7 +105,7 @@ own. [Operating system calls](#operating-system-calls) covers what the call itse
   `unwrap_unchecked`, `from_utf8_unchecked`, `unreachable_unchecked`, `transmute` or `static mut`.
 - Reuse the wrapper that exists before writing a native call again. Most native code is in
   `antiwire-daemon/src/daemon/windows/` (service, privileges, sessions), `antiwire-platform`
-  (`code_signing.rs`, `process_wait.rs`), `antiwire-secrets` (`acl.rs`, `group.rs`,
+  (`code_signing.rs`, `process_wait/`), `antiwire-secrets` (`acl.rs`, `group.rs`,
   `windows.rs`), `antiwire-dns-redirect` (`os/windows/native.rs`, `os/linux.rs`),
   `antiwire-flow/src/process_resolver/`, `antiwire-dns/src/udp_socket.rs` and
   `antiwire-capture/src/native.rs`. Firewall calls belong in `firew`, and flow telemetry in
@@ -264,13 +263,13 @@ output goes to a window you cannot read. Build unelevated, then run the built te
 `.cmd` script that writes to a file:
 
 ```powershell
-cargo test -p antiwire-flow --test live_byte_pipeline --no-run
+$exe = cargo test -p antiwire-flow --test live_byte_pipeline --no-run --message-format=json |
+  ConvertFrom-Json | Where-Object executable | Select-Object -Last 1 -ExpandProperty executable
 $out = "$env:TEMP\antiwire_test.txt"
 $cmd = "$env:TEMP\antiwire_test.cmd"
-$exe = (Get-ChildItem target\debug -Recurse -Filter live_byte_pipeline-*.exe | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
 Set-Content $cmd -Encoding ascii @"
 @echo off
-net session >nul 2>&1 && (echo ELEVATED=yes) > "$out" || (echo ELEVATED=no) > "$out"
+fltmc >nul 2>&1 && (echo ELEVATED=yes) > "$out" || (echo ELEVATED=no) > "$out"
 "$exe" --ignored --nocapture >> "$out" 2>&1
 "@
 sudo $cmd
@@ -282,6 +281,10 @@ sudo $cmd
 - **`sudo` returns when the prompt is accepted, not when the test finishes.** Wait until `$out`
   contains `test result`, then check that its first line is `ELEVATED=yes`. No file means the
   prompt was declined or never shown.
+- **Take the test binary's path from Cargo, as above.** Newer versions no longer put it in
+  `target\debug\deps`.
+- **Check elevation with `fltmc`, not `net session`,** which also fails for an administrator when
+  the Server service is disabled.
 - `logman query -ets`, `SetPerTcpConnectionEStats`, and anything touching WFP or adapter DNS
   settings need elevation too.
 
@@ -290,14 +293,15 @@ sudo $cmd
 | Test | Needs |
 |---|---|
 | `antiwire-flow/tests/live_byte_pipeline.rs` | Kernel ETW; proves bytes reach the store |
+| `antiwire-flow` `dns_block_recorder` live test | Administrator; starts a collector with its own ETW session |
 | `antiwire-capture/tests/live_capture.rs` | Npcap or libpcap with capture permission; the application-capture case also needs a loopback capture interface |
-| `antiwire-enforce/tests/live_firewall.rs` | Administrator and native firewall access |
-| `antiwire-enforce/tests/stale_test_rules.rs` | Administrator; **deletes** the inbound "Query User" rules Windows creates for each rebuilt test binary under cargo's `build` or `deps` directory |
+| `antiwire-enforce/tests/live_firewall.rs`, `antiwire-enforce` `firew` live tests | Administrator or root; they use rule prefixes of their own, so an installed daemon keeps its rules |
+| `antiwire-enforce/tests/stale_test_rules.rs` | Administrator; **deletes** the inbound "Query User" rules Windows creates for each rebuilt test binary of any Cargo project |
 | `antiwire-dns-redirect/tests/windows_dns_redirect.rs` | Elevated shell; **modifies adapter DNS settings** |
 | `antiwire-dns-redirect/tests/live_redirect.rs` | Elevated shell or root; **points the host's DNS at 127.0.0.1** for a few seconds, then restores it. With an installed daemon redirecting DNS, the adapters already point at loopback, so the round trip proves less |
 
-The `netmetrics` and `firew` tests are listed in their own guides. Running an elevated
-`netmetrics` collector test stops the ETW session a running daemon is using; see
+The `netmetrics` and `firew` tests are listed in their own guides. An elevated `netmetrics`
+collector test leaves the ETW session of a running daemon alone; see
 [ETW sessions](packages/netmet-rs/AGENTS.md#etw-sessions-outlive-their-process).
 
 ### Native or Docker: pick by host

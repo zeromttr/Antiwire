@@ -68,9 +68,7 @@ pub use flow::{ClosedUdpSocket, FlowTable, UpsertOutcome};
 #[doc(hidden)]
 pub use ip_packet::{IpTransport, locate_transport};
 #[doc(hidden)]
-pub use process::{
-    PROCESS_CLOCK_SKEW, ProcessTable, StartKeyMatch, WINDOWS_SYSTEM_PID, start_keys_agree,
-};
+pub use process::{PROCESS_CLOCK_SKEW, ProcessTable, WINDOWS_SYSTEM_PID, start_keys_agree};
 pub use socket::{EndpointOwner, LocalEndpoint, Ownership, SocketCount, SocketOwnerSnapshot};
 #[doc(hidden)]
 pub use socket::{unspecified_address, wildcards_covering};

@@ -1,6 +1,6 @@
 use super::*;
 use crate::filetime::{TICKS_PER_MS, system_filetime_at};
-use netmetrics_sys::BackendErrorKind;
+use crate::windows::tests::FakeSession;
 use std::collections::HashMap;
 
 /// An event's fields, as AT0 found them on build 26300 (`at0-20261207/inventory-A.txt`).
@@ -440,67 +440,44 @@ fn an_accept_gives_up_by_its_deadline() {
 #[test]
 fn the_self_test_never_blocks_its_poll() {
     let wait = Duration::from_millis(300);
-    let mut test = SelfTest::new(Arc::new(SelfTestWatch::new(PID)), wait);
-    assert_eq!(
-        test.poll(false),
-        None,
-        "nothing starts before the session runs"
-    );
-    assert!(matches!(test.run, SelfTestRun::Waiting));
-    let polled = Instant::now();
-    assert_eq!(test.poll(true), None);
-    assert!(polled.elapsed() < wait, "{:?}", polled.elapsed());
+    let started = Instant::now();
+    let mut test = SelfTest::start(Arc::new(SelfTestWatch::new(PID)), wait);
+    assert_eq!(test.poll(), None);
+    assert!(started.elapsed() < wait, "{:?}", started.elapsed());
     let verdict = loop {
-        if let Some(verdict) = test.poll(true) {
+        if let Some(verdict) = test.poll() {
             break verdict;
         }
         std::thread::sleep(Duration::from_millis(10));
     };
     let failed = verdict.unwrap_err();
     assert!(failed.contains("were missing"), "{failed}");
-    assert_eq!(test.poll(true), None, "a verdict is given once");
+    assert_eq!(test.poll(), None, "a verdict is given once");
 }
 
-fn unverified_feed() -> OwnerFeed {
-    OwnerFeed::new(Arc::default(), Arc::default())
-}
-
-/// What the callback of a source for process `pid` shows owners to, its feed unverified.
-fn readers(pid: u32) -> Readers {
-    Readers {
-        watch: Arc::new(SelfTestWatch::new(pid)),
-        feed: Arc::new(unverified_feed()),
-    }
-}
-
-/// The feed records the owner of a TCP connection, keyed on IP and port as kernel ETW keys
-/// it, and gives the collector its start key, only while verified; a UDP bind names no
-/// connection, and is told to the collector by its local endpoint.
+/// The feed records the owner of a TCP connection while verified, keyed on IP and port as
+/// kernel ETW keys it. An accept, which TCPIP logs after the kernel, also gives the collector
+/// its start key; a connect, which it logs before, needs not.
 #[test]
 fn the_feed_records_connection_owners_only_while_verified() {
     let _turn = publishing_turn();
     let (sink, receiver) = EventSink::channel(16);
-    let feed = unverified_feed();
+    let feed = OwnerFeed::default();
     let mapped: SocketAddr = "[::ffff:192.0.2.1]:50000".parse().unwrap();
     let scoped: SocketAddr = "[fe80::1%7]:50001".parse().unwrap();
-    let connected = |local, remote| owner(SocketAction::Connected { local, remote }, PID, SEQUENCE);
-    let v4 = connected(mapped, remote());
+    let connected = SocketAction::Connected {
+        local: mapped,
+        remote: remote(),
+    };
+    let accepted = SocketAction::Accepted {
+        local: scoped,
+        remote: "[fe80::2%7]:443".parse().unwrap(),
+    };
     let logged = ago(1_000);
-    feed.feed(&v4, logged, &sink);
-    assert_eq!(receiver.try_iter().count(), 0);
-
-    feed.owners.start_reading();
-    feed.feed(&v4, logged, &sink);
-    feed.feed(
-        &connected(scoped, "[fe80::2%7]:443".parse().unwrap()),
-        logged,
-        &sink,
-    );
-    feed.feed(
-        &owner(SocketAction::UdpBound { local: local() }, PID, SEQUENCE),
-        logged,
-        &sink,
-    );
+    let told = |action| {
+        feed.feed(&owner(action, PID, SEQUENCE), logged, &sink);
+        receiver.try_iter().collect::<Vec<_>>()
+    };
     let v4_key = FlowKey {
         protocol: Protocol::Tcp,
         local_addr: "192.0.2.1".parse().unwrap(),
@@ -517,74 +494,28 @@ fn the_feed_records_connection_owners_only_while_verified() {
         remote_port: 443,
         sharer: 0,
     };
-    let keyed = |key| BackendEvent::OwnerKeyed {
-        key,
-        pid: PID,
-        start_key: SEQUENCE,
-        at: logged.at,
+    let recorded = |key: &FlowKey| {
+        let mut owners = feed.flow_owners.lock().unwrap();
+        owners
+            .find(key, Instant::now())
+            .map(|owner| (owner.pid, owner.start_key, owner.logged_at))
     };
-    let bound = BackendEvent::UdpBound {
-        local_addr: local().ip(),
-        local_port: local().port(),
-        pid: PID,
-        start_key: SEQUENCE,
-        at: logged.at,
-    };
-    assert_eq!(
-        receiver.try_iter().collect::<Vec<_>>(),
-        [keyed(v4_key), keyed(v6_key), bound]
-    );
-    let mut owners = feed.flow_owners.lock().unwrap();
-    for key in [v4_key, v6_key] {
-        let recorded = owners.find(&key, Instant::now()).expect("recorded");
-        assert_eq!(
-            (recorded.pid, recorded.start_key, recorded.logged_at),
-            (PID, SEQUENCE, logged.at)
-        );
-    }
-}
+    assert_eq!(told(accepted), []);
+    assert_eq!(recorded(&v6_key), None, "not read yet");
 
-/// A connection's record logged before another process's for the same addresses, which
-/// arrives after it from another CPU, is dropped by the cache and keys no flow.
-#[test]
-fn a_record_the_cache_drops_keys_no_flow() {
-    let _turn = publishing_turn();
-    let (sink, receiver) = EventSink::channel(16);
-    let feed = unverified_feed();
     feed.owners.start_reading();
-    let connected = |pid, start_key| {
-        let local = "192.0.2.1:50000".parse().unwrap();
-        owner(
-            SocketAction::Connected {
-                local,
-                remote: remote(),
-            },
-            pid,
-            start_key,
-        )
-    };
-    feed.feed(&connected(PID, SEQUENCE + 1), ago(1_000), &sink);
-    feed.feed(&connected(PID, SEQUENCE), ago(2_000), &sink);
-    let keys: Vec<u64> = receiver
-        .try_iter()
-        .filter_map(|event| match event {
-            BackendEvent::OwnerKeyed { start_key, .. } => Some(start_key),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(keys, [SEQUENCE + 1]);
-}
-
-/// A side session that runs until dropped.
-struct Running;
-
-impl SideSession for Running {
-    fn processing_result(&self) -> Option<Result<(), String>> {
-        None
-    }
-
-    fn report_losses(&mut self, _sink: &EventSink) -> bool {
-        false
+    assert_eq!(told(connected), []);
+    assert_eq!(
+        told(accepted),
+        [BackendEvent::OwnerKeyed {
+            key: v6_key,
+            pid: PID,
+            start_key: SEQUENCE,
+            at: logged.at,
+        }]
+    );
+    for key in [v4_key, v6_key] {
+        assert_eq!(recorded(&key), Some((PID, SEQUENCE, logged.at)));
     }
 }
 
@@ -601,51 +532,41 @@ fn unavailable_details(receiver: &std::sync::mpsc::Receiver<BackendEvent>) -> Ve
         .collect()
 }
 
-/// A TCPIP session that cannot start is reported under its own backend, as the ETW
-/// failure it is, and is tried again on the self-test's schedule: a minute later, then
-/// two, never every few seconds.
+/// A provider ETW refuses is reported under its own backend, as the ETW failure it is, and is
+/// tried again on the self-test's schedule: a minute later, then two, never every few seconds.
 #[test]
-fn a_tcpip_session_that_cannot_start_is_reported_and_retried_slowly() {
+fn a_refused_provider_is_reported_and_retried_slowly() {
     let (sink, receiver) = EventSink::channel(16);
+    let session = FakeSession::refusing();
     let start = Instant::now();
-    let refused = || {
-        Err::<Running, _>(BackendError::new(
-            BackendErrorKind::SessionLost,
-            "TCPIP ETW",
-            "the provider has eight sessions",
-        ))
-    };
-    let lost = DegradeReason::SessionLost {
+    let lost = BackendEvent::Degraded(DegradeReason::SessionLost {
         backend: "windows-tcpip".to_owned(),
-        detail: "the provider has eight sessions".to_owned(),
-    };
-    let mut source = TcpipSource::start(readers(PID), Duration::ZERO, &sink, start, refused);
-    let reported: Vec<_> = receiver.try_iter().collect();
-    assert_eq!(reported, [BackendEvent::Degraded(lost.clone())]);
+        detail: "no slot".to_owned(),
+    });
+    let reported = || receiver.try_iter().collect::<Vec<_>>();
+    let mut source = TcpipSource::start(Readers::new(PID), Duration::ZERO, &session, &sink, start);
+    assert_eq!(reported(), std::slice::from_ref(&lost));
 
     let minute = Duration::from_secs(60);
     let mut at = start;
     for wait in [minute, minute * 2] {
+        let asked = session.asked.get();
         for early in [
             Duration::ZERO,
             Duration::from_secs(5),
             wait.saturating_sub(Duration::from_millis(1)),
         ] {
-            source.poll_with(&sink, at + early, || panic!("a retry came early"));
+            source.poll(&session, &sink, at + early);
         }
+        assert_eq!(session.asked.get(), asked, "a retry came early");
         at += wait;
-        source.poll_with(&sink, at, refused);
-        let reported: Vec<_> = receiver.try_iter().collect();
-        assert_eq!(reported, [BackendEvent::Degraded(lost.clone())]);
+        source.poll(&session, &sink, at);
+        assert_eq!(reported(), std::slice::from_ref(&lost));
     }
-    source.poll_with(&sink, at, || panic!("the failure is noted first"));
-    source.poll_with(&sink, at + minute * 4, || Ok(Running));
-    assert!(
-        source
-            .trace
-            .as_ref()
-            .is_some_and(|trace| trace.trace.is_some())
-    );
+    session.refuses.set(false);
+    source.poll(&session, &sink, at + minute * 4);
+    assert!(source.self_test.is_some());
+    assert_eq!(*session.enabled.borrow(), [TCPIP.guid(), MARKERS.guid()]);
 }
 
 /// Dropping a self-test that is waiting for its sockets cancels it, and waits for its
@@ -654,11 +575,10 @@ fn a_tcpip_session_that_cannot_start_is_reported_and_retried_slowly() {
 #[test]
 fn a_dropped_self_test_stops_its_thread() {
     let watch = Arc::new(SelfTestWatch::new(PID));
-    let mut test = SelfTest::new(Arc::clone(&watch), Duration::from_secs(60));
-    assert_eq!(test.poll(true), None);
+    let mut test = SelfTest::start(Arc::clone(&watch), Duration::from_secs(60));
     let deadline = Instant::now() + Duration::from_secs(10);
     while !watch.armed.load(Ordering::Acquire) {
-        if let Some(verdict) = test.poll(true) {
+        if let Some(verdict) = test.poll() {
             panic!("the self-test ended before it waited: {verdict:?}");
         }
         assert!(Instant::now() < deadline, "the self-test never waited");
@@ -677,169 +597,73 @@ fn a_dropped_self_test_stops_its_thread() {
     );
 }
 
-/// After a failed self-test the session is stopped and the source reported unavailable;
-/// both are tried again a minute later, then after longer waits.
+/// After a failed self-test the provider is disabled and reported unavailable; it is enabled
+/// and tested again a minute later, then after longer waits.
 #[test]
-fn a_failed_self_test_stops_the_session_until_a_retry() {
+fn a_failed_self_test_disables_the_provider_until_a_retry() {
     let (sink, receiver) = EventSink::channel(16);
+    let session = FakeSession::default();
     let start = Instant::now();
-    let mut source = TcpipSource::start(
-        readers(PID),
-        Duration::from_millis(50),
-        &sink,
-        start,
-        || Ok(Running),
-    );
-    let fail = |source: &mut TcpipSource<Running>, at: Instant| {
-        while source.trace.is_some() {
-            source.poll_with(&sink, at, || panic!("a running session is not restarted"));
+    let wait_for_sockets = Duration::from_millis(50);
+    let mut source =
+        TcpipSource::start(Readers::new(PID), wait_for_sockets, &session, &sink, start);
+    let fail = |source: &mut TcpipSource, at: Instant| {
+        assert_eq!(*session.enabled.borrow(), [TCPIP.guid(), MARKERS.guid()]);
+        while source.self_test.is_some() {
+            source.poll(&session, &sink, at);
             std::thread::sleep(Duration::from_millis(10));
         }
         let reported = unavailable_details(&receiver);
         assert_eq!(reported.len(), 1, "{reported:?}");
-        assert!(reported[0].contains("stopped"), "{}", reported[0]);
+        assert!(reported[0].contains("disabled"), "{}", reported[0]);
         assert!(!source.readers.feed.owners.verified());
+        assert_eq!(*session.enabled.borrow(), []);
     };
     fail(&mut source, start);
 
     let minute = Duration::from_secs(60);
     let mut at = start;
     for wait in [minute, minute * 2] {
-        source.poll_with(
-            &sink,
-            at + wait.saturating_sub(Duration::from_millis(1)),
-            || panic!("a retry came early"),
-        );
-        assert!(source.trace.is_none());
+        let early = at + wait.saturating_sub(Duration::from_millis(1));
+        source.poll(&session, &sink, early);
+        assert!(source.self_test.is_none(), "a retry came early");
         at += wait;
-        source.poll_with(&sink, at, || Ok(Running));
-        assert!(
-            source.trace.is_some(),
-            "started again, with a new self-test"
-        );
+        source.poll(&session, &sink, at);
         fail(&mut source, at);
     }
-}
-
-/// The collector is told start keys are given once the source reads TCPIP's owners, and
-/// that they are not once it stops, each change once.
-#[test]
-fn the_collector_is_told_when_start_keys_are_given() {
-    let _turn = publishing_turn();
-    let (sink, receiver) = EventSink::channel(16);
-    let start = Instant::now();
-    let mut source =
-        TcpipSource::start(readers(PID), Duration::from_secs(60), &sink, start, || {
-            Ok(Running)
-        });
-    let told = || {
-        receiver
-            .try_iter()
-            .filter_map(|event| match event {
-                BackendEvent::StartKeys { since } => Some(since),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let poll = |source: &mut TcpipSource<Running>| {
-        source.poll_with(&sink, start, || {
-            panic!("a running session is not restarted")
-        });
-    };
-    poll(&mut source);
-    assert_eq!(told(), [None; 0], "not read before the self-test passes");
-
-    // As the self-test's pass does.
-    source.start_reading();
-    poll(&mut source);
-    poll(&mut source);
-    assert_eq!(told(), [source.reading_since]);
-    assert!(source.reading_since.is_some());
-
-    source.stop_until_retry(start);
-    poll(&mut source);
-    poll(&mut source);
-    assert_eq!(told(), [None]);
-}
-
-/// A word about start keys the full queue dropped is sent again at the next poll, so the
-/// collector never keeps waiting for keys TCPIP no longer gives, or stops waiting for ones
-/// it gives.
-#[test]
-fn a_dropped_word_about_start_keys_is_sent_again() {
-    let _turn = publishing_turn();
-    let (sink, receiver) = EventSink::channel(1);
-    let start = Instant::now();
-    let mut source =
-        TcpipSource::start(readers(PID), Duration::from_secs(60), &sink, start, || {
-            Ok(Running)
-        });
-    let filler = || BackendEvent::ProcessEventsReached {
-        at: start,
-        lost_since: None,
-    };
-    let told = || {
-        receiver
-            .try_iter()
-            .filter_map(|event| match event {
-                BackendEvent::StartKeys { since } => Some(since),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let poll = |source: &mut TcpipSource<Running>| {
-        source.poll_with(&sink, start, || {
-            panic!("a running session is not restarted")
-        });
-    };
-    while sink.emit(filler()) {}
-    source.start_reading();
-    poll(&mut source);
-    assert_eq!(told(), [None; 0], "the full queue dropped it");
-    poll(&mut source);
-    assert_eq!(told(), [source.reading_since]);
-    assert!(source.reading_since.is_some());
-
-    while sink.emit(filler()) {}
-    source.stop_until_retry(start);
-    poll(&mut source);
-    assert_eq!(told(), [None; 0], "the full queue dropped it");
-    poll(&mut source);
-    assert_eq!(told(), [None]);
 }
 
 /// On this system, TCPIP names the self-test's sockets in time, at the production flush
 /// cadence.
 #[test]
-#[ignore = "requires Administrator; starts its own TCPIP ETW session"]
+#[ignore = "requires Administrator; starts its own ETW session"]
 fn the_self_test_passes_on_this_system() {
-    use crate::session_names::{SessionNames, SessionOwnerId};
+    use crate::windows::kernel_trace::SessionOwners;
 
-    let names = SessionNames::for_run(SessionOwnerId::current().expect("this process"));
-    let (sink, receiver) = EventSink::channel(16_384);
+    let owners = SessionOwners::new();
+    let (sink, receiver) = EventSink::channel(65_536);
+    let session = crate::windows::tests::live_session(&sink, &owners, &[]);
     let started = Instant::now();
-    let mut source = TcpipSource::for_this_system(names.tcpip(), &sink, started, unverified_feed())
+    let mut source = TcpipSource::for_this_system(owners.tcpip.clone(), &session, &sink, started)
         .expect("build 26100 or later");
-    let verdict = loop {
+    while !owners.tcpip.feed.owners.verified() {
         assert!(
-            source.trace.is_some() && started.elapsed() < Duration::from_secs(30),
+            source.self_test.is_some() && started.elapsed() < Duration::from_secs(30),
             "{:?}",
             receiver.try_iter().collect::<Vec<_>>()
         );
-        if matches!(source.self_test.run, SelfTestRun::Done) {
-            break started.elapsed();
-        }
-        source.poll(names.tcpip(), &sink, Instant::now());
-        std::thread::sleep(Duration::from_millis(250));
-    };
-    assert!(source.readers.feed.owners.verified());
+        std::thread::sleep(Duration::from_millis(5));
+        source.poll(&session, &sink, Instant::now());
+    }
+    let passed = started.elapsed();
     drop(source);
+    session.stop().expect("stop own session");
     let failures: Vec<_> = receiver
         .try_iter()
         .filter(|event| matches!(event, BackendEvent::Degraded(_)))
         .collect();
     assert!(failures.is_empty(), "{failures:?}");
-    println!("the self-test passed within {verdict:?}");
+    println!("the self-test passed within {passed:?}");
 }
 
 /// TCPIP's UDP binds name each socket's process, PID and start key, for the times its
@@ -849,7 +673,7 @@ fn the_self_test_passes_on_this_system() {
 #[test]
 fn udp_binds_name_their_sockets_until_closed_by_endpoint() {
     let _turn = publishing_turn();
-    let feed = unverified_feed();
+    let feed = OwnerFeed::default();
     let owners = &feed.owners;
     let bound: SocketAddr = "192.0.2.1:55010".parse().unwrap();
     let local = endpoint_of(bound);
@@ -891,14 +715,13 @@ fn udp_binds_name_their_sockets_until_closed_by_endpoint() {
 /// The kernel can give a closed socket's endpoint object to the next socket bound on its
 /// address, so one `Endpoint` names two sockets in turn: a bind after a close is a new
 /// socket, a close delivered after the next bind ends only the socket bound before it,
-/// and a close delivered before its own bind ends that bind once it comes. Each bind is
-/// told to the collector.
+/// and a close delivered before its own bind ends that bind once it comes.
 #[test]
 fn a_reused_endpoint_object_names_each_socket_in_turn() {
     let _turn = publishing_turn();
-    let feed = unverified_feed();
+    let feed = OwnerFeed::default();
     let owners = &feed.owners;
-    let (sink, receiver) = EventSink::channel(16);
+    let (sink, _receiver) = EventSink::channel(16);
     let at = |bound: SocketAddr, ms| owners.udp_owner_at(endpoint_of(bound), ago(ms).at);
     let bind = |bound: SocketAddr, pid, start_key, ms| {
         let owner = SocketOwner {
@@ -945,21 +768,6 @@ fn a_reused_endpoint_object_names_each_socket_in_turn() {
         at("192.0.2.1:55015".parse().unwrap(), 1_000),
         Some((PID, SEQUENCE))
     );
-
-    let told: Vec<_> = receiver
-        .try_iter()
-        .filter_map(|event| match event {
-            BackendEvent::UdpBound {
-                local_port,
-                pid,
-                start_key,
-                ..
-            } => Some((local_port, pid, start_key)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(told.len(), 7, "{told:?}");
-    assert_eq!(told[0], (55_011, PID, SEQUENCE));
 }
 
 /// The close of the last UDP socket a process had on an endpoint is told to the collector,
@@ -967,7 +775,7 @@ fn a_reused_endpoint_object_names_each_socket_in_turn() {
 #[test]
 fn a_closed_udp_socket_is_told_with_its_process() {
     let _turn = publishing_turn();
-    let feed = unverified_feed();
+    let feed = OwnerFeed::default();
     let (sink, receiver) = EventSink::channel(16);
     let bound: SocketAddr = "192.0.2.1:55025".parse().unwrap();
     let closed_at = ago(1_000);
@@ -1006,7 +814,7 @@ fn a_closed_udp_socket_is_told_with_its_process() {
 fn a_short_lived_socket_keeps_its_owner_however_the_system_clock_was_set() {
     const HOUR: i64 = 60 * 60 * 1_000;
     let _turn = publishing_turn();
-    let feed = unverified_feed();
+    let feed = OwnerFeed::default();
     let owners = &feed.owners;
     let (sink, receiver) = EventSink::channel(64);
     owners.start_reading();
@@ -1028,17 +836,12 @@ fn a_short_lived_socket_keeps_its_owner_however_the_system_clock_was_set() {
             [None, Some((PID, SEQUENCE)), None],
             "set by {set_by_ms} ms"
         );
-        let placed = |told: Instant, ms| {
-            let error = netmetrics_core::time_between(told, ago(ms).at);
-            assert!(error < Duration::from_millis(500), "set by {set_by_ms} ms");
+        let told: Vec<_> = receiver.try_iter().collect();
+        let [BackendEvent::UdpClosed(closed)] = told.as_slice() else {
+            panic!("set by {set_by_ms} ms: {told:?}");
         };
-        for event in receiver.try_iter() {
-            match event {
-                BackendEvent::UdpBound { at, .. } => placed(at, 1_020),
-                BackendEvent::UdpClosed(closed) => placed(closed.closed_at, 1_000),
-                _ => {}
-            }
-        }
+        let error = netmetrics_core::time_between(closed.closed_at, ago(1_000).at);
+        assert!(error < Duration::from_millis(500), "set by {set_by_ms} ms");
     }
     owners.stop_reading();
 }
@@ -1065,43 +868,6 @@ fn endpoint_of(local: SocketAddr) -> LocalEndpoint {
     }
 }
 
-/// A datagram whose socket has no recorded bind asks for a flush of TCPIP, which delivers
-/// a bind it has logged, once for its port: more on that port ask for none until a bind
-/// on the port is recorded, so a socket bound before TCPIP was read does not keep TCPIP
-/// flushed.
-#[test]
-fn a_missed_bind_asks_for_one_flush_for_its_port_until_a_bind() {
-    let _turn = publishing_turn();
-    let counters: &'static AttributionCounters = Box::leak(Box::default());
-    let owners = TcpipOwners {
-        counters,
-        ..TcpipOwners::default()
-    };
-    let feed = OwnerFeed::new(Arc::new(owners), Arc::default());
-    let owners = &feed.owners;
-    let (sink, _receiver) = EventSink::channel(16);
-    let flushes = || counters.snapshot().udp_bind_flushes;
-    let first: SocketAddr = "192.0.2.1:55020".parse().unwrap();
-    let second: SocketAddr = "192.0.2.1:55021".parse().unwrap();
-    owners.start_reading();
-
-    for _ in 0..3 {
-        assert_eq!(owners.udp_owner_at(endpoint_of(first), ago(10).at), None);
-    }
-    assert_eq!(flushes(), 1, "one port");
-    assert_eq!(owners.udp_owner_at(endpoint_of(second), ago(10).at), None);
-    assert_eq!(flushes(), 2, "another port");
-
-    bind_udp(&feed, first, 5, &sink);
-    assert_eq!(
-        owners.udp_owner_at(endpoint_of(first), ago(1).at),
-        Some((PID, SEQUENCE))
-    );
-    assert_eq!(flushes(), 2, "a hit");
-    assert_eq!(owners.udp_owner_at(endpoint_of(first), ago(10).at), None);
-    assert_eq!(flushes(), 3, "a miss after the port's bind");
-}
-
 /// The closes of UDP sockets with no address are counted while TCPIP is read, a bound
 /// socket's apart.
 #[test]
@@ -1123,46 +889,6 @@ fn closes_of_unbound_udp_sockets_are_counted_while_read() {
         (counted.udp_closes_unbound, counted.udp_bound_closes_unbound),
         (2, 1)
     );
-}
-
-/// A side session that reports a loss each time it is asked.
-struct Losing;
-
-impl SideSession for Losing {
-    fn processing_result(&self) -> Option<Result<(), String>> {
-        None
-    }
-
-    fn report_losses(&mut self, _sink: &EventSink) -> bool {
-        true
-    }
-}
-
-/// A session that lost events may have lost UDP closes, so the UDP owners recorded until
-/// then are forgotten; one that lost none keeps them.
-#[test]
-fn a_session_that_lost_events_forgets_its_udp_owners() {
-    fn kept<T: SideSession>(start: impl FnOnce() -> Result<T, BackendError>) -> bool {
-        let (sink, _receiver) = EventSink::channel(16);
-        let mut source = TcpipSource::start(
-            readers(PID),
-            Duration::from_secs(60),
-            &sink,
-            Instant::now(),
-            start,
-        );
-        let feed = Arc::clone(&source.readers.feed);
-        let bound: SocketAddr = "192.0.2.1:55022".parse().unwrap();
-        feed.owners.start_reading();
-        bind_udp(&feed, bound, 5, &sink);
-        source.report_losses(&sink);
-        feed.owners
-            .udp_owner_at(endpoint_of(bound), ago(1).at)
-            .is_some()
-    }
-    let _turn = publishing_turn();
-    assert!(kept(|| Ok(Running)));
-    assert!(!kept(|| Ok(Losing)));
 }
 
 /// Reading TCPIP publishes its owners for endpoint owner lookups, which the tests that
@@ -1191,12 +917,12 @@ fn endpoint_lookups_follow_the_verified_session() {
 
     let _turn = publishing_turn();
     let (sink, _receiver) = EventSink::channel(16);
-    let mut source = TcpipSource::start(
-        readers(PID),
+    let source = TcpipSource::start(
+        Readers::new(PID),
         Duration::from_secs(60),
+        &FakeSession::default(),
         &sink,
         Instant::now(),
-        || Ok(Losing),
     );
     let feed = Arc::clone(&source.readers.feed);
     let bound: SocketAddr = "192.0.2.1:55030".parse().unwrap();
@@ -1248,7 +974,7 @@ fn endpoint_lookups_follow_the_verified_session() {
     );
 
     assert_eq!(tcp(bound, 100), EndpointOwner::Resolved(PID + 2));
-    source.report_losses(&sink);
+    feed.owners.reset_endpoints();
     assert_eq!(tcp(bound, 100), EndpointOwner::Behind);
     assert!(available(), "a loss forgets, and reading goes on");
     assert_eq!(looked_up(bound, 10, wait), EndpointOwner::Behind);
@@ -1273,7 +999,7 @@ fn endpoint_lookups_follow_the_verified_session() {
 #[test]
 fn a_waiting_lookup_is_answered_by_a_bind_delivered_meanwhile() {
     let _turn = publishing_turn();
-    let feed = Arc::new(unverified_feed());
+    let feed = Arc::new(OwnerFeed::default());
     let (sink, _receiver) = EventSink::channel(16);
     let bound: SocketAddr = "192.0.2.1:55031".parse().unwrap();
     feed.owners.start_reading();

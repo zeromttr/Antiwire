@@ -12,15 +12,14 @@ use crate::domain_stats::LookupOutcome;
 use crate::sanitize;
 
 /// How long after the tracker heard of a connection a hint recorded before it
-/// opened can still arrive. A hint is stamped when its answer was given. A
-/// DNS-Client event then waits for its session's flush timer, which is a
-/// second, and a stub answer for the owner of its client's socket to be found.
+/// opened can still arrive. A hint is stamped when its answer was given. A stub
+/// answer then waits for the owner of its client's socket to be found, for
+/// 1,250 ms at most, on Windows. Windows' DNS-Client events do not wait: netmet
+/// delivers them in order with the connections they lead to.
 ///
-/// In a 15-minute capture the slowest of 425 DNS-Client hints took 1,058 ms,
-/// one in five waited out the whole timer, and no stub hint took over 3 ms.
-/// That was one capture of a lightly loaded machine, so this is over three
-/// times the slowest. Too short a wait lets a late hint find the name already
-/// final; too long only keeps a name correctable a little longer.
+/// This is over twice the longest wait, for a machine under load. Too short a
+/// wait lets a late hint find the name already final; too long only keeps a
+/// name correctable a little longer.
 pub(super) const HINTS_ARRIVE_WITHIN: Duration = Duration::from_millis(3_500);
 
 /// A connection's name as one lookup judged it.

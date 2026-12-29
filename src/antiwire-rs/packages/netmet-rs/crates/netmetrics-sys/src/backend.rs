@@ -6,7 +6,7 @@ use netmetrics_core::{
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::net::IpAddr;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Most flows the collector keeps at once. A backend sizes its own per-flow state to it.
 pub const MAX_FLOWS: usize = 65_536;
@@ -47,8 +47,8 @@ pub enum BackendEvent {
         timestamp: Timestamp,
     },
     /// The start key ([`ProcessIdentity::start_key`]) of the process that opened a flow,
-    /// learned apart from the flow's own events (Windows TCPIP), which may come first.
-    /// Enrichment only: it never creates a flow.
+    /// learned apart from the flow's own events and after them (Windows TCPIP, of an
+    /// accepted connection). Enrichment only: it never creates a flow.
     OwnerKeyed {
         /// Flow key.
         key: FlowKey,
@@ -58,36 +58,6 @@ pub enum BackendEvent {
         start_key: u64,
         /// When the source logged the flow's open.
         at: Instant,
-    },
-    /// The process that bound a UDP socket to a local endpoint, with its start key, learned
-    /// apart from the socket's own events (Windows TCPIP), which usually come first. A
-    /// flow's first datagrams then carry no key: this gives it to the held UDP flows that
-    /// process opened on the endpoint since the bind, as [`Self::OwnerKeyed`] does for one
-    /// flow, and gives the process too to the flows opened there about when it was bound that
-    /// no event named one for. Enrichment only: it never creates a flow.
-    UdpBound {
-        /// Local address; unspecified covers every address that wildcard receives for.
-        local_addr: IpAddr,
-        /// Local port.
-        local_port: u16,
-        /// The PID of the process that bound it.
-        pid: u32,
-        /// That process's start key.
-        start_key: u64,
-        /// When the source logged the bind.
-        at: Instant,
-    },
-    /// From when the source that gives flows their start keys ([`Self::OwnerKeyed`], and the
-    /// keys on [`Self::Opened`] and [`Self::Bytes`]) gives them: Windows TCPIP, while its
-    /// self-test has passed. While it does, a TCP flow without a key that opened since then,
-    /// of a PID the process table holds processes with keys of, waits for its key, or for the
-    /// hold's limit, rather than for the process events' progress; so does such a flow whose
-    /// events named no process. None is expected until one says so.
-    StartKeys {
-        /// From when each socket opened is given its key, or `None` while none is. What the
-        /// source named before then was not kept, so an earlier flow has none to wait for,
-        /// though it may reach the collector after this.
-        since: Option<Instant>,
     },
     /// Owner, and socket identity when it is known, learned for a flow that some other
     /// source reports the lifecycle of.
@@ -146,10 +116,10 @@ pub enum BackendEvent {
         cookie: Option<SocketCookie>,
     },
     /// A UDP socket closed, the last its process had bound to that endpoint, as the source
-    /// that names the sockets' processes says (Windows TCPIP). It is delivered apart from the
-    /// socket's datagrams, some of which may come after it, so the collector closes the
-    /// flows it had ([`FlowTable::close_udp_sockets`](netmetrics_core::FlowTable::close_udp_sockets))
-    /// a while later.
+    /// that names the sockets' processes says (Windows TCPIP). A datagram the
+    /// socket was being given can still follow, so the collector closes the flows it had a
+    /// little later
+    /// ([`FlowTable::close_udp_sockets`](netmetrics_core::FlowTable::close_udp_sockets)).
     UdpClosed(ClosedUdpSocket),
     /// Incremental byte delta.
     Bytes {
@@ -191,22 +161,6 @@ pub enum BackendEvent {
         /// Identity from the stop event when start/rundown was missed.
         identity: Option<ProcessIdentity>,
     },
-    /// The source of a backend's process events has delivered what it logged up to
-    /// `at`, as far as it can tell: it sends this after each of its own events, and, when it
-    /// is asked to flush, after a marker of its own, so that it answers though no process
-    /// started or stopped.
-    /// Only a backend whose process events come apart from its flows sends it (the Windows
-    /// process-image session), and only that source: a process event that comes with the
-    /// flows says nothing about how far the other source has come.
-    ProcessEventsReached {
-        /// When the latest event or marker it delivered was logged.
-        at: Instant,
-        /// The time of the earliest event the source lost since it last sent this that
-        /// may have been a process start, because the queue had no room for it, it could
-        /// not be decoded, or it named no image. The collector never sees that start, so
-        /// this does not vouch for that time.
-        lost_since: Option<Instant>,
-    },
     /// Process-level DNS query attempt (from ETW or platform probe).
     DnsQuery(DnsQueryObservation),
     /// Best-effort DNS result.
@@ -238,14 +192,12 @@ impl BackendEvent {
             | Self::Closed { key, .. }
             | Self::Finishing { key }
             | Self::Bytes { key, .. } => *key = key.canonical(),
-            Self::LocalEndpointClosed { local_addr, .. } | Self::UdpBound { local_addr, .. } => {
+            Self::LocalEndpointClosed { local_addr, .. } => {
                 *local_addr = local_addr.to_canonical();
             }
             Self::UdpClosed(socket) => socket.local_addr = socket.local_addr.to_canonical(),
             Self::ProcessStarted { .. }
-            | Self::StartKeys { .. }
             | Self::ProcessStopped { .. }
-            | Self::ProcessEventsReached { .. }
             | Self::DnsQuery(_)
             | Self::DnsResolved(_)
             | Self::Degraded(_)
@@ -322,13 +274,6 @@ impl Error for BackendError {}
 pub trait Backend: Send + 'static {
     /// Stable backend name used in diagnostics.
     fn name(&self) -> &'static str;
-
-    /// How long the collector holds a new flow, and a DNS answer whose asker it cannot
-    /// name yet, for the backend's process events to catch up: for a backend whose process
-    /// events can arrive after the flows they own. `None`, the default, publishes at once.
-    fn owner_hold(&self) -> Option<Duration> {
-        None
-    }
 
     /// Runs the backend until `stop` is requested or a terminal native error occurs.
     ///

@@ -50,11 +50,8 @@ fn sourced(step: i64, mut event: BackendEvent) -> BackendEvent {
         }
         BackendEvent::DnsResolved(_)
         | BackendEvent::OwnerKeyed { .. }
-        | BackendEvent::UdpBound { .. }
         | BackendEvent::UdpClosed(_)
-        | BackendEvent::Closed { .. }
-        | BackendEvent::StartKeys { .. }
-        | BackendEvent::ProcessEventsReached { .. } => {}
+        | BackendEvent::Closed { .. } => {}
         other => panic!("no script has {other:?}"),
     }
     event
@@ -85,20 +82,6 @@ fn found(pid: u32, identity: ProcessIdentity, seen: u64) -> BackendEvent {
     }
 }
 
-fn owner_keyed(key: FlowKey, start_key: u64, ms: u64) -> BackendEvent {
-    BackendEvent::OwnerKeyed {
-        key,
-        pid: 42,
-        start_key,
-        at: moment(ms).at,
-    }
-}
-
-/// Whether the source gives start keys, said before all else.
-fn keys_expected(start_key: u64) -> Step {
-    Event(0, start_keys(start_key != 0))
-}
-
 /// Every script, each with what it is of, the processes known by the start key `start_key`
 /// or, for zero, by none. In all of them every flow and DNS answer is named, and every flow
 /// closes, while nothing sets the clock.
@@ -118,24 +101,16 @@ fn opened_after(start_key: u64) -> Vec<(String, Vec<Step>)> {
         let open = opened_keyed(tcp, created + 10, start_key);
         let start = started(42, of(created));
         scripts.push((
-            format!(
-                "a program started {after} ms after, whose connection closes before its start comes"
-            ),
+            format!("a program started {after} ms after, whose connection closes at once"),
             vec![
-                keys_expected(start_key),
-                Event(SET_AT, reached(SET_AT - 1)),
+                Event(created, start.clone()),
                 Event(created + 10, open.clone()),
                 Event(created + 40, closed(tcp, 42, created + 40)),
-                Event(created + 150, start.clone()),
-                Event(created + 151, reached(created + 1)),
-                Timer(created + 400),
             ],
         ));
         scripts.push((
-            format!("a program started {after} ms after, whose connection stays open"),
+            format!("a program started {after} ms after, whose start comes after its connection"),
             vec![
-                keys_expected(start_key),
-                Event(SET_AT, reached(SET_AT - 1)),
                 Event(created + 10, open),
                 Event(created + 150, start),
                 Event(created + 5_000, closed(tcp, 42, created + 5_000)),
@@ -147,7 +122,6 @@ fn opened_after(start_key: u64) -> Vec<(String, Vec<Step>)> {
                 Event(SET_AT - 90, started(42, of(SET_AT - 100))),
                 Event(created, answered(42, created - 1)),
                 Event(created, opened_keyed(tcp, created, start_key)),
-                Event(created + 1, reached(created)),
                 Event(
                     created + 9_000,
                     stopped(42, created + 9_000, Some(of(SET_AT - 100))),
@@ -160,7 +134,6 @@ fn opened_after(start_key: u64) -> Vec<(String, Vec<Step>)> {
             vec![
                 Event(created, found(42, of(SET_AT - 60_000), created)),
                 Event(created + 100, opened_keyed(tcp, created + 90, start_key)),
-                Event(created + 101, reached(created + 100)),
                 Event(created + 200, closed(tcp, 42, created + 200)),
             ],
         ));
@@ -169,14 +142,13 @@ fn opened_after(start_key: u64) -> Vec<(String, Vec<Step>)> {
         scripts.push((
             "a key learnt after the connection opened".to_owned(),
             vec![
-                keys_expected(start_key),
-                Event(SET_AT, reached(SET_AT - 1)),
-                Event(SET_AT + 510, opened(tcp, SET_AT + 510)),
-                Event(SET_AT + 530, owner_keyed(tcp, start_key, SET_AT + 510)),
+                Event(SET_AT + 500, started(42, of(SET_AT + 500))),
+                Event(SET_AT + 510, opened_by(tcp, 0, SET_AT + 510)),
+                Event(
+                    SET_AT + 530,
+                    owner_keyed((tcp, 42), start_key, SET_AT + 510),
+                ),
                 Event(SET_AT + 540, closed(tcp, 42, SET_AT + 540)),
-                Event(SET_AT + 650, started(42, of(SET_AT + 500))),
-                Event(SET_AT + 651, reached(SET_AT + 501)),
-                Timer(SET_AT + 900),
             ],
         ));
     }
@@ -213,7 +185,7 @@ fn open_across(start_key: u64) -> Vec<(String, Vec<Step>)> {
                     SET_AT + 300,
                     socket_closed(udp.local_port, 42, SET_AT + 300),
                 ),
-                Timer(SET_AT + 3_000),
+                Drained(SET_AT + 2_300),
             ],
         ),
         (
@@ -238,21 +210,19 @@ fn open_across(start_key: u64) -> Vec<(String, Vec<Step>)> {
                     stopped(42, SET_AT + 100, Some(of(SET_AT - 100))),
                 ),
                 Event(SET_AT + 101, closed(tcp, 42, SET_AT + 100)),
-                Event(SET_AT + 102, reached(SET_AT + 101)),
             ],
         ),
     ]
 }
 
 /// The dates given before and after the clock is set do not compare, so a program is matched
-/// to what it did, a new one waited for, and a close taken for its own flow's, by when each
-/// happened.
+/// to what it did, and a close taken for its own flow's, by when each happened.
 #[test]
 fn a_set_clock_changes_the_dates_and_nothing_else() {
     for start_key in [0, 9] {
         let unset: Vec<_> = scripts(start_key)
             .into_iter()
-            .map(|(name, script)| (name, trace_held(script)))
+            .map(|(name, script)| (name, trace(script)))
             .collect();
         for (name, events) in &unset {
             let last = events.iter().rev().find_map(owner_told);
@@ -272,7 +242,7 @@ fn a_set_clock_changes_the_dates_and_nothing_else() {
                     .map(|event| published(step, event.clone()))
                     .collect();
                 assert_eq!(
-                    trace_held(script.collect()),
+                    trace(script.collect()),
                     expected,
                     "{name}, by key {start_key}, the clock set by {step} ms"
                 );

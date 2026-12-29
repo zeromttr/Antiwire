@@ -1,9 +1,10 @@
 //! ETW session control and listing, and processing worker lifetime.
 
+use super::flush::SessionFlusher;
 use super::session_clock::SessionClock;
 use ferrisetw::native::{EvntraceNativeError, TraceHandle};
 use ferrisetw::trace::{
-    LoggingMode, RealTimeTraceTrait, TraceBuilder, TraceError, TraceProperties, TraceTrait,
+    KernelTrace, LoggingMode, TraceBuilder, TraceError, TraceProperties, TraceTrait,
 };
 use netmetrics_core::DegradeReason;
 use netmetrics_sys::{BackendError, BackendErrorKind, BackendEvent, EventSink, TotalDelta};
@@ -17,9 +18,12 @@ use windows::Win32::Foundation::{
     ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, ERROR_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::System::Diagnostics::Etw::{
-    CONTROLTRACE_HANDLE, ControlTraceW, EVENT_CONTROL_CODE_CAPTURE_STATE, EVENT_TRACE_CONTROL,
-    EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES, EnableTraceEx2,
-    QueryAllTracesW,
+    CONTROLTRACE_HANDLE, ControlTraceW, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
+    ENABLECALLBACK_ENABLED_STATE, EVENT_CONTROL_CODE_CAPTURE_STATE,
+    EVENT_CONTROL_CODE_DISABLE_PROVIDER, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+    EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_EVENT_ID, EVENT_FILTER_TYPE_EVENT_ID,
+    EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP,
+    EVENT_TRACE_PROPERTIES, EnableTraceEx2, MAX_EVENT_FILTER_EVENT_ID_COUNT, QueryAllTracesW,
 };
 use windows::core::{GUID, PCWSTR};
 
@@ -29,12 +33,9 @@ pub(super) struct ProcessingWorker {
 }
 
 impl ProcessingWorker {
-    pub(super) fn spawn<T: TraceTrait>(
-        trace_handle: TraceHandle,
-        name: &str,
-    ) -> Result<Self, String> {
+    fn spawn(trace_handle: TraceHandle, name: &str) -> Result<Self, String> {
         Self::spawn_job(name, move || {
-            T::process_from_handle(trace_handle).map_err(|error| format!("{error:?}"))
+            KernelTrace::process_from_handle(trace_handle).map_err(|error| format!("{error:?}"))
         })
     }
 
@@ -111,22 +112,26 @@ impl LossWatch {
     }
 }
 
-pub(super) struct RunningTrace<T: TraceTrait> {
-    trace: Option<T>,
+/// A running session, the thread that processes its events, and the one that flushes it on
+/// request. Dropping it stops them all.
+pub(super) struct RunningTrace {
+    flusher: Option<SessionFlusher>,
+    trace: Option<KernelTrace>,
     worker: Option<ProcessingWorker>,
-    /// The session's name, which its statistics are queried by.
+    /// The session's name, by which it is controlled and its statistics queried.
     name: String,
     losses: LossWatch,
 }
 
-impl<T: TraceTrait> RunningTrace<T> {
-    pub(super) fn new(trace: T, worker: ProcessingWorker, name: &str) -> Self {
-        Self {
-            trace: Some(trace),
-            worker: Some(worker),
-            name: name.to_owned(),
-            losses: LossWatch::default(),
-        }
+impl RunningTrace {
+    /// The session, flushed by `flusher` while it runs.
+    pub(super) fn flushed_by(mut self, flusher: Option<SessionFlusher>) -> Self {
+        self.flusher = flusher;
+        self
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
     }
 
     /// Reports the events the session lost since the last report, and returns whether it
@@ -150,38 +155,37 @@ impl<T: TraceTrait> RunningTrace<T> {
     }
 
     pub(super) fn stop(mut self) -> Result<(), EtwError> {
-        let stop_result = self
+        self.end()
+    }
+
+    /// Stops flushing the session, then the session, and waits for its processing to end.
+    fn end(&mut self) -> Result<(), EtwError> {
+        drop(self.flusher.take());
+        let stopped = self
             .trace
             .take()
-            .expect("running trace")
-            .stop()
-            .map_err(EtwError::Native);
-        let join_result = self
+            .map_or(Ok(()), |trace| trace.stop().map_err(EtwError::Native));
+        let joined = self
             .worker
             .take()
-            .expect("processing worker")
-            .join()
-            .map_err(EtwError::Worker);
-        stop_result.and(join_result)
+            .map_or(Ok(()), |worker| worker.join().map_err(EtwError::Worker));
+        stopped.and(joined)
     }
 }
 
-impl<T: TraceTrait> Drop for RunningTrace<T> {
+impl Drop for RunningTrace {
     fn drop(&mut self) {
-        // Optional side channels also need cleanup on a kernel worker error.
-        if let Some(trace) = self.trace.take() {
-            let _ = trace.stop();
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let _ = self.end();
     }
 }
 
-/// Why a session did not start or stop: ETW refused, or its processing thread failed.
+/// Why a session did not start or stop, or a provider was not enabled in one: ETW refused, or
+/// the session's processing thread failed.
 #[derive(Debug)]
 pub(super) enum EtwError {
     Native(TraceError),
+    /// The status of a call this crate made itself, not `ferrisetw`.
+    Status(WIN32_ERROR),
     Worker(String),
 }
 
@@ -189,6 +193,7 @@ impl EtwError {
     pub(super) fn detail(&self) -> String {
         match self {
             Self::Native(error) => format!("{error:?}"),
+            Self::Status(status) => format!("Win32 error {}", status.0),
             Self::Worker(detail) => detail.clone(),
         }
     }
@@ -204,21 +209,9 @@ impl EtwError {
     /// <https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-opentracew>).
     /// `ERROR_PRIVILEGE_NOT_HELD`, "a required privilege is not held by the client"
     /// (<https://learn.microsoft.com/windows/win32/debug/system-error-codes--1300-1699->),
-    /// is a refusal too. `ferrisetw` 1.2.0 reports the first two calls' failures as an I/O
-    /// error holding the `HRESULT` and `OpenTraceW`'s as one holding the Win32 code
-    /// (`start_trace`, `enable_provider` and `open_trace` in its `src/native/evntrace.rs`),
-    /// so both forms are read. The text of the error is not.
+    /// is a refusal too. The text of the error is not read.
     pub(super) fn kind(&self) -> BackendErrorKind {
-        let Self::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(error))) = self
-        else {
-            return BackendErrorKind::SessionLost;
-        };
-        let refused = |code: WIN32_ERROR| {
-            error
-                .raw_os_error()
-                .is_some_and(|raw| raw == code.to_hresult().0 || u32::try_from(raw) == Ok(code.0))
-        };
-        if refused(ERROR_ACCESS_DENIED) || refused(ERROR_PRIVILEGE_NOT_HELD) {
+        if self.is(ERROR_ACCESS_DENIED) || self.is(ERROR_PRIVILEGE_NOT_HELD) {
             BackendErrorKind::PermissionDenied
         } else {
             BackendErrorKind::SessionLost
@@ -230,41 +223,51 @@ impl EtwError {
         BackendError::new(self.kind(), source, self.detail())
     }
 
-    /// Whether ETW refused the start for want of a session slot. `StartTraceW` returns
+    /// Whether ETW failed with `code`. `ferrisetw` 1.2.0 reports the failures of `StartTraceW`
+    /// and `EnableTraceEx2` as an I/O error holding the `HRESULT`, and `OpenTraceW`'s as one
+    /// holding the Win32 code (`start_trace`, `enable_provider` and `open_trace` in its
+    /// `src/native/evntrace.rs`), so both forms are read.
+    fn is(&self, code: WIN32_ERROR) -> bool {
+        match self {
+            Self::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(error))) => error
+                .raw_os_error()
+                .is_some_and(|raw| raw == code.to_hresult().0 || u32::try_from(raw) == Ok(code.0)),
+            Self::Status(status) => *status == code,
+            Self::Native(_) | Self::Worker(_) => false,
+        }
+    }
+
+    /// Whether ETW refused for want of a session slot. `StartTraceW` returns
     /// `ERROR_NO_SYSTEM_RESOURCES` when "the maximum number of system loggers (8) has been
     /// reached" or "the maximum number of logging sessions on the system has been
-    /// reached", and `EnableTraceEx2` when the start "exceeded the number of trace
+    /// reached", and `EnableTraceEx2` when the caller "exceeded the number of trace
     /// sessions that can enable the provider"
     /// (<https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-starttracew>,
     /// <https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-enabletraceex2>).
-    ///
-    /// `ferrisetw` 1.2.0 reports both as an I/O error holding the `HRESULT`, not the Win32
-    /// code (`start_trace` and `enable_provider` in its `src/native/evntrace.rs`).
     pub(super) fn is_out_of_session_slots(&self) -> bool {
-        matches!(
-            self,
-            Self::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(error)))
-                if error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES.to_hresult().0)
-        )
+        self.is(ERROR_NO_SYSTEM_RESOURCES)
     }
 }
 
-/// Starts the session `build` describes, named `name` and given `buffer_mb` of buffers, and
-/// a thread named `thread` that processes its events. `build` is given the clock the session
-/// will stamp its events by, which its callbacks read their times from.
+/// Starts the system logger session `build` describes, named `name`, and a thread named
+/// `thread` that processes its events. `build` is given the clock the session will stamp its
+/// events by, which its callbacks read their times from.
+///
+/// `build` gives the session a callback for each provider it may carry. ETW is only told of
+/// the kernel ones: a provider with a manifest is one the caller [`enable`]s once the session
+/// runs.
 ///
 /// A start that fails once ETW knew the name stops the session by that name (see
 /// [`failed_start_may_own_session`]), and a thread that does not start stops the session.
-pub(super) fn start_trace<T: RealTimeTraceTrait>(
-    build: impl FnOnce(&Arc<SessionClock>) -> TraceBuilder<T>,
+pub(super) fn start_trace(
+    build: impl FnOnce(&Arc<SessionClock>) -> TraceBuilder<KernelTrace>,
     name: &str,
-    buffer_mb: u32,
     thread: &str,
-) -> Result<RunningTrace<T>, EtwError> {
+) -> Result<RunningTrace, EtwError> {
     let clock = Arc::new(SessionClock::starting());
     let (trace, handle) = build(&clock)
         .named(name.to_owned())
-        .set_trace_properties(etw_trace_properties(buffer_mb))
+        .set_trace_properties(etw_trace_properties())
         .start()
         .map_err(|error| {
             if failed_start_may_own_session(&error) {
@@ -274,8 +277,14 @@ pub(super) fn start_trace<T: RealTimeTraceTrait>(
         })?;
     // The events are decoded on the thread below, so none has been yet.
     clock.started();
-    match ProcessingWorker::spawn::<T>(handle, thread) {
-        Ok(worker) => Ok(RunningTrace::new(trace, worker, name)),
+    match ProcessingWorker::spawn(handle, thread) {
+        Ok(worker) => Ok(RunningTrace {
+            flusher: None,
+            trace: Some(trace),
+            worker: Some(worker),
+            name: name.to_owned(),
+            losses: LossWatch::default(),
+        }),
         Err(detail) => {
             let _ = trace.stop();
             Err(EtwError::Worker(detail))
@@ -295,44 +304,35 @@ pub(super) fn failed_start_may_own_session(error: &TraceError) -> bool {
     !matches!(error, TraceError::InvalidTraceName)
 }
 
-/// Buffer memory the kernel network session asks for, in megabytes.
-pub(super) const KERNEL_TRACE_BUFFER_MB: u32 = 32;
-/// Buffer memory the process, DNS and TCPIP sessions ask for: each carries far fewer events
-/// than the kernel network session, which logs every send and receive.
-pub(super) const SIDE_TRACE_BUFFER_MB: u32 = KERNEL_TRACE_BUFFER_MB / 4;
+/// The size of one buffer, in kilobytes.
+const BUFFER_KB: u32 = 64;
+/// The fewest buffers the session is given: 32 MB of them.
+const MIN_BUFFERS: u32 = 32 * 1024 / BUFFER_KB;
 
-/// All sessions use a shared buffer. Process starts and both kinds of markers must
-/// reach the consumer in logging order across processors. With a buffer
-/// for each CPU, a session delivers each buffer as it fills or is flushed, so the start of
-/// a process logged on one CPU can come after a later event logged on another, and the
-/// `ProcessEventsReached` the collector's hold waits for would claim a start it has not
-/// delivered yet. Microsoft says the mode "can eliminate" events appearing out of order
-/// across processors: in one buffer they go out in the order their space was taken. The
-/// timestamps are not re-sorted, so two events logged at once on two CPUs can swap by
-/// less than a microsecond, which cannot matter here: a start is logged by the creating
-/// thread before the child runs, and no child is created, initialised and opens a socket
-/// within a millisecond of it, so no flow of the child can fall in between.
-/// `EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING` asks for that buffer in a real-time session
-/// on Windows 7 and later, older than any Windows this crate supports; see
+/// The session has one buffer at a time for every processor
+/// (`EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING`), which is what puts its events in order. With a
+/// buffer for each processor, a session delivers each buffer as it fills or is flushed, so a
+/// process's start logged on one could come after its first connection logged on another.
+/// Microsoft says the mode "can eliminate" events appearing out of order across processors: in
+/// one buffer they go out in the order their space was taken. The timestamps are not re-sorted,
+/// so two events logged at once on two processors can swap by less than a microsecond, which
+/// cannot matter here: a start is logged by the creating thread before the child runs, a bind
+/// before the socket can send, and a close after the last datagram it sent.
+///
+/// The mode works in a real-time session on Windows 7 and later, older than any Windows this
+/// crate supports; see
 /// <https://learn.microsoft.com/windows/win32/etw/logging-mode-constants>. It is also
-/// ferrisetw's default. It is spelled
-/// out so the hold does not rest on a default. The same page advises against it above
-/// about 1,000 events a second, which the kernel network session can pass on a busy host.
-/// On build 26300 and 24 logical processors, four processes that sent and received 700,000
-/// datagrams a second in all, over loopback, as many as they could, lost no event, and the
-/// collector was at most two seconds behind when they stopped (`tests/attribution.rs` of
-/// `netmetrics`, with `NETMETRICS_ATTRIBUTION_LOAD=4000000`). Monitor event and buffer loss under load. A TCPIP marker cannot confirm
-/// ownership when delivery has gaps.
-pub(super) fn etw_trace_properties(total_buffer_mb: u32) -> TraceProperties {
-    const BUFFER_KB: u32 = 64;
-    let min_buffer = total_buffer_mb
-        .saturating_mul(1024)
-        .div_ceil(BUFFER_KB)
-        .clamp(2, 1024);
+/// ferrisetw's default, and is spelled out so that the order does not rest on a default. The
+/// same page advises against it above about 1,000 events a second, which network events pass
+/// on a busy host. On build 26300 and 24 logical processors, four processes that sent and
+/// received 700,000 datagrams a second in all, over loopback, as many as they could, lost no
+/// event, and the collector was at most two seconds behind when they stopped
+/// (`tests/attribution.rs` of `netmetrics`, with `NETMETRICS_ATTRIBUTION_LOAD=4000000`).
+pub(super) fn etw_trace_properties() -> TraceProperties {
     TraceProperties {
         buffer_size: BUFFER_KB,
-        min_buffer,
-        max_buffer: min_buffer.saturating_mul(2).min(1024),
+        min_buffer: MIN_BUFFERS,
+        max_buffer: MIN_BUFFERS * 2,
         flush_timer: Duration::from_secs(1),
         log_file_mode: LoggingMode::EVENT_TRACE_REAL_TIME_MODE
             | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
@@ -518,61 +518,174 @@ pub(super) fn control_session(name: &str, control: EVENT_TRACE_CONTROL) -> u32 {
         .unwrap_or(0)
 }
 
+/// A provider with a manifest, as a session enables it.
+#[derive(Debug)]
+pub(super) struct ManifestProvider {
+    guid: GUID,
+    /// The highest level of the events asked for.
+    level: u8,
+    /// The keywords of the events asked for, any of them; zero for every event.
+    keyword: u64,
+    /// The events asked for.
+    events: &'static [u16],
+}
+
+impl ManifestProvider {
+    /// The `events` of the provider `guid`, of `level` or below and with any of the keywords in
+    /// `keyword`. Called to build constants, so more events than ETW's filter takes, or none,
+    /// fail the build.
+    pub(super) const fn new(guid: GUID, level: u8, keyword: u64, events: &'static [u16]) -> Self {
+        assert!(!events.is_empty() && events.len() <= MAX_EVENT_FILTER_EVENT_ID_COUNT as usize);
+        Self {
+            guid,
+            level,
+            keyword,
+            events,
+        }
+    }
+
+    pub(super) fn guid(&self) -> GUID {
+        self.guid
+    }
+
+    /// Whether the provider's event `event_id` is one asked for: Windows may leave the filter
+    /// unapplied.
+    pub(super) fn reads(&self, event_id: u16) -> bool {
+        self.events.contains(&event_id)
+    }
+
+    /// The filter for its events, as the units of an [`EVENT_FILTER_EVENT_ID`], whose last
+    /// member is an array of as many identifiers as its `Count` says
+    /// (<https://learn.microsoft.com/windows/win32/api/evntprov/ns-evntprov-event_filter_event_id>):
+    /// `FilterIn`, which is true, and `Reserved` in the first unit, `Count` in the second, and
+    /// the identifiers.
+    fn event_filter(&self) -> Vec<u16> {
+        let count = u16::try_from(self.events.len()).unwrap_or(u16::MAX);
+        let mut filter = vec![u16::from_ne_bytes([1, 0]), count];
+        filter.extend_from_slice(self.events);
+        filter
+    }
+}
+
+// The units `ManifestProvider::event_filter` builds are the structure's members.
+const _: () = {
+    assert!(align_of::<EVENT_FILTER_EVENT_ID>() == align_of::<u16>());
+    assert!(offset_of!(EVENT_FILTER_EVENT_ID, FilterIn) == 0);
+    assert!(offset_of!(EVENT_FILTER_EVENT_ID, Reserved) == 1);
+    assert!(offset_of!(EVENT_FILTER_EVENT_ID, Count) == 2);
+    assert!(offset_of!(EVENT_FILTER_EVENT_ID, Events) == 4);
+};
+
+/// Adds `provider`'s events to what the running session named `name` records, a system logger
+/// or not. Returns once ETW has been asked: a provider in a process, unlike one in the kernel,
+/// may start a moment later.
+///
+/// # Errors
+///
+/// Returns why ETW refused, `ERROR_NO_SYSTEM_RESOURCES` when eight sessions have the provider
+/// enabled already ([`EtwError::is_out_of_session_slots`]).
+pub(super) fn enable(name: &str, provider: &ManifestProvider) -> Result<(), EtwError> {
+    control_provider(name, provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 0)
+}
+
+/// Takes `provider`'s events out of what the session named `name` records. Those logged
+/// already are still delivered. A session that has ended records nothing, so no failure
+/// matters.
+pub(super) fn disable(name: &str, provider: &ManifestProvider) {
+    let _ = control_provider(name, provider, EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0);
+}
+
 /// How long [`capture_state`] waits for the provider to have logged its state, in
 /// milliseconds: far longer than Kernel-Process takes to name a few hundred processes, and
 /// short enough not to hold up the backend's loop for long.
 const CAPTURE_WAIT_MS: u32 = 1_000;
 
-/// Asks `provider`, enabled in the session named `name`, to log its state now, at `level`
-/// and for `keyword`: `EVENT_CONTROL_CODE_CAPTURE_STATE`, which "requests that the
-/// provider log its state information"
-/// (<https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-enabletraceex2>),
-/// such as Kernel-Process's rundown of the running processes, and waits up to
-/// [`CAPTURE_WAIT_MS`] until it has: with a timeout, the same page says, the call waits "for the
-/// configuration to complete, including waiting for all provider callbacks to complete", and
-/// with none it returns at once. So what is written into the session after this returns
-/// follows that state. A provider that takes longer still logs it. The session's handle,
-/// which ferrisetw keeps private, comes from a query: `Wnode.HistoricalContext` holds it "on
-/// output" (<https://learn.microsoft.com/windows/win32/etw/wnode-header>).
+/// Asks `provider`, enabled in the session named `name`, to log its state now:
+/// `EVENT_CONTROL_CODE_CAPTURE_STATE`, which "requests that the provider log its state
+/// information", such as Kernel-Process's rundown of the running processes, and waits up to
+/// [`CAPTURE_WAIT_MS`] until it has, so what is written into the session after this returns
+/// follows that state. A provider that takes longer still logs it.
 ///
 /// # Errors
 ///
-/// Returns the Win32 status of the query or of the request when either fails.
+/// Returns why ETW refused.
+pub(super) fn capture_state(name: &str, provider: &ManifestProvider) -> Result<(), EtwError> {
+    control_provider(
+        name,
+        provider,
+        EVENT_CONTROL_CODE_CAPTURE_STATE,
+        CAPTURE_WAIT_MS,
+    )
+}
+
+/// Sends `control` about `provider` to the session named `name` with `EnableTraceEx2`
+/// (<https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-enabletraceex2>), and
+/// waits up to `wait_ms` for it: with a timeout, the page says, the call waits "for the
+/// configuration to complete, including waiting for all provider callbacks to complete", and
+/// with none it returns at once. One that is still not complete then is not a failure.
+///
+/// The session's handle, which ferrisetw keeps private, comes from a query:
+/// `Wnode.HistoricalContext` holds it "on output"
+/// (<https://learn.microsoft.com/windows/win32/etw/wnode-header>).
+///
+/// # Errors
+///
+/// Returns the status of the query or of the request when either fails.
 #[expect(
     unsafe_code,
     reason = "reads the query's union and calls EnableTraceEx2"
 )]
-pub(super) fn capture_state(
+fn control_provider(
     name: &str,
-    provider: &GUID,
-    level: u8,
-    keyword: u64,
-) -> Result<(), u32> {
+    provider: &ManifestProvider,
+    control: ENABLECALLBACK_ENABLED_STATE,
+    wait_ms: u32,
+) -> Result<(), EtwError> {
     let session = control_session_with(name, EVENT_TRACE_CONTROL_QUERY, |properties| {
         // SAFETY: `HistoricalContext` is a `u64` in a union with two `u32`s, so any bits
         // ETW left there read as a valid value.
         unsafe { properties.Wnode.Anonymous1.HistoricalContext }
-    })?;
-    // SAFETY: `provider` is a live GUID borrowed for the call, and no enable parameters are
-    // passed, so ETW reads nothing else of this process. A handle that names no session
-    // is refused with an error status; one another session took over since the query,
-    // which only this run's stopping its own session allows, gets a rundown it ignores.
+    })
+    .map_err(|status| EtwError::Status(WIN32_ERROR(status)))?;
+    let events = provider.event_filter();
+    let mut filter = EVENT_FILTER_DESCRIPTOR {
+        Ptr: events.as_ptr() as u64,
+        Size: u32::try_from(size_of_val(events.as_slice()))
+            .map_err(|_| EtwError::Status(ERROR_INVALID_PARAMETER))?,
+        Type: EVENT_FILTER_TYPE_EVENT_ID,
+    };
+    let parameters = ENABLE_TRACE_PARAMETERS {
+        Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+        EnableFilterDesc: &raw mut filter,
+        FilterDescCount: 1,
+        ..ENABLE_TRACE_PARAMETERS::default()
+    };
+    // They are what a provider is enabled with, and nothing else takes them.
+    let parameters =
+        (control == EVENT_CONTROL_CODE_ENABLE_PROVIDER).then_some(&raw const parameters);
+    // SAFETY: the provider's GUID and `parameters` are live and borrowed for the call.
+    // `parameters`, when there is one, says it is of version 2 and that it points to one filter descriptor, as it
+    // does, and that descriptor gives the address and size in bytes of `events`, which holds an
+    // `EVENT_FILTER_EVENT_ID` with as many identifiers as its `Count` says and is aligned for
+    // one (see the assertions above). All of them outlive the call. A handle that names no
+    // session is refused with an error status; one another session took over since the query,
+    // which only this run's stopping its own session allows, is sent events it ignores.
     let status = unsafe {
         EnableTraceEx2(
             CONTROLTRACE_HANDLE { Value: session },
-            provider,
-            EVENT_CONTROL_CODE_CAPTURE_STATE.0,
-            level,
-            keyword,
+            &raw const provider.guid,
+            control.0,
+            provider.level,
+            provider.keyword,
             0,
-            CAPTURE_WAIT_MS,
-            None,
+            wait_ms,
+            parameters,
         )
     };
     if status == ERROR_SUCCESS || status == ERROR_TIMEOUT {
         Ok(())
     } else {
-        Err(status.0)
+        Err(EtwError::Status(status))
     }
 }
 
@@ -625,7 +738,9 @@ fn control_session_with<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_names::{SessionNames, SessionOwnerId};
+    use crate::session_names::{SessionOwnerId, session_name};
+    use crate::windows::process_trace::PROCESS;
+    use windows::Win32::Foundation::ERROR_WMI_INSTANCE_NOT_FOUND;
 
     /// A query as ETW leaves it for a session named `name`.
     fn answered(name: &str) -> TraceQuery {
@@ -722,11 +837,11 @@ mod tests {
         let sessions = list_sessions().expect("QueryAllTracesW succeeds for any caller");
         assert!(sessions.len() <= MAX_SESSION_CAPACITY);
         let own = SessionOwnerId::current().expect("this process");
-        let unstarted = SessionNames::new(own, u32::MAX);
+        let unstarted = session_name(own, u32::MAX);
         for name in &sessions {
             assert!(!name.is_empty(), "a listed session has a name");
             assert!(name.encode_utf16().count() < NAME_CHARS);
-            assert_ne!(name, unstarted.kernel(), "nothing started this name");
+            assert_ne!(*name, unstarted, "nothing started this name");
         }
         println!("{} sessions listed: {sessions:?}", sessions.len());
     }
@@ -744,32 +859,39 @@ mod tests {
         }
     }
 
-    /// Asking a session that is not running for a provider's state is refused, as stopping
-    /// one is, and so is a name with a NUL in it.
+    /// Enabling a provider in a session that is not running, or asking it for the provider's
+    /// state, is refused, as stopping one is, and so is a name with a NUL in it.
     #[test]
-    fn capturing_the_state_of_a_session_that_is_not_running_is_refused() {
-        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_WMI_INSTANCE_NOT_FOUND};
-
-        use super::super::process_trace::{PROCESS_GUID, PROCESS_KEYWORD, PROCESS_LEVEL};
-
+    fn a_session_that_is_not_running_takes_no_provider() {
         let own = SessionOwnerId::current().expect("this process");
-        let unstarted = SessionNames::new(own, u32::MAX);
-        let ask = |name| capture_state(name, &PROCESS_GUID, PROCESS_LEVEL, PROCESS_KEYWORD);
-        let refused = ask(unstarted.process()).expect_err("no session to ask");
-        assert!(
-            [ERROR_WMI_INSTANCE_NOT_FOUND.0, ERROR_ACCESS_DENIED.0].contains(&refused),
-            "{refused}"
-        );
-        assert_eq!(ask("a\0b"), Err(ERROR_INVALID_PARAMETER.0));
+        let unstarted = session_name(own, u32::MAX);
+        for ask in [enable, capture_state] {
+            let refused = ask(&unstarted, &PROCESS).expect_err("no session to ask");
+            assert!(
+                refused.is(ERROR_WMI_INSTANCE_NOT_FOUND) || refused.is(ERROR_ACCESS_DENIED),
+                "{}",
+                refused.detail()
+            );
+            let refused = ask("a\0b", &PROCESS).expect_err("no such name");
+            assert!(refused.is(ERROR_INVALID_PARAMETER), "{}", refused.detail());
+        }
+    }
+
+    /// The event filter is what the page describes: a true `FilterIn`, the number of
+    /// identifiers, then each.
+    #[test]
+    fn a_providers_filter_lists_the_events_asked_for() {
+        const PROVIDER: ManifestProvider =
+            ManifestProvider::new(GUID::from_u128(1), 4, 0x10, &[1, 0x0f02, 15]);
+        assert_eq!(PROVIDER.event_filter(), [1, 3, 1, 0x0f02, 15]);
+        assert!(PROVIDER.reads(15));
+        assert!(!PROVIDER.reads(2));
     }
 
     #[test]
     fn stopping_a_session_that_is_not_running_is_refused_for_one_of_two_documented_reasons() {
-        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_WMI_INSTANCE_NOT_FOUND};
-
         let own = SessionOwnerId::current().expect("this process");
-        let unstarted = SessionNames::new(own, u32::MAX);
-        let status = stop_session(unstarted.process());
+        let status = stop_session(&session_name(own, u32::MAX));
         // The `ControlTraceW` page documents both for this call: "The given session is not
         // running", and access denied for a caller who may not control sessions, as an
         // unelevated one may not. It does not say which is checked first. Success, and

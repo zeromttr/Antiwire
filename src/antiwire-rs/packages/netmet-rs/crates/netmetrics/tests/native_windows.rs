@@ -69,23 +69,18 @@ fn assert_native_etw(events: &[FlowEvent]) {
     );
 }
 
-/// [`assert_native_etw`], and that every session the collector started ran until the
-/// collector stopped. The process and DNS sessions report a failed start as `SessionLost`
-/// and an early end as `SourceUnavailable`, while the kernel session goes on counting
-/// bytes. Lost events (`BufferOverflow`) are not a failed session.
+/// [`assert_native_etw`], and that the collector's session ran until the collector stopped,
+/// with its process and DNS events. A provider ETW refuses is reported as `SessionLost`,
+/// while the session goes on counting bytes. Lost events (`BufferOverflow`) are not a failed
+/// session.
 ///
-/// `SourceUnavailable` counts only from a source that is a session. The socket-owner tables
+/// `SourceUnavailable` counts only from a source the session needs. The socket-owner tables
 /// report a failed read the same way (`windows-owner-module`), and one failed read costs a
 /// cookie, not a session.
-fn assert_every_session_ran(events: &[FlowEvent]) {
-    /// The sources of `SourceUnavailable` that are ETW sessions, as `netmetrics-windows`
-    /// names them: the run that could not name its sessions, the process session and the
-    /// DNS session.
-    const SESSIONS: [&str; 3] = [
-        "windows-etw-session",
-        "windows-process-image",
-        "windows-dns-client",
-    ];
+fn assert_session_ran(events: &[FlowEvent]) {
+    /// The sources of `SourceUnavailable` that fail a session, as `netmetrics-windows` names
+    /// them: the run that could not name its session, and the rundown of the processes.
+    const SESSION: [&str; 2] = ["windows-etw-session", "windows-process-rundown"];
     assert_native_etw(events);
     let failed = |event: &FlowEvent| match event {
         FlowEvent::Degraded {
@@ -93,12 +88,12 @@ fn assert_every_session_ran(events: &[FlowEvent]) {
         } => true,
         FlowEvent::Degraded {
             reason: DegradeReason::SourceUnavailable { source, .. },
-        } => SESSIONS.contains(&source.as_str()),
+        } => SESSION.contains(&source.as_str()),
         _ => false,
     };
     assert!(
         !events.iter().any(failed),
-        "a session failed to start, or ended early: {events:#?}"
+        "the session failed to start, or ended early: {events:#?}"
     );
 }
 
@@ -226,7 +221,7 @@ fn elevated_a_connection_is_a_flow_only_once_it_connects() {
     wait_for_payload(&events, &last);
     collector.stop().expect("stop");
     let events = events.lock().expect("events");
-    assert_every_session_ran(&events);
+    assert_session_ran(&events);
 
     let opened = |of: &dyn Fn(&FlowKey) -> bool| -> Vec<_> {
         let opened = events.iter().filter_map(|event| match event {
@@ -295,8 +290,8 @@ fn elevated_dns_etw_emits_resolved_answers() {
 }
 
 /// Proves that two collectors in one process, with nothing configured to tell them apart,
-/// each run their own kernel, process and DNS sessions: both count the same transfer,
-/// stopping one leaves the other counting, and no session of either fails.
+/// each run their own session: both count the same transfer, stopping one leaves the other
+/// counting, and neither session fails.
 #[test]
 #[ignore = "requires an elevated Windows shell; runs two collectors' ETW sessions at once"]
 fn elevated_two_collectors_in_one_process_both_count_bytes() {
@@ -311,8 +306,8 @@ fn elevated_two_collectors_in_one_process_both_count_bytes() {
     let first_alone = wait_for_payload(&first_events, &alone);
     first.stop().expect("stop the first collector");
 
-    assert_every_session_ran(&first_events.lock().expect("events"));
-    assert_every_session_ran(&second_events.lock().expect("events"));
+    assert_session_ran(&first_events.lock().expect("events"));
+    assert_session_ran(&second_events.lock().expect("events"));
     assert!(
         first_together >= PAYLOAD_LEN as u64,
         "the first collector counted {first_together} bytes while the second ran"
@@ -333,8 +328,8 @@ const SECOND_PROCESS_ENV: &str = "NETMETRICS_NATIVE_WINDOWS_SECOND_PROCESS";
 const SECOND_PROCESS_COUNTED: &str = "netmetrics-second-process-counted: ";
 
 /// Proves that collectors in two processes run at once: each counts a transfer while the
-/// other's sessions are running, the first still counts after the second has stopped, and
-/// no kernel, process or DNS session of either fails.
+/// other's session is running, the first still counts after the second has stopped, and
+/// neither session fails.
 ///
 /// The second process is this test binary running this test with [`SECOND_PROCESS_ENV`]
 /// set. It starts the same collector as the first, counts a transfer, reports the count,
@@ -349,7 +344,7 @@ fn elevated_two_processes_both_count_bytes() {
         println!("{SECOND_PROCESS_COUNTED}{counted}");
         std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).expect("wait for the input");
         collector.stop().expect("stop");
-        assert_every_session_ran(&events.lock().expect("events"));
+        assert_session_ran(&events.lock().expect("events"));
         return;
     }
 
@@ -386,7 +381,7 @@ fn elevated_two_processes_both_count_bytes() {
     let first_after = wait_for_payload(&events, &send_loopback_payload());
     collector.stop().expect("stop");
 
-    assert_every_session_ran(&events.lock().expect("events"));
+    assert_session_ran(&events.lock().expect("events"));
     assert!(
         second_status.success(),
         "the second process failed: {second_status}"

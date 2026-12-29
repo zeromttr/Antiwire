@@ -62,8 +62,9 @@ impl FlowProcessor {
         let identity = self.app_resolver.processes().identity_of(client);
         let owner = hint_owner(client, &identity);
         // The stub saw the DNS Client service ask on an application's behalf.
-        // Only that service's own events name the application, and they wait
-        // on a one-second timer unless asked for.
+        // Only that service's own events name the application. They come before
+        // the connection the answer leads to, and both wait on a one-second
+        // timer unless asked for.
         if source == HintSource::Stub && owner == HintOwner::DnsClient {
             netmetrics::request_dns_event_flush();
         }

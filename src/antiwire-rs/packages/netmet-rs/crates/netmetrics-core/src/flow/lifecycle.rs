@@ -9,7 +9,7 @@ use crate::{
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::IpAddr;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 impl FlowTable {
     /// Inserts or refreshes an open flow. `unknown` says why the owner is not known when
@@ -189,15 +189,11 @@ impl FlowTable {
     }
 
     /// Closes the UDP flows of the sockets in `closed`: on a socket's endpoint, of its
-    /// process, and with no event more than `skew`, what the clocks can disagree by, after
-    /// it closed. A flow with a later one is a later socket's of the process, on the same
+    /// process, and with no event more than [`ClosedUdpSocket::LAST_DATAGRAM_WITHIN`] after it
+    /// closed. A flow with a later one is a later socket's of the process, on the same
     /// addresses. A flow no process was named for is the socket's too, unless processes
     /// shared its port.
-    pub fn close_udp_sockets(
-        &mut self,
-        closed: &[ClosedUdpSocket],
-        skew: Duration,
-    ) -> Vec<FlowRecord> {
+    pub fn close_udp_sockets(&mut self, closed: &[ClosedUdpSocket]) -> Vec<FlowRecord> {
         let mut on_port: HashMap<u16, Vec<&ClosedUdpSocket>> = HashMap::new();
         for socket in closed {
             on_port.entry(socket.local_port).or_default().push(socket);
@@ -208,7 +204,8 @@ impl FlowTable {
             .filter(|(key, entry)| {
                 let of = |socket: &&ClosedUdpSocket| {
                     key.is_on(Protocol::Udp, socket.local_addr, socket.local_port)
-                        && entry.last_event <= socket.closed_at + skew
+                        && entry.last_event
+                            <= socket.closed_at + ClosedUdpSocket::LAST_DATAGRAM_WITHIN
                         && match &entry.meta.owner {
                             Owner::Kernel | Owner::Unknown(UnknownCause::SharedPort) => false,
                             Owner::Unknown(_) => true,

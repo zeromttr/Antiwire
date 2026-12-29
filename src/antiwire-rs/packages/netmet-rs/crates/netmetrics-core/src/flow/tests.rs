@@ -5,7 +5,6 @@ use crate::{
     Timestamp, UnknownCause,
 };
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::Duration;
 
 mod accounting;
 mod attribution;

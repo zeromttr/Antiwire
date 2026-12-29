@@ -547,12 +547,12 @@ pub(super) const fn tuple_is_reversed(class: NetworkClass) -> bool {
     )
 }
 
-/// How long after they happened the kernel session's events are decoded, over one-minute
+/// How long after they happened the session's network events are decoded, over one-minute
 /// windows (see [`ClockLagGauge`]).
 pub(super) static ETW_CLOCK_LAG: ClockLagGauge = ClockLagGauge::new(Duration::from_secs(60));
 
 /// How long after they happened kernel ETW network events are decoded: the least of them in
-/// the last minute measured since the kernel session started.
+/// the last minute measured since the session started.
 #[must_use]
 pub fn etw_clock_lag() -> Option<Duration> {
     ETW_CLOCK_LAG.latest()

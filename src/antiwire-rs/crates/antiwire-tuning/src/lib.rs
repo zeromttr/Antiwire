@@ -83,10 +83,10 @@ pub const FLOW_ISOLATION_BUDGET: Duration = Duration::from_millis(250);
 /// newest beats exhausting memory on a machine whose disk is already in trouble.
 pub const FLOW_PENDING_WRITE_HARD_CAP: usize = 50_000;
 /// How long before the tracker hears of a flow its open event's own time is believed.
-/// Open events reach it within seconds: ETW sessions flush every second and the
-/// collector holds a new flow for 300 ms at most. A time older than this is a clock
-/// fault, a stepped clock or a stale event, and the flow is dated by when the tracker
-/// heard of it instead, as it is dated by that when the event carries no time.
+/// Open events reach it within seconds: the ETW session flushes every second. A time
+/// older than this is a clock fault, a stepped clock or a stale event, and the flow is
+/// dated by when the tracker heard of it instead, as it is dated by that when the event
+/// carries no time.
 pub const FLOW_OPEN_TIME_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 /// How long the row of a flow nothing names an owner for is put off, so that an
 /// owner the collector names in that time is the one the row is created with.

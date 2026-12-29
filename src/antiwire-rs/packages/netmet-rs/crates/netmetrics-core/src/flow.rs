@@ -5,7 +5,7 @@ use crate::process::WINDOWS_SYSTEM_PID;
 use crate::{FlowKey, FlowMeta, FlowRecord, Protocol, SocketCookie};
 use std::collections::{BTreeSet, HashMap, VecDeque, hash_map::Entry};
 use std::net::IpAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod attribution;
 mod lifecycle;
@@ -52,6 +52,12 @@ pub struct ClosedUdpSocket {
     pub start_key: u64,
     /// When it closed.
     pub closed_at: Instant,
+}
+
+impl ClosedUdpSocket {
+    /// How long after its socket closed a datagram can be timed and still be that socket's: a
+    /// delivery that was under way on another processor is logged when it ends.
+    pub const LAST_DATAGRAM_WITHIN: Duration = Duration::from_millis(50);
 }
 
 /// Result of inserting or implicitly creating a flow row.
@@ -102,21 +108,6 @@ impl FlowTable {
             max_flows,
             evicted: 0,
             counters: &ATTRIBUTION,
-        }
-    }
-
-    /// [`Self::new`], counting naming flows into `counters` rather than [`ATTRIBUTION`], so
-    /// a test of the crates that build on this one counts apart from the others. No
-    /// compatibility promise.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `max_flows` is zero.
-    #[cfg(feature = "test-support")]
-    pub fn counting_into(max_flows: usize, counters: &'static AttributionCounters) -> Self {
-        Self {
-            counters,
-            ..Self::new(max_flows)
         }
     }
 

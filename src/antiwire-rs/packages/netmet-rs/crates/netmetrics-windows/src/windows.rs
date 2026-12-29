@@ -1,14 +1,11 @@
 //! Collector lifecycle, retries, and polling for the Windows ETW backend.
 
-use crate::owner_module::{self, CookiePoller, TcpOwnerSnapshot, UdpOwnerSnapshot};
+use crate::owner_module::{self, CookiePoller};
 use crate::retry::RetrySchedule;
-use crate::session_names::{SessionNames, SessionOwnerId};
-use arc_swap::ArcSwap;
-use dns_trace::start_dns_trace;
+use crate::session_names::{SessionOwnerId, next_session_name};
+use dns_trace::DNS_CLIENT;
 use fallback::{IP_HELPER_SOURCE, IpHelperFallback};
-use ferrisetw::trace::KernelTrace;
-use flush::FlushedTrace;
-use kernel_trace::{KernelTraceOwners, start_kernel_trace};
+use kernel_trace::{SessionOwners, start_session};
 use netmetrics_core::{DegradeReason, Protocol, SocketCount, Timestamp};
 use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackendErrorKind, BackendEvent, EventSink, FallbackExit,
@@ -16,10 +13,11 @@ use netmetrics_sys::{
 };
 use network::ETW_CLOCK_LAG;
 use orphan_sweep::{start_sweeping_orphans, sweep_orphaned_sessions};
-use session::RunningTrace;
-use std::sync::{Arc, Mutex};
+use process_trace::PROCESS;
+use session::{ManifestProvider, RunningTrace};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tcpip_trace::{OwnerFeed, TcpipOwners, TcpipSource};
+use tcpip_trace::{TcpipOwners, TcpipSource};
 
 mod dns_trace;
 mod fallback;
@@ -35,18 +33,11 @@ mod tcpip_trace;
 #[cfg(test)]
 mod tests;
 
-pub use flush::{
-    dns_event_flush_stats, request_dns_event_flush, request_process_event_flush,
-    request_tcpip_event_flush,
-};
+pub use flush::{dns_event_flush_stats, request_dns_event_flush};
 pub use network::etw_clock_lag;
 
-/// How often each running ETW session is asked what it has lost.
+/// How often the running session is asked what it has lost.
 const LOSS_POLL_INTERVAL: Duration = Duration::from_secs(1);
-/// How long a new flow is held for its process's start. The kernel and process sessions
-/// are delivered apart, each on its own timer, so a flow can arrive before the start of
-/// the process that opened it; the process session is flushed on request meanwhile.
-const OWNER_HOLD: Duration = Duration::from_millis(300);
 
 /// Kernel TCP/IP, process, and optional DNS-Client ETW collector.
 #[derive(Debug, Default)]
@@ -57,117 +48,92 @@ impl Backend for WindowsBackend {
         "windows-etw"
     }
 
-    fn owner_hold(&self) -> Option<Duration> {
-        Some(OWNER_HOLD)
-    }
-
-    #[allow(clippy::too_many_lines)]
     fn run(
         &mut self,
         config: &BackendConfig,
         sink: EventSink,
         stop: StopFlag,
     ) -> Result<(), BackendError> {
-        // ETW session names are global, so this run's sessions are named after this process
-        // and this run: no other collector, here or in another process, has the same names.
-        // The names are taken once, so a retry below uses the name its last attempt used.
+        // ETW session names are global, so this run's session is named after this process and
+        // this run: no other collector, here or in another process, has the same name. The
+        // name is taken once, so a retry below uses the name its last attempt used.
         let Some(owner) = SessionOwnerId::current() else {
             return Err(BackendError::new(
                 BackendErrorKind::Unavailable,
                 "windows-etw-session",
-                "this process's creation time cannot be read, so its ETW sessions cannot be named",
+                "this process's creation time cannot be read, so its ETW session cannot be named",
             ));
         };
-        let names = SessionNames::for_run(owner);
+        let name = next_session_name(owner);
+        let owners = SessionOwners::new();
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(250));
-        let Some((etw, ip_helper)) =
+        let Some((mut session, ip_helper)) =
             start_or_poll_ip_helper(&sink, &stop, poll_interval, |report| {
-                self.start_etw(&names, &sink, config.ignore_loopback, report)
+                self.start_etw(&name, &sink, &owners, config.ignore_loopback, report)
             })?
         else {
             return Ok(());
         };
-        let EtwStart {
-            mut kernel_trace,
-            tcp_owners,
-            udp_owners,
-            flow_owners,
-            tcpip_owners,
-        } = etw;
 
-        let tcpip_feed = OwnerFeed::new(Arc::clone(&tcpip_owners), flow_owners);
-
-        // Read before the process session starts, whose first events are a rundown of every
-        // running process: a start the queue had no room for then is a loss that asks for
-        // another rundown, as one later is.
+        // Read before the rundown is asked for: a start the queue had no room for then is a
+        // loss that asks for another rundown, as one later is.
         let mut dropped = sink.lifecycle_dropped();
-        let mut resync = process_trace::Resync::new(dropped);
-        let start_process = || process_trace::start(names.process(), &sink);
-        let mut process_trace =
-            SideTrace::start(&PROCESS_IMAGE, &sink, Instant::now(), start_process);
+        let mut rundown = process_trace::Rundown::new();
+        let mut process = ProviderSlot::start(&PROCESS_EVENTS, &session, &sink, Instant::now());
         let mut tcpip =
-            TcpipSource::for_this_system(names.tcpip(), &sink, Instant::now(), tcpip_feed);
-
-        let start_dns = || start_dns_trace(names.dns(), &sink);
-        let mut dns_trace = config
+            TcpipSource::for_this_system(owners.tcpip.clone(), &session, &sink, Instant::now());
+        let mut dns = config
             .dns_hints
-            .then(|| SideTrace::start(&DNS_CLIENT, &sink, Instant::now(), start_dns));
+            .then(|| ProviderSlot::start(&DNS_EVENTS, &session, &sink, Instant::now()));
 
         // The poller takes over the connections the fallback announced, and closes the ones
         // that ended while neither it nor ETW was watching.
         let mut cookie_poller = CookiePoller::new(
-            tcp_owners,
-            udp_owners,
+            Arc::clone(&owners.tcp),
+            Arc::clone(&owners.udp),
             poll_interval,
             ip_helper.into_announced(),
         );
+        let tcpip_owners = &owners.tcpip.feed.owners;
         let mut polls = OwnerPolls::new(Instant::now(), poll_interval);
         let mut reported_cookie_error = false;
         let mut next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
         while !stop.is_stop_requested() {
-            process_trace.poll(&sink, Instant::now(), start_process);
-            if let Some(tcpip) = tcpip.as_mut() {
-                tcpip.poll(names.tcpip(), &sink, Instant::now());
-            }
-            if let Some(result) = kernel_trace.processing_result() {
+            if let Some(result) = session.processing_result() {
                 let detail = match result {
                     Ok(()) => "kernel ETW processing exited unexpectedly".to_owned(),
                     Err(detail) => format!("kernel ETW processing failed: {detail}"),
                 };
-                let _ = kernel_trace.stop();
                 return Err(BackendError::new(
                     BackendErrorKind::SessionLost,
                     "windows-kernel-etw",
                     detail,
                 ));
             }
-            if let Some(trace) = dns_trace.as_mut() {
-                trace.poll(&sink, Instant::now(), start_dns);
+            process.poll(&session, &sink, Instant::now());
+            if let Some(tcpip) = tcpip.as_mut() {
+                tcpip.poll(&session, &sink, Instant::now());
+            }
+            if let Some(dns) = dns.as_mut() {
+                dns.poll(&session, &sink, Instant::now());
             }
             let current = sink.lifecycle_dropped();
             let mut lost = current != dropped;
             dropped = current;
             if Instant::now() >= next_loss_poll {
-                lost |= kernel_trace.report_losses(&sink);
-                let process_lost = process_trace.report_losses(&sink);
-                if let Some(trace) = dns_trace.as_mut() {
-                    trace.report_losses(&sink);
-                }
-                if let Some(tcpip) = tcpip.as_mut() {
-                    lost |= tcpip.report_losses(&sink);
-                }
-                // A trace that is down is asked for its rundown when it starts again.
-                if resync.due(sink.lifecycle_dropped(), process_lost, Instant::now())
-                    && process_trace.is_running()
-                {
-                    process_trace::request_rundown(names.process(), &sink);
+                if session.report_losses(&sink) {
+                    tcpip_owners.reset_endpoints();
+                    lost = true;
                 }
                 next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
+            }
+            if process.enabled && rundown.due(lost, Instant::now()) {
+                process_trace::request_rundown(session.name(), &sink);
             }
             let now = Instant::now();
             if let Some((tcp, udp)) = polls.due(
                 now,
-                &tcpip_owners,
+                tcpip_owners,
                 lost,
                 reported_cookie_error,
                 &cookie_poller,
@@ -189,9 +155,7 @@ impl Backend for WindowsBackend {
         }
 
         drop(tcpip);
-        drop(dns_trace);
-        drop(process_trace);
-        kernel_trace
+        session
             .stop()
             .map_err(|error| error.into_backend_error("kernel ETW"))
     }
@@ -253,119 +217,88 @@ impl OwnerPolls {
     }
 }
 
-/// How a trace that runs beside the kernel one is reported.
-struct SideTraceKind {
-    /// What the trace is called in the detail of a report.
+/// Where the providers of a session are enabled and disabled: the running session, or a
+/// test's stand-in for one.
+trait Providers {
+    /// Enables `provider`. A failure is reported as `label`'s.
+    fn enable(&self, label: &str, provider: &ManifestProvider) -> Result<(), BackendError>;
+    fn disable(&self, provider: &ManifestProvider);
+}
+
+impl Providers for RunningTrace {
+    /// When no more sessions can enable the provider, it stops the sessions dead collectors
+    /// left behind and tries once more.
+    fn enable(&self, label: &str, provider: &ManifestProvider) -> Result<(), BackendError> {
+        start_sweeping_orphans(label, || session::enable(self.name(), provider))
+    }
+
+    fn disable(&self, provider: &ManifestProvider) {
+        session::disable(self.name(), provider);
+    }
+}
+
+/// A provider whose events the session goes on without when ETW refuses it, and how that is
+/// reported.
+struct ProviderKind {
+    provider: &'static ManifestProvider,
+    /// What its events are called in the detail of a report.
     label: &'static str,
-    /// The source an early end is reported under.
-    source: &'static str,
-    /// The backend a failed start is reported under (see [`BackendError::degrade_reason`]).
+    /// The backend a refusal is reported under (see [`BackendError::degrade_reason`]).
     backend: &'static str,
-    /// Whether every failed restart is reported, or only the first failure.
-    report_failed_restarts: bool,
+    /// Whether every refused retry is reported, or only the first refusal.
+    report_refused_retries: bool,
 }
 
-const PROCESS_IMAGE: SideTraceKind = SideTraceKind {
+const PROCESS_EVENTS: ProviderKind = ProviderKind {
+    provider: &PROCESS,
     label: "process image ETW",
-    source: "windows-process-image",
     backend: "windows-process-image",
-    report_failed_restarts: false,
+    report_refused_retries: false,
 };
 
-const DNS_CLIENT: SideTraceKind = SideTraceKind {
+const DNS_EVENTS: ProviderKind = ProviderKind {
+    provider: &DNS_CLIENT,
     label: "DNS-Client ETW",
-    source: "windows-dns-client",
     backend: "windows-etw",
-    report_failed_restarts: true,
+    report_refused_retries: true,
 };
 
-/// When a side trace that failed or ended is started again: a second after, then twice as
-/// long after each failed start, up to five seconds.
-fn side_trace_retry() -> RetrySchedule {
-    RetrySchedule::new(Duration::from_secs(1), Duration::from_secs(5))
-}
-
-/// What the collector does with a trace it runs beside the kernel one.
-trait SideSession {
-    fn processing_result(&self) -> Option<Result<(), String>>;
-    /// Reports what the session lost since the last report, and returns whether it lost any.
-    fn report_losses(&mut self, sink: &EventSink) -> bool;
-}
-
-impl SideSession for FlushedTrace {
-    fn processing_result(&self) -> Option<Result<(), String>> {
-        self.trace.processing_result()
-    }
-
-    fn report_losses(&mut self, sink: &EventSink) -> bool {
-        self.trace.report_losses(sink)
-    }
-}
-
-/// A trace the collector runs beside the kernel one. The kernel trace goes on counting bytes
-/// while it is down, and it is started again on a retry schedule when it fails or ends.
-/// Dropping the slot stops the trace.
-struct SideTrace<T> {
-    kind: &'static SideTraceKind,
-    trace: Option<T>,
+/// A provider of the session, enabled at once or, when ETW refused, on a retry schedule: a
+/// second after, then twice as long after each refusal, up to five seconds. The session goes
+/// on counting bytes meanwhile.
+struct ProviderSlot {
+    kind: &'static ProviderKind,
+    enabled: bool,
     retry: RetrySchedule,
 }
 
-impl<T: SideSession> SideTrace<T> {
-    /// Starts the trace with `start` at `now`, and reports a failure.
+impl ProviderSlot {
+    /// Enables the provider with `providers` at `now`, and reports a refusal.
     fn start(
-        kind: &'static SideTraceKind,
+        kind: &'static ProviderKind,
+        providers: &impl Providers,
         sink: &EventSink,
         now: Instant,
-        start: impl FnOnce() -> Result<T, BackendError>,
     ) -> Self {
         let mut slot = Self {
             kind,
-            trace: None,
-            retry: side_trace_retry(),
+            enabled: false,
+            retry: RetrySchedule::new(Duration::from_secs(1), Duration::from_secs(5)),
         };
-        slot.attempt(sink, now, start, true);
+        slot.enable(providers, sink, now, true);
         slot
     }
 
-    /// Stops a trace whose processing ended and reports it, and starts the trace again with
-    /// `start` when a retry is due at `now`.
-    fn poll(
-        &mut self,
-        sink: &EventSink,
-        now: Instant,
-        start: impl FnOnce() -> Result<T, BackendError>,
-    ) {
-        if let Some(result) = self.trace.as_ref().and_then(T::processing_result) {
-            let label = self.kind.label;
-            let detail = match result {
-                Ok(()) => format!("{label} processing exited unexpectedly"),
-                Err(detail) => format!("{label} processing failed: {detail}"),
-            };
-            self.trace = None;
-            sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
-                source: self.kind.source.to_owned(),
-                detail,
-            }));
-            self.retry.failed(now);
-        }
-        if self.trace.is_none() && self.retry.due(now) {
-            self.attempt(sink, now, start, self.kind.report_failed_restarts);
+    /// Enables the provider with `providers` when a retry is due at `now`.
+    fn poll(&mut self, providers: &impl Providers, sink: &EventSink, now: Instant) {
+        if self.retry.due(now) {
+            self.enable(providers, sink, now, self.kind.report_refused_retries);
         }
     }
 
-    fn attempt(
-        &mut self,
-        sink: &EventSink,
-        now: Instant,
-        start: impl FnOnce() -> Result<T, BackendError>,
-        report: bool,
-    ) {
-        match start() {
-            Ok(trace) => {
-                self.trace = Some(trace);
-                self.retry = side_trace_retry();
-            }
+    fn enable(&mut self, providers: &impl Providers, sink: &EventSink, now: Instant, report: bool) {
+        match providers.enable(self.kind.label, self.kind.provider) {
+            Ok(()) => self.enabled = true,
             Err(error) => {
                 if report {
                     sink.emit(BackendEvent::Degraded(
@@ -375,18 +308,6 @@ impl<T: SideSession> SideTrace<T> {
                 self.retry.failed(now);
             }
         }
-    }
-
-    /// Whether the trace runs: it started, and its end has not been seen.
-    fn is_running(&self) -> bool {
-        self.trace.is_some()
-    }
-
-    /// Reports what the running trace lost, and returns whether it lost any.
-    fn report_losses(&mut self, sink: &EventSink) -> bool {
-        self.trace
-            .as_mut()
-            .is_some_and(|trace| trace.report_losses(sink))
     }
 }
 
@@ -423,70 +344,43 @@ fn start_or_poll_ip_helper<T>(
     }
 }
 
-/// A started kernel ETW session and the owner state its callbacks share.
-struct EtwStart {
-    kernel_trace: RunningTrace<KernelTrace>,
-    tcp_owners: Arc<ArcSwap<TcpOwnerSnapshot>>,
-    udp_owners: Arc<ArcSwap<UdpOwnerSnapshot>>,
-    flow_owners: Arc<Mutex<crate::flow_owner::FlowOwnerCache>>,
-    /// What the TCPIP source tells the kernel session (see [`OwnerFeed`]).
-    tcpip_owners: Arc<TcpipOwners>,
-}
-
 impl WindowsBackend {
-    /// Starts kernel ETW, then stops the sessions dead collectors left behind.
+    /// Starts the ETW session named `name`, whose callbacks share `owners`, then stops the
+    /// sessions dead collectors left behind.
     ///
-    /// The kernel session starts first. Only its start shows that this process may control
+    /// The session starts first. Only its start shows that this process may control
     /// ETW sessions on this system, so nothing is swept before it, except when it fails for
     /// want of a session slot: then the sweep runs, and the start is tried once more if the
     /// sweep stopped anything. After any other failure, an unelevated collector's among
     /// them, nothing is swept.
     ///
     /// Returns `None` when ETW is unavailable; the failure is reported only when `report`.
-    /// The kernel session drops the events of flows that stay on this host when
-    /// `ignore_loopback`.
+    /// The session drops the events of flows that stay on this host when `ignore_loopback`.
     fn start_etw(
         &self,
-        names: &SessionNames,
+        name: &str,
         sink: &EventSink,
+        owners: &SessionOwners,
         ignore_loopback: bool,
         report: bool,
-    ) -> Option<EtwStart> {
-        let degraded = |reason: DegradeReason| {
-            if report {
-                sink.emit(BackendEvent::Degraded(reason));
-            }
-        };
-        let tcp_owners = Arc::new(ArcSwap::from_pointee(TcpOwnerSnapshot::default()));
-        let udp_owners = Arc::new(ArcSwap::from_pointee(UdpOwnerSnapshot::default()));
-        let flow_owners = Arc::new(Mutex::new(crate::flow_owner::FlowOwnerCache::default()));
-        let tcpip_owners = Arc::new(TcpipOwners::default());
+    ) -> Option<RunningTrace> {
         // What a session before this one fell behind by says nothing of this one.
         ETW_CLOCK_LAG.reset();
-        let owners = KernelTraceOwners {
-            tcp: &tcp_owners,
-            udp: &udp_owners,
-            flows: &flow_owners,
-            tcpip: &tcpip_owners,
-        };
-        let start = || start_kernel_trace(names.kernel(), sink, &owners, ignore_loopback);
-        let kernel_trace = match start_sweeping_orphans("kernel ETW", start) {
-            Ok(trace) => trace,
-            Err(error) => {
-                degraded(error.degrade_reason(self.name()));
-                return None;
+        let start = || start_session(name, sink, owners, ignore_loopback);
+        match start_sweeping_orphans("kernel ETW", start) {
+            Ok(session) => {
+                // Before the providers are enabled, so that the places orphans take among each
+                // one's eight sessions are free.
+                sweep_orphaned_sessions();
+                Some(session)
             }
-        };
-        // Before the process and DNS sessions start, so the slots orphans hold are free for
-        // them.
-        sweep_orphaned_sessions();
-        Some(EtwStart {
-            kernel_trace,
-            tcp_owners,
-            udp_owners,
-            flow_owners,
-            tcpip_owners,
-        })
+            Err(error) => {
+                if report {
+                    sink.emit(BackendEvent::Degraded(error.degrade_reason(self.name())));
+                }
+                None
+            }
+        }
     }
 }
 

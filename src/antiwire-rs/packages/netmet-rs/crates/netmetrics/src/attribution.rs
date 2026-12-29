@@ -15,8 +15,9 @@ pub fn attribution_stats() -> AttributionStats {
 ///
 /// Call it after answering a DNS query on another process's behalf: the event
 /// naming the process that asked is then delivered within tens of
-/// milliseconds. Only the Windows DNS-Client trace buffers events this way;
-/// elsewhere, and while no trace is running, this does nothing.
+/// milliseconds, and so are the flows opened meanwhile. Only the Windows ETW
+/// session buffers events this way; elsewhere, and while no session is running,
+/// this does nothing.
 pub fn request_dns_event_flush() {
     #[cfg(windows)]
     crate::platform::request_dns_event_flush();

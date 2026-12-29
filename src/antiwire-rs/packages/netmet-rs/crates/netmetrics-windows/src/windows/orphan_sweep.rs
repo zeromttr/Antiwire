@@ -206,10 +206,10 @@ fn process_ids_within(first: usize, ceiling: usize) -> Option<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_names::{ROLES, SessionNames};
+    use crate::session_names::{next_session_name, session_name};
     use crate::windows::WindowsBackend;
     use crate::windows::fallback::IP_HELPER_SOURCE;
-    use crate::windows::{process_trace, tcpip_trace};
+    use crate::windows::kernel_trace::{SessionOwners, start_session};
     use ferrisetw::native::EvntraceNativeError;
     use ferrisetw::trace::TraceError;
     use netmetrics_core::DegradeReason;
@@ -227,7 +227,7 @@ mod tests {
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_SYSTEM_RESOURCES};
 
     fn native_error(code: windows::Win32::Foundation::WIN32_ERROR) -> EtwError {
-        // What ferrisetw 1.2.0 builds for a failed `StartTraceW` or `EnableTraceEx2`.
+        // What ferrisetw 1.2.0 builds for a failed `StartTraceW`.
         EtwError::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(
             std::io::Error::from_raw_os_error(code.to_hresult().0),
         )))
@@ -237,13 +237,9 @@ mod tests {
     fn only_the_out_of_slots_error_asks_for_a_sweep() {
         assert!(native_error(ERROR_NO_SYSTEM_RESOURCES).is_out_of_session_slots());
         assert!(!native_error(ERROR_ACCESS_DENIED).is_out_of_session_slots());
-        // The Win32 code itself is not what ferrisetw reports.
-        assert!(
-            !EtwError::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(
-                std::io::Error::from_raw_os_error(1450),
-            )))
-            .is_out_of_session_slots()
-        );
+        // What this crate's own `EnableTraceEx2` reports.
+        assert!(EtwError::Status(ERROR_NO_SYSTEM_RESOURCES).is_out_of_session_slots());
+        assert!(!EtwError::Status(ERROR_ACCESS_DENIED).is_out_of_session_slots());
         assert!(
             !EtwError::Native(TraceError::EtwNativeError(
                 EvntraceNativeError::AlreadyExist
@@ -357,20 +353,20 @@ mod tests {
             pid: 9_000,
             created: 0x01dc_0000_0000_0001,
         };
-        let mine = SessionNames::new(own, 0);
-        let reused = SessionNames::new(earlier_process_with_this_pid, 3);
-        let theirs = SessionNames::new(other, 1);
+        let mine = session_name(own, 0);
+        let reused = session_name(earlier_process_with_this_pid, 3);
+        let theirs = session_name(other, 1);
+        // One an earlier version of this crate started beside its kernel session.
+        let earlier_version = "NETMETRICS-9000-01DC000000000001-1-PROCESS";
         let sessions = [
             "NT Kernel Logger",
             "netmetrics",
             "netmetrics-dns",
             "netmetrics-process-0123456789abcdef",
-            mine.kernel(),
-            mine.dns(),
-            mine.process(),
-            reused.kernel(),
-            theirs.dns(),
-            "NETMETRICS-9000-01DC000000000001-1-PROCESS",
+            &mine,
+            &reused,
+            &theirs,
+            earlier_version,
         ]
         .map(str::to_owned)
         .to_vec();
@@ -378,15 +374,9 @@ mod tests {
         assert_eq!(
             sessions_of_other_owners(sessions, own),
             [
-                (
-                    reused.kernel().to_owned(),
-                    (own.pid, earlier_process_with_this_pid.created)
-                ),
-                (theirs.dns().to_owned(), (other.pid, other.created)),
-                (
-                    "NETMETRICS-9000-01DC000000000001-1-PROCESS".to_owned(),
-                    (other.pid, other.created)
-                ),
+                (reused, (own.pid, earlier_process_with_this_pid.created)),
+                (theirs, (other.pid, other.created)),
+                (earlier_version.to_owned(), (other.pid, other.created)),
             ]
         );
     }
@@ -454,33 +444,28 @@ mod tests {
     #[test]
     fn nothing_is_an_orphan_by_a_process_list_without_this_process() {
         let own = SessionOwnerId::current().expect("this process");
-        let exited = SessionNames::new(
+        let exited = session_name(
             SessionOwnerId {
                 pid: u32::MAX,
                 created: 0x01dc_0000_0000_0001,
             },
             0,
         );
-        let reused = SessionNames::new(
+        let reused = session_name(
             SessionOwnerId {
                 created: own.created - 1,
                 ..own
             },
             0,
         );
-        let candidates = || {
-            sessions_of_other_owners(
-                vec![exited.kernel().to_owned(), reused.dns().to_owned()],
-                own,
-            )
-        };
+        let candidates = || sessions_of_other_owners(vec![exited.clone(), reused.clone()], own);
         assert_eq!(candidates().len(), 2);
 
         // With this process in the list, both owners have exited: one identifier is
         // missing, and the other is this process's, which was created at another time.
         assert_eq!(
             orphaned_sessions(candidates(), &[0, 4, own.pid], own),
-            [exited.kernel(), reused.dns()]
+            [exited.clone(), reused.clone()]
         );
         // Without it, the same lists prove nothing.
         assert_eq!(
@@ -626,9 +611,8 @@ mod tests {
     }
 
     impl RunningBackend {
-        /// Starts a backend with DNS on, so it runs every session, and waits until one run
-        /// of this process has all of them listed that it did not have before.
-        /// Other tests in this process may start sessions of their own meanwhile.
+        /// Starts a backend with DNS on, and waits until this process has a session listed
+        /// that it did not have before.
         fn start() -> Self {
             let own = SessionOwnerId::current().expect("this process");
             let own = (own.pid, own.created);
@@ -684,24 +668,11 @@ mod tests {
                     !snapshot_only,
                     "kernel ETW did not start: run this ignored test from an elevated shell"
                 );
-                // A name ends `-<run>-<role>`, and the sessions of a run share its number.
-                let mut sessions_of_run = HashMap::<String, usize>::new();
-                for name in sessions_of(own) {
-                    if let Some(run) = name.rsplit('-').nth(1)
-                        && !before.contains(&name)
-                    {
-                        *sessions_of_run.entry(run.to_owned()).or_default() += 1;
-                    }
-                }
-                native
-                    && sessions_of_run
-                        .values()
-                        .any(|sessions| *sessions == sessions_per_collector())
+                native && sessions_of(own).iter().any(|name| !before.contains(name))
             });
             assert!(
                 started,
-                "no run of this process started {} sessions: before {before:?}, now {:?}",
-                sessions_per_collector(),
+                "no run of this process started a session: before {before:?}, now {:?}",
                 sessions_of(own)
             );
             backend
@@ -747,12 +718,6 @@ mod tests {
                 "the backend fell back to IP Helper"
             );
         }
-    }
-
-    /// How many sessions a collector with DNS on runs on this system: one for each role,
-    /// but TCPIP's below the build it starts on.
-    fn sessions_per_collector() -> usize {
-        ROLES.len() - usize::from(!tcpip_trace::runs_on_this_system())
     }
 
     /// The running sessions whose names say `owner` started them.
@@ -833,7 +798,7 @@ mod tests {
     }
 
     impl ChildCollector {
-        /// Starts the child and waits until its collector runs every session.
+        /// Starts the child and waits until its collector runs its session.
         fn spawn(test: &str) -> Self {
             // libtest names a unit test by its module path without the crate's name.
             let module = module_path!()
@@ -866,8 +831,8 @@ mod tests {
             collector.expect("ready");
             assert_eq!(
                 sessions_of(collector.owner).len(),
-                sessions_per_collector(),
-                "the child runs a session for each role"
+                1,
+                "a collector runs one session"
             );
             collector
         }
@@ -939,11 +904,11 @@ mod tests {
         );
         assert_eq!(
             sessions_of(owner).len(),
-            sessions_per_collector(),
+            1,
             "ETW sessions outlive the process that started them"
         );
 
-        // Its kernel session starts, then it sweeps, then it starts the others.
+        // Its session starts, then it sweeps, then it enables the session's providers.
         let backend = RunningBackend::start();
         assert!(
             sessions_end(owner),
@@ -973,7 +938,7 @@ mod tests {
         let stopped = sweep_orphaned_sessions();
         assert_eq!(
             sessions_of(owner).len(),
-            sessions_per_collector(),
+            1,
             "a sweep stopped a running collector's sessions (it reports {stopped} stopped)"
         );
 
@@ -997,7 +962,7 @@ mod tests {
     /// Plan test 5: a session whose name carries an identifier that is in use, with
     /// another creation time, was left by an earlier process with that identifier.
     #[test]
-    #[ignore = "requires Administrator; starts two process-image ETW sessions and sweeps"]
+    #[ignore = "requires Administrator; starts two ETW sessions and sweeps"]
     fn a_session_named_for_a_reused_identifier_is_swept_and_this_processes_own_is_not() {
         let _alone = one_sweep_test_at_a_time();
         let own = SessionOwnerId::current().expect("this process");
@@ -1005,32 +970,32 @@ mod tests {
             created: own.created - 1,
             ..own
         };
-        let genuine = SessionNames::for_run(own);
-        let orphaned = SessionNames::new(earlier_process_with_this_pid, 0);
+        let genuine = next_session_name(own);
+        let orphaned = session_name(earlier_process_with_this_pid, 0);
         let (sink, _receiver) = EventSink::channel(1024);
-        let mine = process_trace::start(genuine.process(), &sink).expect("this process's session");
-        let orphan = process_trace::start(orphaned.process(), &sink).expect("the orphan's session");
+        let start = |name: &str| start_session(name, &sink, &SessionOwners::new(), true);
+        let mine = start(&genuine).expect("this process's session");
+        let orphan = start(&orphaned).expect("the orphan's session");
         let running = list_sessions().expect("an elevated caller can list sessions");
-        assert!(running.iter().any(|name| name == genuine.process()));
-        assert!(running.iter().any(|name| name == orphaned.process()));
+        assert!(running.contains(&genuine));
+        assert!(running.contains(&orphaned));
 
         let stopped = sweep_orphaned_sessions();
 
         let running = list_sessions().expect("an elevated caller can list sessions");
         assert!(stopped >= 1, "the sweep stopped nothing");
         assert!(
-            !running.iter().any(|name| name == orphaned.process()),
+            !running.contains(&orphaned),
             "the reused identifier's session is still running"
         );
         assert!(
-            running.iter().any(|name| name == genuine.process()),
+            running.contains(&genuine),
             "the sweep stopped this process's own session"
         );
-        mine.trace
-            .stop()
+        mine.stop()
             .expect("this process's session is still its own to stop");
         // The sweep stopped this one's session already, so its own stop has nothing left
         // to stop.
-        let _ = orphan.trace.stop();
+        let _ = orphan.stop();
     }
 }

@@ -1,23 +1,28 @@
-//! DNS-Client tracing, caller recovery, and DNS answer decoding.
+//! DNS-Client events: caller recovery, and DNS answer decoding.
 
-use super::flush::{DNS_EVENTS, FlushedTrace};
-use super::orphan_sweep::start_sweeping_orphans;
-use super::session::{SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
+use super::session::{ManifestProvider, report_decode_error_once};
 use super::session_clock::SessionClock;
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
-use ferrisetw::provider::{EventFilter, Provider};
+use ferrisetw::provider::Provider;
 use ferrisetw::schema_locator::SchemaLocator;
-use ferrisetw::trace::UserTrace;
 use netmetrics_core::{
     DnsCallerIdentity, DnsCallerObservation, DnsCallerRecovery, DnsCorrelationId, DnsEventKind,
     DnsQueryObservation, parse_dns_result_addresses_with_ttl,
 };
-use netmetrics_sys::{BackendError, BackendEvent, EventSink};
+use netmetrics_sys::{BackendEvent, EventSink};
 use std::net::IpAddr;
 use std::sync::Arc;
+use windows::core::GUID;
 
-const DNS_CLIENT_GUID: &str = "1c95126e-7eea-49a9-a3fe-a378b03ddb4d";
+/// Microsoft-Windows-DNS-Client: each of [`DNS_CLIENT_EVENT_IDS`], whatever its keywords, up to
+/// verbose, the highest level.
+pub(super) const DNS_CLIENT: ManifestProvider = ManifestProvider::new(
+    GUID::from_u128(0x1c95_126e_7eea_49a9_a3fe_a378_b03d_db4d),
+    5,
+    0,
+    &DNS_CLIENT_EVENT_IDS,
+);
 
 /// DNS-Client event ids worth decoding.
 ///
@@ -26,7 +31,7 @@ const DNS_CLIENT_GUID: &str = "1c95126e-7eea-49a9-a3fe-a378b03ddb4d";
 /// events additionally carry `ClientPID` (and often `QueryBlob`), so they feed
 /// caller correlation even when the query's request/completion pair was missed
 /// or its schema carried no caller. Names come from `QueryName` or `Name`.
-pub(super) const DNS_CLIENT_EVENT_IDS: [u16; 25] = [
+const DNS_CLIENT_EVENT_IDS: [u16; 25] = [
     1013, // name resolution timed out (no servers)
     1014, // name resolution timed out (no servers, System channel)
     1015, // name resolution timed out (single server)
@@ -54,29 +59,13 @@ pub(super) const DNS_CLIENT_EVENT_IDS: [u16; 25] = [
     3023, // initiating resolver operation
 ];
 
-/// Starts the DNS-Client trace. When no more sessions can enable the provider, it stops the
-/// sessions dead collectors left behind and tries once more.
-pub(super) fn start_dns_trace(name: &str, sink: &EventSink) -> Result<FlushedTrace, BackendError> {
-    let trace = start_sweeping_orphans("DNS-Client ETW", || {
-        start_trace(
-            |clock| UserTrace::new().enable(dns_provider(sink, clock)),
-            name,
-            SIDE_TRACE_BUFFER_MB,
-            "netmetrics-etw-dns",
-        )
-    })?;
-    Ok(FlushedTrace::new(trace, name, &DNS_EVENTS))
-}
-
-/// The DNS-Client provider, with a callback that decodes its events into `sink`, timed by
-/// `clock`.
-fn dns_provider(sink: &EventSink, clock: &Arc<SessionClock>) -> Provider {
+/// The callback of [`DNS_CLIENT`], which decodes its events into `sink`, timed by `clock`.
+pub(super) fn provider(sink: &EventSink, clock: &Arc<SessionClock>) -> Provider {
     let mut reported = false;
     let sink = sink.clone();
     let clock = Arc::clone(clock);
     let mut recovery = DnsCallerRecovery::default();
-    Provider::by_guid(DNS_CLIENT_GUID)
-        .add_filter(EventFilter::ByEventIds(DNS_CLIENT_EVENT_IDS.to_vec()))
+    Provider::by_guid(DNS_CLIENT.guid())
         .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
             if decode_dns_events(record, locator, &clock, &mut recovery, &sink).is_err() {
                 report_decode_error_once(&sink, &mut reported, "windows-dns-client", || {
@@ -108,7 +97,7 @@ fn decode_dns_events(
     sink: &EventSink,
 ) -> Result<(), ()> {
     let event_id = record.event_id();
-    if !DNS_CLIENT_EVENT_IDS.contains(&event_id) {
+    if !DNS_CLIENT.reads(event_id) {
         return Ok(());
     }
     let schema = locator.event_schema(record).map_err(|_| ())?;

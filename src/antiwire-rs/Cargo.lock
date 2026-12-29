@@ -224,6 +224,7 @@ dependencies = [
 name = "antiwire-enforce"
 version = "0.1.2"
 dependencies = [
+ "antiwire-enforce",
  "antiwire-policy",
  "firew-rs",
  "ipnet",

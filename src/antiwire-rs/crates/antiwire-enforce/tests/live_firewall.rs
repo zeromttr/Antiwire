@@ -1,5 +1,8 @@
 //! Live firewall integration tests (elevated privileges required).
+//!
+//! Each names its rules by a prefix of its own, so an installed daemon keeps its rules.
 
+use antiwire_enforce::test_support::HostFirewall;
 use antiwire_enforce::{DohBlock, EnforcementClient};
 use antiwire_policy::{
     CountrySnapshot, RuleDirection, RuleSnapshot, TargetType, UserRule, Verdict,
@@ -22,11 +25,16 @@ fn cap_address_sets_at_three() {
     });
 }
 
+fn start(firewall: &HostFirewall, data_dir: &tempfile::TempDir) -> EnforcementClient {
+    let client = firewall.client(data_dir.path()).expect("firewall worker");
+    client.start().expect("start");
+    client
+}
+
 /// A started client whose data directory lasts until the test ends.
 fn started_client() -> (tempfile::TempDir, EnforcementClient) {
     let data_dir = tempfile::tempdir().expect("data directory");
-    let client = EnforcementClient::try_new(data_dir.path()).expect("firewall worker");
-    client.start().expect("start");
+    let client = start(&HostFirewall::isolated(), &data_dir);
     (data_dir, client)
 }
 
@@ -72,17 +80,15 @@ fn live_pf_runs_for_as_long_as_rules_may_be_installed() {
     let before = pf_is_enabled();
     println!("pf enabled before the test: {before}");
 
-    let (data_dir, client) = started_client();
+    let firewall = HostFirewall::isolated();
+    let data_dir = tempfile::tempdir().expect("data directory");
+    let next = || start(&firewall, &data_dir);
+    let client = next();
     assert!(pf_is_enabled(), "started");
     client.close(true).expect("persistent stop");
     drop(client);
     assert!(pf_is_enabled(), "rules that stay installed need pf");
 
-    let next = || {
-        let client = EnforcementClient::try_new(data_dir.path()).expect("firewall worker");
-        client.start().expect("start");
-        client
-    };
     let client = next();
     client.close(false).expect("stop");
     drop(client);
@@ -91,7 +97,9 @@ fn live_pf_runs_for_as_long_as_rules_may_be_installed() {
     // A daemon that is killed releases nothing. What it leaves is the reaper's to clean up.
     std::mem::forget(next());
     assert!(pf_is_enabled(), "killed");
-    antiwire_enforce::purge_ephemeral_rules(data_dir.path()).expect("purge");
+    firewall
+        .purge_ephemeral_rules(data_dir.path())
+        .expect("purge");
     assert_eq!(pf_is_enabled(), before, "after a daemon that was killed");
 }
 
@@ -104,6 +112,22 @@ fn live_doh_block_rules() {
         .expect("doh block");
     client.set_doh_block(None).expect("remove");
     client.stop().expect("stop");
+}
+
+/// These tests run beside an installed daemon, and must not remove its rules.
+#[test]
+#[ignore = "requires administrator or root and native firewall access"]
+fn live_a_test_leaves_the_rules_of_others() {
+    let (_other_dir, other) = started_client();
+    other.remove_all_managed().expect("claim the prefix");
+    other.set_rule(country(1, "ZZ", 1)).expect("rule");
+
+    let (_data_dir, client) = started_client();
+    client.remove_all_managed().expect("remove all");
+    client.stop().expect("stop");
+
+    assert_eq!(other.check_rules().expect("check"), 0, "rules put back");
+    other.stop().expect("stop");
 }
 
 /// A documentation address, which nothing answers at.

@@ -1,6 +1,6 @@
-//! The names of a collector's ETW sessions, and the process each name says owns it.
+//! The name of a collector's ETW session, and the process the name says owns it.
 //!
-//! A session is named `netmetrics-<pid>-<created>-<run>-<role>`, after the process that
+//! A session is named `netmetrics-<pid>-<created>-<run>-kernel`, after the process that
 //! started it, so two collectors never share a name, in one process or in two, and a
 //! session whose owning process has exited can be told from a live one by its name alone.
 //!
@@ -10,20 +10,19 @@
 //! use a GUID or other non-deterministic or non-descriptive value. Do not append random
 //! digits to make your session name unique." These names differ from run to run, which
 //! departs from the letter of that advice on purpose. They keep what it is for: the name
-//! says who owns the session, a collector has one set of sessions, and every start stops
-//! the sessions dead collectors left behind.
+//! says who owns the session, a collector has one session, and every start stops the
+//! sessions dead collectors left behind.
 
 use crate::process_image::own_creation_time;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The first field of every session name this crate starts.
 const PREFIX: &str = "netmetrics";
-const KERNEL_ROLE: &str = "kernel";
-const DNS_ROLE: &str = "dns";
-const PROCESS_ROLE: &str = "process";
-const TCPIP_ROLE: &str = "tcpip";
-/// The role of each session a collector's run may start, the last field of its name.
-pub(crate) const ROLES: [&str; 4] = [KERNEL_ROLE, DNS_ROLE, PROCESS_ROLE, TCPIP_ROLE];
+/// The last field of a session's name: a system logger, which records the kernel's own events.
+const ROLE: &str = "kernel";
+/// The last fields known: [`ROLE`], and those of the sessions a collector of an earlier version
+/// of this crate starts beside its kernel one, which are swept like any other's.
+const KNOWN_ROLES: [&str; 4] = [ROLE, "dns", "process", "tcpip"];
 
 /// The process that owns a session: its identifier and its creation time.
 ///
@@ -63,7 +62,10 @@ impl SessionOwnerId {
         if fields.next().is_some() || !prefix.eq_ignore_ascii_case(PREFIX) {
             return None;
         }
-        if !ROLES.iter().any(|known| role.eq_ignore_ascii_case(known)) {
+        if !KNOWN_ROLES
+            .iter()
+            .any(|known| role.eq_ignore_ascii_case(known))
+        {
             return None;
         }
         let pid = decimal(pid)?;
@@ -85,56 +87,24 @@ fn decimal(digits: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// The three session names of one [`crate::WindowsBackend`] run.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SessionNames {
-    kernel: String,
-    dns: String,
-    process: String,
-    tcpip: String,
+/// The session name of a new [`crate::WindowsBackend`] run by `owner`. Each call takes the next
+/// run number, so two collectors in one process get different names. A run takes its name once,
+/// and keeps it for every retry it makes.
+pub(crate) fn next_session_name(owner: SessionOwnerId) -> String {
+    static NEXT_RUN: AtomicU32 = AtomicU32::new(0);
+    session_name(owner, NEXT_RUN.fetch_add(1, Ordering::Relaxed))
 }
 
-impl SessionNames {
-    /// The names of a new run by `owner`. Each call takes the next run number, so two
-    /// collectors in one process get different names, and one run keeps its names for
-    /// every retry it makes.
-    pub(crate) fn for_run(owner: SessionOwnerId) -> Self {
-        static NEXT_RUN: AtomicU32 = AtomicU32::new(0);
-        Self::new(owner, NEXT_RUN.fetch_add(1, Ordering::Relaxed))
-    }
-
-    /// At most 57 ASCII characters each, well inside the 200 `ferrisetw` 1.2 accepts.
-    pub(crate) fn new(owner: SessionOwnerId, run: u32) -> Self {
-        let SessionOwnerId { pid, created } = owner;
-        let name = |role: &str| format!("{PREFIX}-{pid}-{created:016x}-{run}-{role}");
-        Self {
-            kernel: name(KERNEL_ROLE),
-            dns: name(DNS_ROLE),
-            process: name(PROCESS_ROLE),
-            tcpip: name(TCPIP_ROLE),
-        }
-    }
-
-    pub(crate) fn kernel(&self) -> &str {
-        &self.kernel
-    }
-
-    pub(crate) fn dns(&self) -> &str {
-        &self.dns
-    }
-
-    pub(crate) fn process(&self) -> &str {
-        &self.process
-    }
-
-    pub(crate) fn tcpip(&self) -> &str {
-        &self.tcpip
-    }
+/// The session name of the run numbered `run` by `owner`: at most 56 ASCII characters, well
+/// inside the 200 `ferrisetw` 1.2 accepts.
+pub(crate) fn session_name(owner: SessionOwnerId, run: u32) -> String {
+    let SessionOwnerId { pid, created } = owner;
+    format!("{PREFIX}-{pid}-{created:016x}-{run}-{ROLE}")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionNames, SessionOwnerId};
+    use super::{KNOWN_ROLES, SessionOwnerId, next_session_name, session_name};
 
     const OWNER: SessionOwnerId = SessionOwnerId {
         pid: 4_242,
@@ -142,63 +112,53 @@ mod tests {
     };
 
     #[test]
-    fn every_role_names_its_owner() {
-        let names = SessionNames::new(OWNER, 7);
-        assert_eq!(names.kernel(), "netmetrics-4242-01dc6f3a9b2c4d5e-7-kernel");
-        assert_eq!(names.dns(), "netmetrics-4242-01dc6f3a9b2c4d5e-7-dns");
-        assert_eq!(
-            names.process(),
-            "netmetrics-4242-01dc6f3a9b2c4d5e-7-process"
-        );
-        assert_eq!(names.tcpip(), "netmetrics-4242-01dc6f3a9b2c4d5e-7-tcpip");
-        for name in [names.kernel(), names.dns(), names.process(), names.tcpip()] {
+    fn a_session_names_its_owner() {
+        let name = session_name(OWNER, 7);
+        assert_eq!(name, "netmetrics-4242-01dc6f3a9b2c4d5e-7-kernel");
+        for name in [name.to_ascii_uppercase(), name] {
             assert_eq!(
-                SessionOwnerId::parse(name),
-                Some((OWNER.pid, OWNER.created))
-            );
-            assert_eq!(
-                SessionOwnerId::parse(&name.to_ascii_uppercase()),
+                SessionOwnerId::parse(&name),
                 Some((OWNER.pid, OWNER.created)),
                 "ETW compares session names without case"
             );
         }
     }
 
+    /// The sessions of a collector that ran one for each source are known by their names.
     #[test]
-    fn the_longest_name_is_57_ascii_characters() {
-        let owner = SessionOwnerId {
-            pid: u32::MAX,
-            created: u64::MAX,
-        };
-        let names = SessionNames::new(owner, u32::MAX);
-        assert_eq!(names.process().len(), 57);
-        for name in [names.kernel(), names.dns(), names.process(), names.tcpip()] {
-            assert!(name.is_ascii() && name.len() <= 57, "{name}");
-            assert_eq!(SessionOwnerId::parse(name), Some((u32::MAX, u64::MAX)));
+    fn the_sessions_of_an_earlier_version_name_their_owner() {
+        for role in KNOWN_ROLES {
+            assert_eq!(
+                SessionOwnerId::parse(&format!("netmetrics-4242-01dc6f3a9b2c4d5e-7-{role}")),
+                Some((OWNER.pid, OWNER.created))
+            );
         }
     }
 
     #[test]
-    fn each_run_of_this_process_gets_its_own_names() {
+    fn the_longest_name_is_56_ascii_characters() {
+        let owner = SessionOwnerId {
+            pid: u32::MAX,
+            created: u64::MAX,
+        };
+        let name = session_name(owner, u32::MAX);
+        assert!(name.is_ascii());
+        assert_eq!(name.len(), 56);
+        assert_eq!(SessionOwnerId::parse(&name), Some((u32::MAX, u64::MAX)));
+    }
+
+    #[test]
+    fn each_run_of_this_process_gets_its_own_name() {
         let owner = SessionOwnerId::current().expect("this process");
         assert_eq!(owner.pid, std::process::id());
-        let first = SessionNames::for_run(owner);
-        let second = SessionNames::for_run(owner);
-        let all = [
-            first.kernel(),
-            first.dns(),
-            first.process(),
-            second.kernel(),
-            second.dns(),
-            second.process(),
-        ];
-        for (index, name) in all.iter().enumerate() {
+        let [first, second] = [next_session_name(owner), next_session_name(owner)];
+        for name in [&first, &second] {
             assert_eq!(
                 SessionOwnerId::parse(name),
                 Some((owner.pid, owner.created))
             );
-            assert!(!all[..index].contains(name), "{name} is used twice");
         }
+        assert_ne!(first, second);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use antiwire_policy::UserRule;
 
 use crate::filter::{DohBlock, FirewallFilter};
 use crate::firew::FirewFilter;
-use crate::{EnforceError, Result, packet_filter};
+use crate::{EnforceError, MANAGER_PREFIX, Result, packet_filter};
 
 const COMMAND_QUEUE_CAPACITY: usize = 256;
 
@@ -114,7 +114,10 @@ impl EnforcementClient {
     ///
     /// Returns an error if the worker thread cannot be created.
     pub fn try_new(data_dir: &Path) -> Result<Self> {
-        Self::spawn(FirewFilter::new(packet_filter::on_host(data_dir)))
+        Self::spawn(FirewFilter::new(
+            MANAGER_PREFIX,
+            packet_filter::on_host(data_dir),
+        ))
     }
 
     #[cfg(any(test, feature = "test-support"))]

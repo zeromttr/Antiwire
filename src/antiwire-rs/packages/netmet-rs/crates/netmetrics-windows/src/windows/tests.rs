@@ -1,4 +1,4 @@
-use super::dns_trace::{DNS_CLIENT_EVENT_IDS, classify_dns_caller};
+use super::dns_trace::classify_dns_caller;
 use super::fallback::{IP_HELPER_SOURCE, IpHelperFallback};
 #[cfg(target_arch = "x86_64")]
 use super::network::PreferredOwner;
@@ -9,8 +9,8 @@ use super::network::{
     tuple_is_reversed, udp_owner, udp_table_owner, unknown_cause, users_disagree,
 };
 use super::session::{
-    EtwError, KERNEL_TRACE_BUFFER_MB, LossWatch, ProcessingWorker, SIDE_TRACE_BUFFER_MB,
-    SessionLosses, etw_trace_properties, failed_start_may_own_session, session_losses,
+    EtwError, LossWatch, ProcessingWorker, SessionLosses, etw_trace_properties,
+    failed_start_may_own_session, session_losses,
 };
 use super::*;
 use crate::owner_module::tests::at;
@@ -18,11 +18,16 @@ use crate::owner_module::{OwnedSocket, UdpOwnerSnapshot};
 use ferrisetw::native::EvntraceNativeError;
 use ferrisetw::trace::{LoggingMode, TraceError};
 use netmetrics_core::test_support::moment;
-use netmetrics_core::{DnsCallerIdentity, FlowKey};
+use netmetrics_core::{ClosedUdpSocket, DnsCallerIdentity, FlowKey, ProcessInfo};
 use netmetrics_sys::BackendErrorKind;
-use std::net::{IpAddr, Ipv4Addr};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::Path;
+use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
 use std::thread;
+use windows::core::GUID;
 
 #[test]
 fn ip_helper_fallback_yields_to_etw_retries_without_reannouncing_sockets() {
@@ -615,7 +620,7 @@ fn absent_connid_leaves_attribution_to_owner_evidence() {
 /// Another try of a connection that failed to connect is no connection, over IPv4 or IPv6.
 ///
 /// The regression this guards: it opened a flow, reported as a connection though none was
-/// made, after waiting out the hold's limit for a start key only what connects is given.
+/// made.
 #[test]
 fn a_connect_attempt_made_again_opens_no_flow() {
     for opcode in [16, 32] {
@@ -782,10 +787,7 @@ fn the_requester_is_the_client_pid_or_the_header_only_for_3008_v0() {
     for (event_id, version, header_pid, client_pid, requesting_pid) in
         header_only.into_iter().chain(with_client_pid)
     {
-        assert!(
-            DNS_CLIENT_EVENT_IDS.contains(&event_id),
-            "{event_id} is decoded"
-        );
+        assert!(DNS_CLIENT.reads(event_id), "{event_id} is decoded");
         assert_eq!(
             classify_dns_caller(event_id, version, header_pid, client_pid),
             DnsCallerIdentity {
@@ -828,7 +830,15 @@ fn a_refused_caller_is_told_apart_by_the_error_code_not_its_text() {
             BackendErrorKind::PermissionDenied,
         ),
         (
+            EtwError::Status(ERROR_ACCESS_DENIED),
+            BackendErrorKind::PermissionDenied,
+        ),
+        (
             hresult(ERROR_NO_SYSTEM_RESOURCES),
+            BackendErrorKind::SessionLost,
+        ),
+        (
+            EtwError::Status(ERROR_NO_SYSTEM_RESOURCES),
             BackendErrorKind::SessionLost,
         ),
         (
@@ -944,38 +954,20 @@ fn a_session_loses_each_event_and_at_least_one_per_buffer() {
     assert_eq!(watch.since_last(lost(9, 3)), 0, "nothing new was lost");
 }
 
-/// The buffer count covers the memory asked for, rounded up, never below two buffers
-/// nor above 1,024, and the maximum is twice the minimum under the same ceiling.
+/// The order of the session's events rests on its processors sharing one buffer.
 #[test]
-fn etw_buffer_counts_cover_the_memory_asked_for_within_their_bounds() {
-    for (megabytes, min_buffer, max_buffer) in [
-        (0, 2, 4),
-        (1, 16, 32),
-        (SIDE_TRACE_BUFFER_MB, 128, 256),
-        (KERNEL_TRACE_BUFFER_MB, 512, 1024),
-        (64, 1024, 1024),
-        (u32::MAX, 1024, 1024),
-    ] {
-        let properties = etw_trace_properties(megabytes);
-        assert_eq!(
-            (properties.min_buffer, properties.max_buffer),
-            (min_buffer, max_buffer),
-            "{megabytes} MB"
-        );
-    }
-}
-
-/// Process progress and TCPIP confirmation both require shared buffering.
-#[test]
-fn etw_sessions_are_real_time_with_shared_buffers() {
-    for megabytes in [SIDE_TRACE_BUFFER_MB, KERNEL_TRACE_BUFFER_MB] {
-        assert_eq!(
-            etw_trace_properties(megabytes).log_file_mode,
-            LoggingMode::EVENT_TRACE_REAL_TIME_MODE
-                | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
-            "{megabytes} MB"
-        );
-    }
+fn the_session_is_real_time_with_shared_buffers() {
+    let properties = etw_trace_properties();
+    assert_eq!(
+        properties.log_file_mode,
+        LoggingMode::EVENT_TRACE_REAL_TIME_MODE
+            | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING
+    );
+    assert_eq!(
+        (properties.min_buffer, properties.max_buffer),
+        (512, 1_024),
+        "32 MB of 64 KB buffers, and as much again"
+    );
 }
 
 /// An event's own PID and the owner recorded for its flow disagree only when both are user
@@ -1037,18 +1029,44 @@ fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
     }
 }
 
-/// A side session whose processing has ended when `ended` holds a result.
-struct FakeSession {
-    ended: Option<Result<(), String>>,
+/// Stands in for a session that providers are enabled in.
+#[derive(Default)]
+pub(super) struct FakeSession {
+    /// Whether it refuses to enable any.
+    pub(super) refuses: Cell<bool>,
+    /// How often it was asked to enable one.
+    pub(super) asked: Cell<usize>,
+    /// Those enabled.
+    pub(super) enabled: RefCell<Vec<GUID>>,
 }
 
-impl SideSession for FakeSession {
-    fn processing_result(&self) -> Option<Result<(), String>> {
-        self.ended.clone()
+impl FakeSession {
+    pub(super) fn refusing() -> Self {
+        Self {
+            refuses: Cell::new(true),
+            ..Self::default()
+        }
+    }
+}
+
+impl Providers for FakeSession {
+    fn enable(&self, label: &str, provider: &ManifestProvider) -> Result<(), BackendError> {
+        self.asked.set(self.asked.get() + 1);
+        if self.refuses.get() {
+            return Err(BackendError::new(
+                BackendErrorKind::SessionLost,
+                label,
+                "no slot",
+            ));
+        }
+        self.enabled.borrow_mut().push(provider.guid());
+        Ok(())
     }
 
-    fn report_losses(&mut self, _sink: &EventSink) -> bool {
-        false
+    fn disable(&self, provider: &ManifestProvider) {
+        self.enabled
+            .borrow_mut()
+            .retain(|enabled| *enabled != provider.guid());
     }
 }
 
@@ -1062,38 +1080,32 @@ fn degraded(receiver: &Receiver<BackendEvent>) -> Vec<DegradeReason> {
         .collect()
 }
 
+/// A provider ETW refuses is asked for again after 1 s, then 2 s, then 4 s, then every 5 s,
+/// until it is enabled. The refusal is reported under its backend, and those that follow only
+/// for a provider that says so.
 #[test]
-fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
-    let refused = || {
-        Err::<FakeSession, _>(BackendError::new(
-            BackendErrorKind::SessionLost,
-            "test ETW",
-            "no slot",
-        ))
-    };
+fn a_refused_provider_is_enabled_again_on_a_schedule() {
     let lost = |backend: &str| DegradeReason::SessionLost {
         backend: backend.to_owned(),
         detail: "no slot".to_owned(),
     };
     let second = Duration::from_secs(1);
-    for (kind, reports_restarts) in [(&PROCESS_IMAGE, false), (&DNS_CLIENT, true)] {
+    for (kind, reports_retries) in [(&PROCESS_EVENTS, false), (&DNS_EVENTS, true)] {
         let (sink, receiver) = EventSink::channel(64);
-        let start = Instant::now();
-        let mut slot = SideTrace::start(kind, &sink, start, refused);
-        assert!(!slot.is_running());
+        let session = FakeSession::refusing();
+        let mut at = Instant::now();
+        let mut slot = ProviderSlot::start(kind, &session, &sink, at);
+        assert!(!slot.enabled);
         assert_eq!(degraded(&receiver), [lost(kind.backend)], "{}", kind.label);
 
-        // Retries come after 1 s, then 2 s, then 4 s, then every 5 s.
-        let mut at = start;
-        for wait in [1, 2, 4, 5, 5] {
-            slot.poll(
-                &sink,
-                at + (second * wait).saturating_sub(Duration::from_millis(1)),
-                || panic!("{}: a retry came early", kind.label),
-            );
+        for (tried, wait) in [1, 2, 4, 5, 5].into_iter().enumerate() {
+            let early = (second * wait).saturating_sub(Duration::from_millis(1));
+            slot.poll(&session, &sink, at + early);
+            assert_eq!(session.asked.get(), tried + 1, "{}: too early", kind.label);
             at += second * wait;
-            slot.poll(&sink, at, refused);
-            let expected = if reports_restarts {
+            slot.poll(&session, &sink, at);
+            assert_eq!(session.asked.get(), tried + 2, "{}: due", kind.label);
+            let expected = if reports_retries {
                 vec![lost(kind.backend)]
             } else {
                 Vec::new()
@@ -1101,31 +1113,320 @@ fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
             assert_eq!(degraded(&receiver), expected, "{}", kind.label);
         }
 
-        slot.poll(&sink, at + second * 5, || Ok(FakeSession { ended: None }));
-        assert!(slot.is_running());
-        slot.poll(&sink, at + second * 60, || {
-            panic!("a running trace is not restarted")
-        });
+        session.refuses.set(false);
+        slot.poll(&session, &sink, at + second * 5);
+        assert!(slot.enabled);
+        slot.poll(&session, &sink, at + second * 60);
+        assert_eq!(*session.enabled.borrow(), [kind.provider.guid()], "once");
         assert_eq!(degraded(&receiver), []);
-
-        // A trace that ends is reported under its source and tried again a second later,
-        // whatever the waits before it started had grown to.
-        slot.trace = Some(FakeSession {
-            ended: Some(Err("buffers lost".to_owned())),
-        });
-        let ended = at + second * 100;
-        slot.poll(&sink, ended, || panic!("no retry before the first wait"));
-        assert!(!slot.is_running());
-        assert_eq!(
-            degraded(&receiver),
-            [DegradeReason::SourceUnavailable {
-                source: kind.source.to_owned(),
-                detail: format!("{} processing failed: buffers lost", kind.label),
-            }]
-        );
-        slot.poll(&sink, ended + second, || Ok(FakeSession { ended: None }));
-        assert!(slot.is_running());
     }
+}
+
+/// A running session of this process's own, whose callbacks share `owners`, that records the
+/// kernel's network events and those of `providers`.
+pub(super) fn live_session(
+    sink: &EventSink,
+    owners: &SessionOwners,
+    providers: &[&ManifestProvider],
+) -> RunningTrace {
+    let owner = SessionOwnerId::current().expect("this process");
+    let session = start_session(&next_session_name(owner), sink, owners, false)
+        .expect("the session starts: run this ignored test from an elevated shell");
+    for provider in providers {
+        session::enable(session.name(), provider).expect("ETW enables the provider");
+    }
+    session
+}
+
+/// Set in a child to the TCP and UDP addresses it is to use, separated by a comma.
+const CHILD_PEERS: &str = "NETMETRICS_TEST_ORDER_PEERS";
+
+/// What the child does: connects and sends, exchanges datagrams, and exits with its sockets
+/// just closed and answers to it still on their way.
+fn act_as_child(peers: &str) {
+    let (tcp, udp) = peers.split_once(',').expect("two addresses");
+    let mut stream = TcpStream::connect(tcp).expect("connect");
+    std::io::Write::write_all(&mut stream, &[7; 64]).expect("send");
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    for _ in 0..3 {
+        socket.send_to(&[7; 64], udp).expect("send a datagram");
+    }
+    socket.recv(&mut [0; 64]).expect("an answer");
+}
+
+/// Stops a backend when dropped, so that a failed assertion does not leave it running.
+struct StopOnDrop(StopFlag);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Serves the connections and the datagrams of the child processes, on threads that run until the
+/// test ends, and returns the two addresses for [`CHILD_PEERS`].
+fn serve_children() -> String {
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listen");
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let address = |of: std::io::Result<SocketAddr>| of.expect("its address").to_string();
+    let peers = format!(
+        "{},{}",
+        address(tcp.local_addr()),
+        address(udp.local_addr())
+    );
+    // Neither thread ends before the test does.
+    thread::spawn(move || {
+        for stream in tcp.incoming().flatten() {
+            thread::spawn(move || std::io::copy(&mut &stream, &mut std::io::sink()));
+        }
+    });
+    thread::spawn(move || {
+        let mut received = [0; 64];
+        loop {
+            // An answer to a socket that closed makes the next receive fail.
+            if let Ok((_, from)) = udp.recv_from(&mut received) {
+                for _ in 0..8 {
+                    let _ = udp.send_to(&received, from);
+                }
+            }
+        }
+    });
+    peers
+}
+
+/// Receives into `events` until the close of a socket this binds and closes comes, which it does
+/// once TCPIP is read, and after all that was logged before.
+fn drain_to_a_close(receiver: &Receiver<BackendEvent>, events: &mut Vec<BackendEvent>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = probe.local_addr().expect("its address").port();
+        drop(probe);
+        let next = Instant::now() + Duration::from_secs(2);
+        while let Ok(event) = receiver.recv_timeout(next.saturating_duration_since(Instant::now()))
+        {
+            let done = matches!(&event, BackendEvent::UdpClosed(closed)
+                if closed.local_port == port && closed.pid == std::process::id());
+            events.push(event);
+            if done {
+                return;
+            }
+        }
+    }
+    panic!("TCPIP is not read: {:?}", events.last());
+}
+
+/// Runs this test as [`act_as_child`] in many short processes, several at once, and returns how
+/// many.
+fn run_children(peers: &str) -> usize {
+    const THREADS: usize = 4;
+    const PER_THREAD: usize = 25;
+
+    let name = module_path!().split_once("::").expect("inside the crate").1;
+    let name = format!(
+        "{name}::a_session_delivers_what_names_a_flow_before_the_flow_and_its_close_after_it"
+    );
+    thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                for _ in 0..PER_THREAD {
+                    let ran =
+                        std::process::Command::new(std::env::current_exe().expect("this test"))
+                            .args(["--exact", &name, "--ignored", "--test-threads=1"])
+                            .env(CHILD_PEERS, peers)
+                            .stdout(std::process::Stdio::null())
+                            .status();
+                    assert!(ran.expect("child").success());
+                }
+            });
+        }
+    });
+    THREADS * PER_THREAD
+}
+
+/// What a collector's backend reports of many child processes ([`run_children`]), in the order it
+/// does, and how many ran.
+fn events_of_children() -> (Vec<BackendEvent>, usize) {
+    let peers = serve_children();
+    let (sink, receiver) = EventSink::channel(1 << 20);
+    let stop = StopOnDrop(StopFlag::new());
+    let backend = {
+        let stop = stop.0.clone();
+        let config = BackendConfig {
+            poll_interval_ms: 1_000,
+            dns_hints: true,
+            ignore_loopback: false,
+        };
+        thread::spawn(move || WindowsBackend.run(&config, sink, stop))
+    };
+    let mut events = Vec::new();
+    drain_to_a_close(&receiver, &mut events);
+    events.clear();
+    let ran = run_children(&peers);
+    drain_to_a_close(&receiver, &mut events);
+    drop(stop);
+    backend
+        .join()
+        .expect("backend thread")
+        .expect("the backend stops cleanly");
+    (events, ran)
+}
+
+/// What a session has told of a child process so far.
+struct Child {
+    pid: u32,
+    started: bool,
+    connected: bool,
+    datagrams: usize,
+    /// When its UDP socket closed.
+    closed_at: Option<Instant>,
+    stopped: bool,
+}
+
+/// The children `events` tell the start of, none of them heard of yet, by their start keys: Windows
+/// gives a PID to another process as soon as it is free.
+fn children_in(events: &[BackendEvent]) -> HashMap<u64, Child> {
+    let this_test = std::env::current_exe().expect("this test");
+    let is_child = |process: &ProcessInfo| {
+        process.pid != std::process::id()
+            && Path::new(&process.identity.executable).file_name() == this_test.file_name()
+    };
+    events
+        .iter()
+        .filter_map(|event| match event {
+            BackendEvent::ProcessStarted { process, .. } if is_child(process) => {
+                let child = Child {
+                    pid: process.pid,
+                    started: false,
+                    connected: false,
+                    datagrams: 0,
+                    closed_at: None,
+                    stopped: false,
+                };
+                Some((process.identity.start_key, child))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The child with `start_key` when it is one's, which must have started and be `pid`.
+fn started_child(
+    children: &mut HashMap<u64, Child>,
+    pid: u32,
+    start_key: u64,
+) -> Option<&mut Child> {
+    let child = children.get_mut(&start_key)?;
+    assert!(child.started, "PID {pid} is heard of before its start");
+    assert_eq!(child.pid, pid);
+    Some(child)
+}
+
+/// What everything that names a flow's owner relies on: one session delivers the events of all
+/// its providers in the order they were logged. Of many processes that start, connect, send,
+/// close and exit within milliseconds, on several processors at once:
+///
+/// - each one's start comes before its connection and its datagrams, and its stop after them;
+/// - the connection and every datagram carry its start key, so TCPIP's word of the connect and
+///   the bind came first;
+/// - no datagram is sent by its UDP socket after that socket's close, and one received is logged
+///   within [`ClosedUdpSocket::LAST_DATAGRAM_WITHIN`] of it.
+#[test]
+#[ignore = "requires Administrator; starts a collector's ETW session"]
+fn a_session_delivers_what_names_a_flow_before_the_flow_and_its_close_after_it() {
+    /// Two events logged at once on two processors may swap.
+    const AT_ONCE: Duration = Duration::from_millis(1);
+
+    if let Ok(peers) = std::env::var(CHILD_PEERS) {
+        act_as_child(&peers);
+        return;
+    }
+    let (events, ran) = events_of_children();
+    let mut children = children_in(&events);
+    assert_eq!(children.len(), ran, "every child's start is told");
+    let mut latest: Option<Instant> = None;
+    let mut furthest_back = Duration::ZERO;
+    let (mut late, mut latest_datagram) = (0, Duration::ZERO);
+    for event in &events {
+        let logged_at = match event {
+            BackendEvent::Opened { timestamp, .. } | BackendEvent::Bytes { timestamp, .. } => {
+                timestamp.at
+            }
+            BackendEvent::ProcessStarted { seen, .. } => seen.at,
+            BackendEvent::ProcessStopped { stopped, .. } => stopped.at,
+            BackendEvent::UdpClosed(closed) => closed.closed_at,
+            BackendEvent::Degraded(reason) => panic!("{reason:?}"),
+            _ => continue,
+        };
+        // Those the owner poll found itself come from another thread, and carry no key.
+        let from_the_session = !matches!(event, BackendEvent::Opened { start_key: 0, .. });
+        if from_the_session {
+            if let Some(latest) = latest {
+                furthest_back = furthest_back.max(latest.saturating_duration_since(logged_at));
+            }
+            latest = latest.max(Some(logged_at));
+        }
+        match event {
+            BackendEvent::ProcessStarted { process, .. } => {
+                if let Some(child) = children.get_mut(&process.identity.start_key) {
+                    child.started = true;
+                }
+            }
+            BackendEvent::Opened { pid, start_key, .. } => {
+                if let Some(child) = started_child(&mut children, *pid, *start_key) {
+                    child.connected = true;
+                }
+            }
+            BackendEvent::Bytes {
+                key,
+                pid,
+                delta,
+                start_key,
+                ..
+            } if key.protocol == Protocol::Udp => {
+                if let Some(child) = started_child(&mut children, *pid, *start_key) {
+                    child.datagrams += 1;
+                    if let Some(closed_at) = child.closed_at {
+                        assert_eq!(delta.sent, 0, "PID {pid} sent after its socket's close");
+                        late += 1;
+                        latest_datagram = latest_datagram.max(logged_at - closed_at);
+                    }
+                } else {
+                    let runs = |child: &Child| child.pid == *pid && child.started && !child.stopped;
+                    assert!(
+                        !children.values().any(runs),
+                        "PID {pid}'s datagram has no start key"
+                    );
+                }
+            }
+            BackendEvent::UdpClosed(closed) => {
+                if let Some(child) = started_child(&mut children, closed.pid, closed.start_key) {
+                    child.closed_at = Some(closed.closed_at);
+                }
+            }
+            BackendEvent::ProcessStopped {
+                pid,
+                identity: Some(identity),
+                ..
+            } => {
+                if let Some(child) = started_child(&mut children, *pid, identity.start_key) {
+                    child.stopped = true;
+                    let did_all =
+                        child.connected && child.datagrams >= 4 && child.closed_at.is_some();
+                    assert!(did_all, "PID {pid} stopped before what it did");
+                }
+            }
+            _ => {}
+        }
+    }
+    println!(
+        "{ran} processes in order among {} events, the furthest back by {furthest_back:?}; \
+         {late} datagrams received after their socket's close, the latest by {latest_datagram:?}",
+        events.len()
+    );
+    assert!(children.values().all(|child| child.stopped));
+    assert!(furthest_back < AT_ONCE, "{furthest_back:?}");
+    assert!(latest_datagram <= ClosedUdpSocket::LAST_DATAGRAM_WITHIN);
 }
 
 /// A flow no source names is in fallback mode while the TCPIP source is not read, and
