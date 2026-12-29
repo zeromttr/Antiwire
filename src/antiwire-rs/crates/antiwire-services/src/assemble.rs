@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use antiwire_dns::{DnsBlockSink, DnsDependencies, DnsInterceptorSlot};
+use antiwire_dns::{DnsBlockSink, DnsDependencies, DnsHintSink, DnsInterceptorSlot};
 use antiwire_geo::{GeoIpLookup, OuiResolver};
 use antiwire_platform::SiemExporter;
 use antiwire_policy::RuleEngine;
@@ -31,6 +31,7 @@ pub struct DomainServicesParts {
     pub geo: Arc<ArcSwap<GeoIpLookup>>,
     pub dns_interceptor: Arc<DnsInterceptorSlot>,
     pub dns_block_sink: Option<Arc<dyn DnsBlockSink>>,
+    pub dns_hint_sink: Option<Arc<dyn DnsHintSink>>,
     pub siem: SiemExporter,
     pub oui: Option<OuiResolver>,
     /// The registries, certificate index, and classifier asked on request.
@@ -84,6 +85,7 @@ impl DomainServices {
             geo,
             dns_interceptor,
             dns_block_sink,
+            dns_hint_sink,
             siem,
             oui,
             lookups,
@@ -104,6 +106,7 @@ impl DomainServices {
             store: Arc::clone(&context.store),
             data_dir: context.data_paths.root.clone(),
             block_sink: dns_block_sink,
+            hint_sink: dns_hint_sink,
             alerts: Some(context.alerts.clone()),
             registration_dates: Some(lookups.registration_dates.clone()),
         };

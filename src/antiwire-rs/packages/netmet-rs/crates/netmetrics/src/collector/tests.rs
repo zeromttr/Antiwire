@@ -2128,9 +2128,10 @@ fn processes_are_known_until_the_next_generation_begins() {
         identity: process,
     });
     engine.end_generation(&mut Vec::new());
-    assert_eq!(owners.at(42, moment(1_000).at), known);
+    let owner = || owners.at(Ownership::Resolved(42), moment(1_000).at);
+    assert_eq!(owner(), known);
     engine.begin_generation(None);
-    assert_ne!(owners.at(42, moment(1_000).at), known);
+    assert_ne!(owner(), known);
 }
 
 /// A late start for a process that stopped does not name a flow opened over a second after

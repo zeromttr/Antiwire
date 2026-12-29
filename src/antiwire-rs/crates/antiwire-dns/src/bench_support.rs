@@ -257,13 +257,13 @@ fn time_cache_hits(
                 upstreams: vec!["127.0.0.1:1".to_owned()],
                 ..DnsConfig::default()
             },
-            EngineServices::default(),
+            EngineServices {
+                hint_sink,
+                ..EngineServices::default()
+            },
         )
         .expect("dns stub"),
     );
-    if let Some(sink) = hint_sink {
-        stub.set_hint_sink(sink);
-    }
     let mut query = Message::new(0xCAFE, MessageType::Query, OpCode::Query);
     query.metadata.recursion_desired = true;
     query.add_query(Query::query(

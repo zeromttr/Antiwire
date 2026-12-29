@@ -189,7 +189,7 @@ mod tests {
     impl crate::DnsHintSink for RecordingSink {
         fn record_hint(
             &self,
-            _pid: u32,
+            _client: netmetrics::Ownership,
             query: &str,
             _answers: &[std::net::IpAddr],
             _: u64,
@@ -208,16 +208,20 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_domain_records_its_sinkhole_without_a_process_hint() {
-        let stub = QueryEngine::new(
+        let sink = Arc::new(RecordingSink::default());
+        let stub = QueryEngine::try_new(
             BLOCK_EXAMPLE,
-            DnsConfig {
+            &DnsConfig {
                 block_mode: crate::block::BlockResponseMode::Sinkhole,
                 upstreams: vec!["127.0.0.1:1".to_owned()],
                 ..DnsConfig::default()
             },
-        );
-        let sink = Arc::new(RecordingSink::default());
-        stub.set_hint_sink(Arc::clone(&sink) as Arc<dyn crate::DnsHintSink>);
+            EngineServices {
+                hint_sink: Some(Arc::clone(&sink) as Arc<dyn crate::DnsHintSink>),
+                ..EngineServices::default()
+            },
+        )
+        .expect("query engine");
 
         let _ = resolve(&stub, "blocked.example", RecordType::A).await;
         assert_eq!(

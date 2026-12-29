@@ -154,6 +154,7 @@ pub(crate) fn assemble_daemon_context(
         geo,
         dns_interceptor: Arc::clone(&dns_interceptor),
         dns_block_sink: Some(Arc::clone(&dns_block_recorder) as Arc<dyn antiwire_dns::DnsBlockSink>),
+        dns_hint_sink: Some(Arc::clone(&flow_tracker) as Arc<dyn antiwire_dns::DnsHintSink>),
         siem: siem.clone(),
         oui: OuiResolver::from_embedded().ok(),
         lookups,

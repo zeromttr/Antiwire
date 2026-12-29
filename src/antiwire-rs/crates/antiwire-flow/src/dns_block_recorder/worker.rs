@@ -98,11 +98,9 @@ impl DnsBlockWorker {
     /// evidence. `None` when nothing is known of the process that had the PID
     /// then: its start may not have been heard of yet.
     fn sent_by_its_owner(&self, item: &PendingBlock) -> Option<bool> {
-        let Some(pid) = item.ownership.resolved_pid() else {
-            return Some(false);
-        };
         let processes = self.app_resolver.processes();
-        let owner = processes.identity_of(&processes.owners().at(pid, item.blocked_at.at));
+        let sender = processes.owners().at(item.ownership, item.blocked_at.at);
+        let owner = processes.identity_of(&sender);
         (owner.kind != AppKind::Unidentified)
             .then(|| sent_its_own_query(ResolverHost::CURRENT, &owner))
     }

@@ -11,7 +11,7 @@ use antiwire_store::NewConnectionLog;
 use antiwire_store::Store;
 pub use fixtures::{build_processor, fixture, history_writer, open_store};
 use netmetrics_core::{FlowKey, FlowMeta, Protocol, Timestamp};
-use netmetrics_core::{Owner, ProcessIdentity, ProcessInfo};
+use netmetrics_core::{Owner, Ownership, ProcessIdentity, ProcessInfo};
 use parking_lot::RwLock;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use crate::{AppIdResolver, FlowProcessor, HistoryWriter};
 /// The owner netmet names for a flow its events give `pid` and `process`.
 pub fn owner(pid: u32, process: Option<ProcessIdentity>) -> Owner {
     process.map_or_else(
-        || netmetrics::Owners::new().at(pid, Instant::now()),
+        || netmetrics::Owners::new().at(Ownership::Resolved(pid), Instant::now()),
         |identity| Owner::from(ProcessInfo { pid, identity }),
     )
 }

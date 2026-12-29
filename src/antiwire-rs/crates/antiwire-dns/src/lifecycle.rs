@@ -89,6 +89,8 @@ pub struct DnsDependencies {
     pub data_dir: PathBuf,
     /// Receives every blocked query.
     pub block_sink: Option<Arc<dyn DnsBlockSink>>,
+    /// Receives every answer served, to name connections by.
+    pub hint_sink: Option<Arc<dyn DnsHintSink>>,
     /// Receives problems the user should see, such as skipped upstreams.
     pub alerts: Option<AlertPublisher>,
     /// Registration dates for blocking newly registered domains. Without
@@ -271,13 +273,6 @@ pub async fn bootstrap_dns_interceptor(
     Ok(())
 }
 
-/// Attaches process-scoped name hints to the interceptor, including one started earlier.
-pub async fn attach_dns_hint_sink(interceptor: &DnsInterceptorSlot, sink: Arc<dyn DnsHintSink>) {
-    if let Some(dns) = interceptor.interceptor.lock().await.as_mut() {
-        dns.set_hint_sink(sink);
-    }
-}
-
 /// Tells the user DNS filtering is off although the resolver is enabled.
 fn report_start_failure(alerts: Option<&AlertPublisher>, error: &crate::DnsError) {
     if let Some(alerts) = alerts {
@@ -425,6 +420,7 @@ mod tests {
             store: Arc::clone(store),
             data_dir: crate::test_support::data_dir(store).to_path_buf(),
             block_sink: None,
+            hint_sink: None,
             alerts: None,
             registration_dates: None,
             upstream_addresses: crate::UpstreamAddresses::default(),

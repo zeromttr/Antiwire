@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::time::Instant;
 
 use antiwire_policy::{AppIdentity, AppKind};
-use netmetrics_core::Owner;
+use netmetrics_core::{Owner, Ownership};
 
 use super::FlowProcessor;
 use crate::domain_stats::{HintOwner, HintSource};
@@ -14,24 +14,16 @@ use crate::sanitize;
 use crate::system_services::hosts_dns_client;
 
 impl FlowProcessor {
-    /// Records a stub answer against the querying process.
-    ///
-    /// Records `answers` as addresses of `query` for naming connections,
-    /// without attributing them to any process.
-    pub fn record_stub_resolution(&self, query: &str, answers: &[IpAddr]) {
-        self.record_dns_resolution(query, answers);
-    }
-
-    /// Records a stub answer served to `pid` at `answered_at` and valid for
-    /// `ttl_ms` from then. Pid zero is a shared hint, the same shape as an
-    /// answer whose client socket had no owner.
+    /// Records a stub answer served to the owner of the socket `client` at
+    /// `answered_at`, valid for `ttl_ms` from then. One whose client socket
+    /// has no single owner is a hint no process is known for.
     ///
     /// The time is when the client was given the address, not when this is
     /// called: the client's owner is found afterwards, and a connection the
     /// client opened in between must still find the hint valid at its opening.
     pub fn record_stub_hint(
         &self,
-        pid: u32,
+        client: Ownership,
         query: &str,
         answers: &[IpAddr],
         ttl_ms: u64,
@@ -39,7 +31,7 @@ impl FlowProcessor {
     ) {
         // The hint can arrive after a short-lived client has exited, when another
         // process may have the PID.
-        let client = self.owners().at(pid, answered_at);
+        let client = self.owners().at(client, answered_at);
         self.record_hint(
             HintSource::Stub,
             &client,

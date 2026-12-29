@@ -217,18 +217,18 @@ A consumer can follow a flow by its `FlowKey` alone. The events of one flow come
 `Owners` names the owner of what is not a flow, such as a query a DNS server was sent, from the record of processes the collector names its flows from. Make one, give a clone to the builder, and ask it from any thread:
 
 ```rust,no_run
-use netmetrics::{Collector, Owners};
+use netmetrics::{Collector, Owners, Ownership};
 
 let owners = Owners::new();
 let collector = Collector::builder().owners(&owners).build()?;
 // The process that has PID 1234 now, once the collector runs.
-let owner = owners.at(1234, std::time::Instant::now());
+let owner = owners.at(Ownership::Resolved(1234), std::time::Instant::now());
 # Ok::<(), netmetrics::MetricsError>(())
 ```
 
-`at(pid, at)` gives the process that had the PID at that moment. The record outlives a stop of the collector, and its processes begin empty at each start of its source.
+`at(socket, at)` gives the process a socket was of at that moment, from what `ClientSocket` (below) found to own it: the one that had the PID then, or why there is none to name. The record outlives a stop of the collector, and its processes begin empty at each start of its source.
 
-`asker(name, sender, at, for_itself)` says which process asked a DNS question a server was sent, for a server whose clients mostly reach it through the system's resolver. `sender` is what `ClientSocket` (below) found, and the DNS queries the collector heard of around `at` tell who asked that sender. The `Asker` holds the process, the resolver that sent the question for it if there was one, and `by_query`: whether a query named the process. While none did, one reported late still can, so ask again a moment later; on Windows, `request_dns_event_flush()` brings the reports forward.
+`asker(name, sender, at, for_itself)` says which process asked a DNS question a server was sent, for a server whose clients mostly reach it through the system's resolver. `sender` is again what `ClientSocket` found, and the DNS queries the collector heard of around `at` tell who asked that sender. The `Asker` holds the process, the resolver that sent the question for it if there was one, and `by_query`: whether a query named the process. While none did, one reported late still can, so ask again a moment later; on Windows, `request_dns_event_flush()` brings the reports forward.
 
 ### Who sent a request
 

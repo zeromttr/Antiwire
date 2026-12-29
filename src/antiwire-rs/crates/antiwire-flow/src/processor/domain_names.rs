@@ -188,7 +188,9 @@ impl FlowProcessor {
         }
     }
 
-    pub(super) fn record_dns_resolution(&self, query: &str, addresses: &[IpAddr]) {
+    /// Records `addresses` as those of `query` for naming connections, without
+    /// attributing them to any process.
+    pub(crate) fn record_dns_resolution(&self, query: &str, addresses: &[IpAddr]) {
         // DNS names are attacker-influenced: a crafted name must not be able to
         // inject log lines or bloat the cache row.
         let query = sanitize::trimmed(query, sanitize::MAX_DOMAIN_CHARS);

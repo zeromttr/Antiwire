@@ -451,16 +451,16 @@ fn measure(label: &str, shape: Shape, prebound: &Arc<Vec<UdpSocket>>) {
     let named = |row: &Answered, pid: u32| pid == row.expected;
     let correct = answered
         .iter()
-        .filter(|row| row.owner.resolved_pid().is_some_and(|pid| named(row, pid)))
+        .filter(|row| row.owner.resolved_pid().is_ok_and(|pid| named(row, pid)))
         .count();
     let wrong = answered
         .iter()
-        .filter(|row| row.owner.resolved_pid().is_some_and(|pid| !named(row, pid)))
+        .filter(|row| row.owner.resolved_pid().is_ok_and(|pid| !named(row, pid)))
         .count();
     let wrong_on_reply_path = answered
         .iter()
         .filter(|row| row.final_on_reply_path)
-        .filter(|row| row.owner.resolved_pid().is_some_and(|pid| !named(row, pid)))
+        .filter(|row| row.owner.resolved_pid().is_ok_and(|pid| !named(row, pid)))
         .count();
     let provisional: Vec<_> = answered
         .iter()
@@ -470,7 +470,7 @@ fn measure(label: &str, shape: Shape, prebound: &Arc<Vec<UdpSocket>>) {
     let reply_path: Vec<_> = answered.iter().map(|row| row.reply_path).collect();
     let owner_after: Vec<_> = answered
         .iter()
-        .filter(|row| row.owner.resolved_pid().is_some())
+        .filter(|row| row.owner.resolved_pid().is_ok())
         .map(|row| row.owner_after)
         .collect();
     println!(

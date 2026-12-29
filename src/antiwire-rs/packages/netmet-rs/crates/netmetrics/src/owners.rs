@@ -14,10 +14,10 @@ use std::time::Instant;
 /// The processes a collector has heard of: those that run, and those that stopped within
 /// the last quarter of an hour. And the DNS queries it heard of within the last seconds.
 ///
-/// The collector's events name their owners themselves. This names the owner of anything
-/// else known by a PID and a time, such as a request a server was sent, and the process that
-/// asked a DNS question. It is the record the collector names flows from, so the two cannot
-/// disagree. Clones share one record. Make one, give it to the collector
+/// The collector's events name their owners themselves. This names the process behind a
+/// request a server was sent, from the socket it came from, and the one that asked a DNS
+/// question. It is the record the collector names flows from, so the two cannot disagree.
+/// Clones share one record. Make one, give it to the collector
 /// ([`CollectorBuilder::owners`](crate::CollectorBuilder::owners)), and ask it from any
 /// thread.
 #[derive(Clone, Debug)]
@@ -67,12 +67,16 @@ impl Owners {
         ProcessTable::new(MAX_FLOWS)
     }
 
-    /// The process that had `pid` at `at`, as a flow it opened then would be told to be
-    /// owned: known by its PID alone when no process is known to have had it then, as when
-    /// its start has not been reported yet, and no owner for PID 0.
+    /// The process that `socket`, as [`ClientSocket`](crate::ClientSocket) found it owned,
+    /// was of at `at`, as a flow it opened then would be told to be owned. It is known by its
+    /// PID alone when no process is known to have had that PID then, as when its start has
+    /// not been reported yet. A socket no single process owns has none, and says why.
     #[must_use]
-    pub fn at(&self, pid: u32, at: Instant) -> Owner {
-        self.processes().owner_at(pid, at)
+    pub fn at(&self, socket: Ownership, at: Instant) -> Owner {
+        match socket.resolved_pid() {
+            Ok(pid) => self.processes().owner_at(pid, at),
+            Err(why) => Owner::Unknown(why),
+        }
     }
 
     /// Which process asked the DNS question for `name` that a server was sent at `at`, from
@@ -243,24 +247,24 @@ mod tests {
         owners.started(first.clone(), moment(10_000));
         owners.stopped(42, moment(20_000), None);
         owners.started(second.clone(), moment(30_000));
-        assert_eq!(owners.at(42, at(15_000)), Owner::Process(first));
-        assert_eq!(owners.at(42, at(35_000)), Owner::Process(second));
+        let owner = |pid, ms| owners.at(Ownership::Resolved(pid), at(ms));
+        assert_eq!(owner(42, 15_000), Owner::Process(first));
+        assert_eq!(owner(42, 35_000), Owner::Process(second));
         for (pid, ms, why) in [
             (42, 5_000, "before either"),
             (42, 25_000, "between them"),
             (43, 15_000, "never heard of"),
         ] {
-            assert_eq!(owners.at(pid, at(ms)), unheard_of(pid), "{why}");
+            assert_eq!(owner(pid, ms), unheard_of(pid), "{why}");
         }
-        assert_eq!(
-            owners.at(0, at(15_000)),
-            Owner::Unknown(UnknownCause::NoSource)
-        );
         let system = netmetrics_core::WINDOWS_SYSTEM_PID;
-        assert_eq!(
-            owners.at(system, at(15_000)) == Owner::Kernel,
-            cfg!(windows)
-        );
+        assert_eq!(owner(system, 15_000) == Owner::Kernel, cfg!(windows));
+        for (socket, why) in [
+            (Ownership::NotFound, UnknownCause::NoSource),
+            (Ownership::Ambiguous, UnknownCause::SharedPort),
+        ] {
+            assert_eq!(owners.at(socket, at(15_000)), Owner::Unknown(why));
+        }
     }
 
     /// A start is the one reported while the record holds the process, whatever the clock
@@ -358,9 +362,10 @@ mod tests {
         let owners = Owners::new();
         let clone = owners.clone();
         owners.started(process(42, "/bin/a", 10_000), moment(10_000));
-        assert_ne!(clone.at(42, at(15_000)), unheard_of(42));
-        assert_eq!(Owners::new().at(42, at(15_000)), unheard_of(42));
+        let known = |owners: &Owners| owners.at(Ownership::Resolved(42), at(15_000));
+        assert_ne!(known(&clone), unheard_of(42));
+        assert_eq!(known(&Owners::new()), unheard_of(42));
         clone.clear();
-        assert_eq!(owners.at(42, at(15_000)), unheard_of(42));
+        assert_eq!(known(&owners), unheard_of(42));
     }
 }

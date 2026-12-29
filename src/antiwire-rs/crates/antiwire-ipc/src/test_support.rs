@@ -115,6 +115,7 @@ impl TestParts {
             geo: Arc::new(ArcSwap::from_pointee(GeoIpLookup::new())),
             dns_interceptor: Arc::new(antiwire_dns::DnsInterceptorSlot::new()),
             dns_block_sink: None,
+            dns_hint_sink: None,
             siem,
             oui: None,
             lookups: LookupClients::online().expect("lookup clients"),

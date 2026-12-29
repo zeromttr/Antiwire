@@ -11,7 +11,6 @@ use parking_lot::Mutex;
 use tracing::{error, info, warn};
 
 use crate::ai::settings::AiRuntimeConfig;
-use crate::block::DnsHintSink;
 use crate::lifecycle::DnsDependencies;
 use crate::listener::DnsListener;
 use crate::network_watch::{NetworkEvent, NetworkWatcher, TransitionHook};
@@ -28,7 +27,6 @@ use antiwire_dns_redirect::{DnsRedirect, RedirectOutcome};
 /// Manages the loopback DNS listener and persisted redirect state.
 pub(crate) struct DnsInterceptor {
     dependencies: DnsDependencies,
-    hint_sink: Option<Arc<dyn DnsHintSink>>,
     stub: Option<Arc<QueryEngine<EnginePolicy>>>,
     listener: Option<DnsListener>,
     network_watcher: Option<NetworkWatcher>,
@@ -54,7 +52,6 @@ impl DnsInterceptor {
         let dns_divert = Port53Divert::on_host(&dependencies.data_dir);
         Self {
             dependencies,
-            hint_sink: None,
             stub: None,
             listener: None,
             network_watcher: None,
@@ -87,14 +84,6 @@ impl DnsInterceptor {
     #[must_use]
     pub(crate) const fn arms_boot_recovery(&self) -> bool {
         self.redirect.arms_boot_recovery()
-    }
-
-    /// Keeps the sink for the live stub and for a later start.
-    pub(crate) fn set_hint_sink(&mut self, sink: Arc<dyn DnsHintSink>) {
-        if let Some(stub) = self.stub.as_ref() {
-            stub.set_hint_sink(Arc::clone(&sink));
-        }
-        self.hint_sink = Some(sink);
     }
 
     /// Publishes an already-built AI configuration to the running stub, if any.
@@ -206,6 +195,7 @@ impl DnsInterceptor {
                 &config,
                 EngineServices {
                     block_sink: dependencies.block_sink.clone(),
+                    hint_sink: dependencies.hint_sink.clone(),
                     registration_dates: dependencies.registration_dates.clone(),
                     upstream_addresses: dependencies.upstream_addresses.clone(),
                 },
@@ -226,11 +216,7 @@ impl DnsInterceptor {
         })
         .await??;
         self.report_skipped_upstreams(stub.upstream_config_warnings());
-        let stub = Arc::new(stub);
-        if let Some(sink) = &self.hint_sink {
-            stub.set_hint_sink(Arc::clone(sink));
-        }
-        Ok(stub)
+        Ok(Arc::new(stub))
     }
 
     /// Binds the listener for `stub`, then redirects OS DNS to it and installs the port 53
@@ -742,6 +728,7 @@ mod tests {
             store: Arc::clone(store),
             data_dir: crate::test_support::data_dir(store).to_path_buf(),
             block_sink: None,
+            hint_sink: None,
             alerts,
             registration_dates: None,
             upstream_addresses: crate::UpstreamAddresses::default(),

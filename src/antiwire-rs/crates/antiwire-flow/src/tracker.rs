@@ -305,35 +305,22 @@ pub struct FlowTracker<S: FlowStore> {
 impl<S: FlowStore + Send + Sync + 'static> antiwire_dns::DnsHintSink for FlowTracker<S> {
     fn record_hint(
         &self,
-        pid: u32,
-        query: &str,
-        answers: &[std::net::IpAddr],
-        ttl_ms: u64,
-        answered_at: Instant,
-    ) {
-        self.record_dns_hint(pid, query, answers, ttl_ms, answered_at);
-    }
-
-    fn record_resolution(&self, query: &str, answers: &[std::net::IpAddr]) {
-        self.processor.record_stub_resolution(query, answers);
-    }
-}
-
-impl<S: FlowStore> FlowTracker<S> {
-    /// Forwards a stub answer, served at `answered_at`, into the
-    /// process-scoped DNS hint map.
-    pub fn record_dns_hint(
-        &self,
-        pid: u32,
+        client: netmetrics::Ownership,
         query: &str,
         answers: &[std::net::IpAddr],
         ttl_ms: u64,
         answered_at: Instant,
     ) {
         self.processor
-            .record_stub_hint(pid, query, answers, ttl_ms, answered_at);
+            .record_stub_hint(client, query, answers, ttl_ms, answered_at);
     }
 
+    fn record_resolution(&self, query: &str, answers: &[std::net::IpAddr]) {
+        self.processor.record_dns_resolution(query, answers);
+    }
+}
+
+impl<S: FlowStore> FlowTracker<S> {
     #[must_use]
     pub fn new(store: S, processor: Arc<FlowProcessor>) -> Self {
         Self {

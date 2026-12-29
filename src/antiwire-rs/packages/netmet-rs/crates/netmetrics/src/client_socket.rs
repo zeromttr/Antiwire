@@ -296,7 +296,7 @@ impl Client {
         } else {
             Ownership::NotFound
         };
-        AttributionCounters::count(if owner.resolved_pid().is_some() {
+        AttributionCounters::count(if owner.resolved_pid().is_ok() {
             &ATTRIBUTION.client_table_resolved
         } else {
             &ATTRIBUTION.client_table_unresolved

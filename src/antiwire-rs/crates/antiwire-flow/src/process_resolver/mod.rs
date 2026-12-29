@@ -144,8 +144,8 @@ fn named(executable: &str, name: &str) -> AppIdentity {
 mod tests {
     use std::time::Instant;
 
-    use netmetrics_core::UnknownCause;
     use netmetrics_core::test_support::moment;
+    use netmetrics_core::{Ownership, UnknownCause};
 
     use super::*;
     use crate::test_support::process;
@@ -206,7 +206,11 @@ mod tests {
         let nobody = identities.identity_of(&Owner::Unknown(UnknownCause::NoSource));
         assert_eq!(nobody, AppIdentity::no_owner());
         let kernel = identities.identity_of(&Owner::Kernel);
-        let pid_four = identities.identity_of(&identities.owners().at(4, Instant::now()));
+        let pid_four = identities.identity_of(
+            &identities
+                .owners()
+                .at(Ownership::Resolved(4), Instant::now()),
+        );
         if cfg!(windows) {
             assert_eq!(kernel, AppIdentity::system());
             assert_eq!(pid_four, AppIdentity::system());
@@ -235,7 +239,13 @@ mod tests {
         };
         report(10_000, 20_000);
 
-        let at = |pid, ms| identities.identity_of(&identities.owners().at(pid, moment(ms).at));
+        let at = |pid, ms| {
+            identities.identity_of(
+                &identities
+                    .owners()
+                    .at(Ownership::Resolved(pid), moment(ms).at),
+            )
+        };
         assert_eq!(at(pid, 15_000), AppIdentity::program(CURL_PATH, CURL_NAME));
         assert_eq!(at(pid, 25_000), AppIdentity::unidentified());
         assert_eq!(at(0, 15_000), AppIdentity::no_owner());

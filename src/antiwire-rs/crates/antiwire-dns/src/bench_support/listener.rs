@@ -418,7 +418,7 @@ impl DnsBlockSink for OwnerCount {
         _: &[String],
         _: netmetrics_core::Timestamp,
     ) {
-        let counter = if ownership.resolved_pid() == Some(std::process::id()) {
+        let counter = if ownership.resolved_pid() == Ok(std::process::id()) {
             &self.named
         } else {
             &self.unnamed

@@ -12,7 +12,7 @@ use antiwire_store::test_support::remote_name;
 use antiwire_store::{DnsCacheEntry, RemoteName, Store};
 use netmetrics::HintedName;
 use netmetrics_core::test_support::{at, moment};
-use netmetrics_core::{Protocol, Timestamp};
+use netmetrics_core::{Ownership, Protocol, Timestamp};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
@@ -97,7 +97,13 @@ fn ran(
 /// connections, of those the tests run.
 fn hint_shared_with(processor: &FlowProcessor, pid: u32, at: Instant) -> Option<&'static str> {
     let address = IpAddr::from([198, 51, 100, 200]);
-    processor.record_stub_hint(pid, "asked.example", &[address], 60_000, at);
+    processor.record_stub_hint(
+        Ownership::Resolved(pid),
+        "asked.example",
+        &[address],
+        60_000,
+        at,
+    );
     let hints = processor.dns_hints.read();
     [BROWSER, EDITOR, user_app().0].into_iter().find(|program| {
         let sibling = opening(4321, Some(program), at).opener;
@@ -503,7 +509,7 @@ fn stub_hint_names_the_querying_process_without_an_inferred_suffix() {
     let key = sample_key();
 
     processor.record_stub_hint(
-        1234,
+        Ownership::Resolved(1234),
         "app.example",
         &[key.remote_addr],
         60_000,
@@ -634,7 +640,7 @@ fn stub_resolution_names_are_sanitized_and_wake_waiting_connections() {
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let ip = sample_key().remote_addr;
 
-    processor.record_stub_resolution("evil\nexample.com", &[ip]);
+    processor.record_dns_resolution("evil\nexample.com", &[ip]);
 
     assert_eq!(
         processor.lookup_domain(9999, &ip),
@@ -1553,7 +1559,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
 
     // The process's own hint names it.
     processor.record_stub_hint(
-        1234,
+        Ownership::Resolved(1234),
         "own.example",
         &[key.remote_addr],
         60_000,
@@ -1571,7 +1577,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
 
     // Its own names compete, which leaves no name at all.
     processor.record_stub_hint(
-        1234,
+        Ownership::Resolved(1234),
         "own-too.example",
         &[key.remote_addr],
         60_000,
@@ -1600,7 +1606,7 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
     let (opening, opened_ms) = (opening_of(&log, 1234, None), unix_ms(log.timestamp));
     let hint = |query: &str, answered_at_ms| {
         processor.record_stub_hint(
-            1234,
+            Ownership::Resolved(1234),
             query,
             &[key.remote_addr],
             300_000,
@@ -1712,7 +1718,7 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
 
     // Another process's answer, after the close, is no reason to rename it.
     processor.record_stub_hint(
-        4321,
+        Ownership::Resolved(4321),
         "other.example",
         &[key.remote_addr],
         60_000,
@@ -1724,7 +1730,7 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
 
     // Its own process's is, and then nothing is left to wait for.
     processor.record_stub_hint(
-        1234,
+        Ownership::Resolved(1234),
         "own.example",
         &[key.remote_addr],
         60_000,
@@ -1749,7 +1755,7 @@ fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
     let opened_at = now_ms - 2_000;
     // Answered 300 ms before the connection opened, recorded only now.
     processor.record_stub_hint(
-        1234,
+        Ownership::Resolved(1234),
         "opened-with.example",
         &[key.remote_addr],
         60_000,
@@ -1757,7 +1763,7 @@ fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
     );
     // The process has since asked for another name at the same address.
     processor.record_stub_hint(
-        1234,
+        Ownership::Resolved(1234),
         "asked-since.example",
         &[key.remote_addr],
         60_000,
@@ -1867,7 +1873,7 @@ async fn a_late_confirmed_row_is_published_again_with_its_name() {
 
     settle_closed(&processor);
     processor.record_stub_hint(
-        1234,
+        Ownership::Resolved(1234),
         "late.example",
         &[key.remote_addr],
         60_000,
@@ -1916,7 +1922,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
     );
     let elsewhere = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
     processor.record_stub_hint(
-        pid,
+        Ownership::Resolved(pid),
         "browser.example",
         &[elsewhere],
         300_000,
@@ -1929,7 +1935,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
 
     // An answer the editor was given arrives late.
     processor.record_stub_hint(
-        pid,
+        Ownership::Resolved(pid),
         "editor.example",
         &[key.remote_addr],
         300_000,
@@ -1997,7 +2003,7 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
         // before: a likely guess, and not a confirmation.
         let hint = |query: &str, answered_at_ms| {
             processor.record_stub_hint(
-                1234,
+                Ownership::Resolved(1234),
                 query,
                 &[key.remote_addr],
                 300_000,
@@ -2034,7 +2040,9 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
 #[test]
 fn a_hint_from_pid_four_is_system_only_on_windows() {
     let (_dir, _, _, _, processor) = system_test_fixture();
-    let four = processor.owners().at(4, Instant::now());
+    let four = processor
+        .owners()
+        .at(Ownership::Resolved(4), Instant::now());
     let identity = processor.app_resolver.processes().identity_of(&four);
     let owner = dns_hints::hint_owner(&four, &identity);
     assert_eq!(

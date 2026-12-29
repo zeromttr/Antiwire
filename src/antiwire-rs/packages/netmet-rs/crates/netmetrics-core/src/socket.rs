@@ -1,4 +1,4 @@
-use crate::{FlowKey, Protocol, canonicalize_ip};
+use crate::{FlowKey, Protocol, UnknownCause, canonicalize_ip};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -25,11 +25,16 @@ pub enum Ownership {
 
 impl Ownership {
     /// The owning pid when exactly one process owns the endpoint.
-    #[must_use]
-    pub const fn resolved_pid(self) -> Option<u32> {
+    ///
+    /// # Errors
+    ///
+    /// Why no single process can be named: [`UnknownCause::SharedPort`] when several own the
+    /// endpoint, and [`UnknownCause::NoSource`] when none is known to.
+    pub const fn resolved_pid(self) -> Result<u32, UnknownCause> {
         match self {
-            Self::Resolved(pid) if pid > 0 => Some(pid),
-            _ => None,
+            Self::Resolved(pid) if pid > 0 => Ok(pid),
+            Self::Resolved(_) | Self::NotFound => Err(UnknownCause::NoSource),
+            Self::Ambiguous => Err(UnknownCause::SharedPort),
         }
     }
 }
@@ -395,9 +400,14 @@ mod tests {
 
     #[test]
     fn ownership_never_resolves_to_pid_zero() {
-        assert_eq!(Ownership::Resolved(0).resolved_pid(), None);
-        assert_eq!(Ownership::Resolved(7).resolved_pid(), Some(7));
-        assert_eq!(Ownership::Ambiguous.resolved_pid(), None);
+        for (owner, pid) in [
+            (Ownership::Resolved(7), Ok(7)),
+            (Ownership::Resolved(0), Err(UnknownCause::NoSource)),
+            (Ownership::NotFound, Err(UnknownCause::NoSource)),
+            (Ownership::Ambiguous, Err(UnknownCause::SharedPort)),
+        ] {
+            assert_eq!(owner.resolved_pid(), pid, "{owner:?}");
+        }
 
         let mut snapshot = SocketOwnerSnapshot::default();
         snapshot.insert_udp(endpoint(Ipv4Addr::LOCALHOST, 50_000), 0);

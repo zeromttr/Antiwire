@@ -142,9 +142,10 @@ impl DnsQueries {
         relays: impl Fn(u32, Instant) -> bool,
     ) -> AskerPids {
         let queries = self.around(name, at, relays);
-        let (asked, resolver) = match sender.resolved_pid() {
-            None => asked_nearest(&queries),
-            Some(sender) => match asked_through(&queries, sender) {
+        let sender = sender.resolved_pid();
+        let (asked, resolver) = match sender {
+            Err(_) => asked_nearest(&queries),
+            Ok(sender) => match asked_through(&queries, sender) {
                 told @ (Asked::One(_), _) => told,
                 told if for_itself => told,
                 told => match asked_nearest(&queries) {
@@ -154,10 +155,9 @@ impl DnsQueries {
             },
         };
         let put_down_to = match (asked, sender) {
-            (Asked::One(pid), _) | (_, Ownership::Resolved(pid)) => Ok(pid),
-            (Asked::Several, _) => Err(UnknownCause::SeveralAsked),
-            (Asked::NoOne, Ownership::Ambiguous) => Err(UnknownCause::SharedPort),
-            (Asked::NoOne, Ownership::NotFound) => Err(UnknownCause::NoSource),
+            (Asked::One(pid), _) | (_, Ok(pid)) => Ok(pid),
+            (Asked::Several, Err(_)) => Err(UnknownCause::SeveralAsked),
+            (Asked::NoOne, Err(why)) => Err(why),
         };
         AskerPids {
             asker: put_down_to,

@@ -31,7 +31,15 @@ const ROUNDS: usize = 5;
 pub(super) struct NoopSink;
 
 impl DnsHintSink for NoopSink {
-    fn record_hint(&self, _: u32, _: &str, _: &[std::net::IpAddr], _: u64, _: std::time::Instant) {}
+    fn record_hint(
+        &self,
+        _: netmetrics::Ownership,
+        _: &str,
+        _: &[std::net::IpAddr],
+        _: u64,
+        _: std::time::Instant,
+    ) {
+    }
     fn record_resolution(&self, _: &str, _: &[std::net::IpAddr]) {}
 }
 
@@ -89,11 +97,16 @@ fn config() -> DnsConfig {
 }
 
 fn hit_engine(sink: bool) -> QueryEngine<RuleEngine> {
-    let engine = QueryEngine::try_new(RuleEngine::new(), &config(), EngineServices::default())
-        .expect("engine");
-    if sink {
-        engine.set_hint_sink(Arc::new(NoopSink));
-    }
+    let hint_sink: Option<Arc<dyn DnsHintSink>> = sink.then(|| Arc::new(NoopSink) as _);
+    let engine = QueryEngine::try_new(
+        RuleEngine::new(),
+        &config(),
+        EngineServices {
+            hint_sink,
+            ..EngineServices::default()
+        },
+    )
+    .expect("engine");
     let query = query_message();
     let mut response = Message::response(0, OpCode::Query);
     response.metadata.recursion_available = true;

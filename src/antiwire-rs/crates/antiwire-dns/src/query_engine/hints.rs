@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use antiwire_policy::PolicyEngine;
 use hickory_proto::op::Message;
-use netmetrics::{OwnerLookup, TableUse};
+use netmetrics::{OwnerLookup, Ownership, TableUse};
 
 use super::QueryEngine;
 use crate::DnsHintSink;
@@ -42,15 +42,14 @@ impl HintJob {
     }
 
     fn record(self) {
-        let owner = self.owner.finish();
-        self.hint.record(owner.resolved_pid().unwrap_or(0));
+        self.hint.record(self.owner.finish());
     }
 }
 
 impl Hint {
-    fn record(&self, pid: u32) {
+    fn record(&self, client: Ownership) {
         self.sink.record_hint(
-            pid,
+            client,
             &self.domain,
             &self.addresses,
             self.ttl_ms,
@@ -68,8 +67,7 @@ where
     /// Served answers reach the flow tracker as hints; block answers do not,
     /// because their sinkhole addresses must not name a process's traffic.
     pub(super) fn record_block_resolution(&self, domain: &str, message: &Message) {
-        let sink = self.hint_sink.load();
-        let Some(sink) = sink.as_deref() else {
+        let Some(sink) = &self.hint_sink else {
             return;
         };
         if let Some(hint) = answered_addresses(
@@ -88,8 +86,7 @@ where
         domain: &str,
         answer: &ServedAnswer,
     ) {
-        let sink = self.hint_sink.load();
-        let Some(sink) = sink.as_deref() else {
+        let Some(sink) = &self.hint_sink else {
             return;
         };
         let Some(client) = client else {
@@ -118,7 +115,7 @@ where
         // A full queue hands the hint back. It is kept without an owner,
         // which the sink records without looking a process up.
         if let Err(job) = self.owner_worker.submit(job) {
-            job.hint.record(0);
+            job.hint.record(Ownership::NotFound);
         }
     }
 }

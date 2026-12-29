@@ -435,7 +435,8 @@ fn elevated_a_process_that_exits_at_once_is_reported_and_stopped() {
         .to_string_lossy()
         .into_owned();
     let owners = &session.owners;
-    let started = || owners.at(child_pid, while_it_ran);
+    let child = Ownership::Resolved(child_pid);
+    let started = || owners.at(child, while_it_ran);
     common::wait_until(WAIT, || started().start_ts().is_some());
     let name = match started() {
         Owner::Process(process) => process.identity.name,
@@ -451,7 +452,7 @@ fn elevated_a_process_that_exits_at_once_is_reported_and_stopped() {
         "process {child_pid} was reported as {name}, not as {file_name}"
     );
     // One whose exit was not reported goes on having its PID.
-    let stopped = || owners.at(child_pid, Instant::now()) != started();
+    let stopped = || owners.at(child, Instant::now()) != started();
     common::wait_until(WAIT, stopped);
     assert!(
         stopped(),

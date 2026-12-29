@@ -166,8 +166,9 @@ fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
     assert!(child.wait().expect("wait for child").success());
 
     // A process whose stop was not reported goes on having its PID.
-    let started = || owners.at(child_pid, while_it_ran);
-    let stopped = || owners.at(child_pid, Instant::now()) != started();
+    let child = Ownership::Resolved(child_pid);
+    let started = || owners.at(child, while_it_ran);
+    let stopped = || owners.at(child, Instant::now()) != started();
     wait_until(Duration::from_secs(8), || {
         let sent = sent_bytes(&events.lock().expect("events"), &expected);
         sent >= PAYLOAD_LEN as u64 && matches!(started(), Owner::Process(_)) && stopped()

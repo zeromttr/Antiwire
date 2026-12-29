@@ -252,12 +252,6 @@ impl AntiwireRuntime {
         .await
         .context("bootstrap dns interceptor")?;
 
-        antiwire_dns::attach_dns_hint_sink(
-            &self.context.dns_interceptor,
-            Arc::clone(&self.context.flow_tracker) as Arc<dyn antiwire_dns::DnsHintSink>,
-        )
-        .await;
-
         let rule_service = Arc::clone(&self.context.services.rules);
         run_blocking("install saved firewall rules", move || {
             rule_service.install_saved_rules()

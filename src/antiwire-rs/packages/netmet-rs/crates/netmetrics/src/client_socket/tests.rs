@@ -180,7 +180,7 @@ fn an_owner_that_is_not_worth_a_costly_read_is_not_looked_for() {
     assert_eq!(read.is_some(), cheap);
     assert_eq!(known(&lookup), (!cheap).then_some(Ownership::NotFound));
     let settled = asked.settle(says(EndpointOwner::Behind), &tables);
-    assert_eq!(settled.resolved_pid(), cheap.then_some(7));
+    assert_eq!(settled.resolved_pid().ok(), cheap.then_some(7));
     assert_eq!(reads.load(Ordering::Relaxed), usize::from(cheap));
 }
 
