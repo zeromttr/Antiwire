@@ -170,6 +170,25 @@ must_use_candidate = "allow"
 # feature combinations that reached 476 directories and 18 GB. `[profile.test]` inherits from
 # here, so this covers test builds too.
 incremental = false
+# Backtraces keep their file and line. With full debug info a test build of the workspace is 2.5
+# times the size. To see variables in a debugger, build with `CARGO_PROFILE_DEV_DEBUG=full`.
+debug = "line-tables-only"
+
+[profile.dev.package]
+"*" = { debug = false }
+# This project's own libraries, which `"*"` matches because they are not workspace members.
+firew-core = { debug = "line-tables-only" }
+firew-linux = { debug = "line-tables-only" }
+firew-macos = { debug = "line-tables-only" }
+firew-sys = { debug = "line-tables-only" }
+firew-windows = { debug = "line-tables-only" }
+firew-rs = { debug = "line-tables-only" }
+netmetrics = { debug = "line-tables-only" }
+netmetrics-core = { debug = "line-tables-only" }
+netmetrics-linux = { debug = "line-tables-only" }
+netmetrics-macos = { debug = "line-tables-only" }
+netmetrics-sys = { debug = "line-tables-only" }
+netmetrics-windows = { debug = "line-tables-only" }
 
 [profile.release]
 # Measured on the daemon: about 8% smaller and up to 20% more DNS listener throughput than the

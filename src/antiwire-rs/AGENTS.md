@@ -267,7 +267,7 @@ output goes to a window you cannot read. Build unelevated, then run the built te
 cargo test -p antiwire-flow --test live_byte_pipeline --no-run
 $out = "$env:TEMP\antiwire_test.txt"
 $cmd = "$env:TEMP\antiwire_test.cmd"
-$exe = (Get-ChildItem target\debug\deps\live_byte_pipeline-*.exe | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+$exe = (Get-ChildItem target\debug -Recurse -Filter live_byte_pipeline-*.exe | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
 Set-Content $cmd -Encoding ascii @"
 @echo off
 net session >nul 2>&1 && (echo ELEVATED=yes) > "$out" || (echo ELEVATED=no) > "$out"
