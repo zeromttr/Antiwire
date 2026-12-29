@@ -351,14 +351,28 @@ aside.col {
 
 @media (max-width: 1100px) {
   .grid {
-    grid-template-columns: 1fr;
-    overflow-y: auto;
+    grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* Too narrow or too low for the panels to share the window's height. Each takes the height it
+   needs and the page scrolls as one; squeezed into the window they would lie on top of each
+   other. The hosts are a virtual list, which has no height of its own. */
+@media (max-width: 1100px), (max-height: 640px) {
   .scroll {
     overflow-y: auto;
   }
+  .grid {
+    flex: none;
+  }
   .hosts {
-    min-height: 360px;
+    flex: 1 0 min(360px, 70vh);
+  }
+  .dns {
+    flex: 1 0 auto;
+  }
+  aside.col {
+    overflow-y: visible;
   }
 }
 
