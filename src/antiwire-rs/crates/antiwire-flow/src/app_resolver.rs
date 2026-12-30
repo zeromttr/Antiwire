@@ -688,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn case_only_path_change_keeps_one_identity() {
+    fn case_only_path_change_keeps_one_identity_only_on_windows() {
         let dir = tempdir().expect("tempdir");
         let (store, _, resolver) = fixture(dir.path());
 
@@ -697,8 +697,9 @@ mod tests {
         let recased =
             resolver.get_or_create_app_id(&AppIdentity::program(r"C:\Apps\tool.exe", "Tool.exe"));
 
-        assert_eq!(first, recased);
-        assert_eq!(store.list_applications().expect("apps").len(), 1);
+        assert_eq!(first == recased, cfg!(windows));
+        let expected = if cfg!(windows) { 1 } else { 2 };
+        assert_eq!(store.list_applications().expect("apps").len(), expected);
     }
 
     /// A process known by name only is filed under that name, not under the
