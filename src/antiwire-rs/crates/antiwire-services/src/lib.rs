@@ -10,7 +10,6 @@ mod ai_decisions;
 mod application_history;
 mod assemble;
 mod background;
-mod bounded_verifier;
 mod context;
 mod domain_lookup;
 mod geo_database;
@@ -19,6 +18,7 @@ mod lookup_clients;
 #[cfg(test)]
 mod lookup_fakes;
 mod network_mapping;
+mod program_checks;
 mod recorded_signature;
 mod rule_service;
 mod settings_service;
@@ -43,6 +43,7 @@ pub use network_mapping::{
     DeviceWatchRequest, NetworkMappingWorker, NetworkMappingWorkerError, NetworkOverview,
     watch_matches_addr,
 };
+pub use program_checks::ProgramChecks;
 pub use rule_service::{
     CountryRuleSummary, CountrySelector, DomainBlock, HeldAllow, NewCountryBlock, NewRule,
     ProgramBlockState, RetargetOutcome, RuleListing, RuleSelector, RuleService, RuleServiceError,

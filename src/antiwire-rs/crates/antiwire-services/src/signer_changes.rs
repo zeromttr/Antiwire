@@ -11,7 +11,7 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use antiwire_code_signing::{Finding, SignatureVerifier, UnknownReason, Verification};
+use antiwire_code_signing::{Finding, UnknownReason, Verification};
 use antiwire_events::AlertPublisher;
 use antiwire_store::{AcceptedBy, NewSignerChange, SignerChange, Store, StoreError};
 use antiwire_tuning::{
@@ -19,9 +19,8 @@ use antiwire_tuning::{
 };
 use moka::sync::Cache;
 use time::OffsetDateTime;
-use tokio_util::sync::CancellationToken;
 
-use crate::bounded_verifier::BoundedVerifier;
+use crate::program_checks::ProgramChecks;
 use crate::recorded_signature::{Conclusion, finding_on_record};
 use crate::rule_service::{ProgramAllows, RuleService};
 use alert::Consequences;
@@ -40,7 +39,7 @@ pub struct SignerChangeService {
     store: Arc<Store>,
     rules: Arc<RuleService>,
     alerts: AlertPublisher,
-    signatures: Arc<dyn SignatureVerifier>,
+    checks: Arc<ProgramChecks>,
     programs: Arc<dyn Programs>,
     /// The programs of an application with a signer that could not be checked, by path.
     unchecked: Cache<String, Unchecked>,
@@ -54,36 +53,28 @@ struct Unchecked {
 }
 
 impl SignerChangeService {
-    /// A check that is being made when `shutdown` is cancelled is given up on.
     #[must_use]
     pub fn new(
         store: Arc<Store>,
         rules: Arc<RuleService>,
         alerts: AlertPublisher,
-        shutdown: CancellationToken,
+        checks: Arc<ProgramChecks>,
     ) -> Self {
-        let signatures = Arc::new(BoundedVerifier::new(shutdown));
-        Self::with_programs(
-            store,
-            rules,
-            alerts,
-            signatures,
-            Arc::new(InstalledPrograms),
-        )
+        Self::with_programs(store, rules, alerts, checks, Arc::new(InstalledPrograms))
     }
 
     fn with_programs(
         store: Arc<Store>,
         rules: Arc<RuleService>,
         alerts: AlertPublisher,
-        signatures: Arc<dyn SignatureVerifier>,
+        checks: Arc<ProgramChecks>,
         programs: Arc<dyn Programs>,
     ) -> Self {
         Self {
             store,
             rules,
             alerts,
-            signatures,
+            checks,
             programs,
             unchecked: Cache::new(CHECKED_PROGRAMS_CACHE_CAP),
         }

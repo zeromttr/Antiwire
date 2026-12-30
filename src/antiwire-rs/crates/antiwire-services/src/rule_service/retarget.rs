@@ -1,7 +1,5 @@
 //! Moving an application's rules when its executable path changes.
 
-use std::path::Path;
-
 use antiwire_code_signing::{Finding, UnknownReason, Verification};
 use antiwire_policy::{TargetType, Verdict};
 use antiwire_store::{FirewallRule, RuleSigner};
@@ -83,17 +81,17 @@ impl RuleService {
 
         // Checked in the spelling the rules will have, which is the file they will be on.
         let new_path = normalize_target(TargetType::App, new_path)?;
-        let executable = Path::new(&new_path);
         // Reads the whole executable, so it is done before the gate is held, and only for the
-        // sake of an allow.
+        // sake of an allow. Shutdown does not cut it short, because an allow whose program was
+        // not checked stays behind.
         let check = self
             .family_rules(&family)?
             .iter()
             .any(may_have_signer)
-            .then(|| self.signatures.verify(executable));
+            .then(|| self.checks.check_to_the_end(&new_path));
 
         let guard = self.begin_change();
-        let found = check.map(|check| self.still_valid(executable, check));
+        let found = check.map(|check| self.still_valid(&new_path, check));
         let finding = found
             .clone()
             .unwrap_or(Finding::Unknown(UnknownReason::CheckFailed));
@@ -141,7 +139,7 @@ impl RuleService {
     pub(crate) fn give_allows_to_signer(&self, path: &str, check: Verification) -> Result<usize> {
         let path = normalize_target(TargetType::App, path)?;
         let guard = self.begin_change();
-        let finding = self.still_valid(Path::new(&path), check);
+        let finding = self.still_valid(&path, check);
         let Finding::Verified(signers) = &finding else {
             return Err(RuleServiceError::invalid(format!(
                 "the program is {finding}"

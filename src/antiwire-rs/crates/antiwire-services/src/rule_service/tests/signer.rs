@@ -11,6 +11,7 @@ use antiwire_store::{FirewallRule, RuleSigner};
 use time::OffsetDateTime;
 
 use super::{Harness, app, harness, rule};
+use crate::program_checks::tests::checks_by;
 
 const APP: &str = r"c:\users\me\app-1.0\app.exe";
 const OTHER: &str = r"c:\users\me\other.exe";
@@ -88,7 +89,7 @@ impl SignatureVerifier for ReadsAfter {
 fn an_allow_is_in_effect_before_its_program_is_read() {
     let mut h = harness();
     h.signatures.put_signed(APP, "Contoso");
-    h.service = h.service.with_signatures(Arc::new(ReadsAfter {
+    h.service.checks = checks_by(Arc::new(ReadsAfter {
         firewall: h.firewall.clone(),
         signatures: Arc::clone(&h.signatures),
     }));

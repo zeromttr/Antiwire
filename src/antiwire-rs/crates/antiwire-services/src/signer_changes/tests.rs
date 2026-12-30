@@ -19,6 +19,7 @@ use time::Duration;
 use time::macros::datetime;
 
 use super::*;
+use crate::program_checks::tests::checks_by;
 use crate::rule_service::NewRule;
 
 const START: OffsetDateTime = datetime!(2026-01-01 00:00:00 UTC);
@@ -61,6 +62,7 @@ impl Harness {
             .expect("application")
             .app_id;
         let signatures = Arc::new(ScriptedSignatures::default());
+        let checks = checks_by(Arc::clone(&signatures) as Arc<dyn SignatureVerifier>);
         let firewall = FakeFirewall::default();
         let enforce = EnforcementClient::with_filter(firewall.clone()).expect("enforcement worker");
         let programs = Arc::new(ScriptedPrograms::default());
@@ -71,14 +73,14 @@ impl Harness {
             Arc::new(RwLock::new(RuleEngine::new())),
             enforce,
             alerts.clone(),
-        )
-        .with_signatures(Arc::clone(&signatures) as Arc<dyn SignatureVerifier>);
+            Arc::clone(&checks),
+        );
         Self {
             changes: SignerChangeService::with_programs(
                 store,
                 Arc::new(rules),
                 alerts,
-                Arc::clone(&signatures) as Arc<dyn SignatureVerifier>,
+                checks,
                 Arc::clone(&programs) as Arc<dyn Programs>,
             ),
             signatures,

@@ -15,8 +15,8 @@ use antiwire_geo::{GeoIpLookup, OuiResolver};
 use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_services::{
-    ApplicationHistoryService, DomainServices, DomainServicesParts, LookupClients, RuleService,
-    ServiceContext, SignerChangeService,
+    ApplicationHistoryService, DomainServices, DomainServicesParts, LookupClients, ProgramChecks,
+    RuleService, ServiceContext, SignerChangeService,
 };
 use antiwire_store::{DaemonSetting, SettingsFeed, Store};
 use antiwire_tuning::{DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, UPDATE_CHECK_INTERVAL_HOURS};
@@ -71,12 +71,14 @@ fn rule_service(
     engine: &Arc<RwLock<RuleEngine>>,
     enforce: &EnforcementClient,
     alerts: &AlertPublisher,
+    checks: &Arc<ProgramChecks>,
 ) -> RuleService {
     RuleService::new(
         Arc::clone(store),
         Arc::clone(engine),
         enforce.clone(),
         alerts.clone(),
+        Arc::clone(checks),
     )
     // The system's resolver may hold the answer a changed rule replaces.
     .on_domain_rule_change(antiwire_dns::forget_cached_answers)
@@ -95,18 +97,16 @@ impl ApplicationWatch {
         store: &Arc<Store>,
         rules: &Arc<RuleService>,
         alerts: &AlertPublisher,
+        checks: Arc<ProgramChecks>,
         shutdown: &CancellationToken,
     ) -> Self {
         let changes = Arc::new(SignerChangeService::new(
             Arc::clone(store),
             Arc::clone(rules),
             alerts.clone(),
-            shutdown.clone(),
+            Arc::clone(&checks),
         ));
-        let history = Arc::new(ApplicationHistoryService::new(
-            Arc::clone(store),
-            shutdown.clone(),
-        ));
+        let history = Arc::new(ApplicationHistoryService::new(Arc::clone(store), checks));
         Self {
             retargeter: Arc::new(RuleRetargeter::spawn(
                 Arc::clone(rules),
@@ -144,16 +144,23 @@ pub(crate) fn assemble_daemon_context(
         Arc::clone(&store),
         Some(siem.clone()),
     );
-    let rule_service = Arc::new(rule_service(&store, &rule_engine, &enforce, &alerts));
+    let shutdown = CancellationToken::new();
+    let checks = Arc::new(ProgramChecks::new(shutdown.clone()));
+    let rule_service = Arc::new(rule_service(
+        &store,
+        &rule_engine,
+        &enforce,
+        &alerts,
+        &checks,
+    ));
     // Empty until the `GeoIP` service loads the database at start.
     let geo = Arc::new(ArcSwap::from_pointee(GeoIpLookup::new()));
-    let shutdown = CancellationToken::new();
     let ApplicationWatch {
         history: application_history,
         changes: signer_changes,
         retargeter: rule_retargeter,
         recorder: application_recorder,
-    } = ApplicationWatch::start(&store, &rule_service, &alerts, &shutdown);
+    } = ApplicationWatch::start(&store, &rule_service, &alerts, checks, &shutdown);
     let app_resolver = Arc::new(
         AppIdResolver::new(Arc::clone(&store), alerts.clone(), siem.clone())
             .with_rule_retargeter(Arc::clone(&rule_retargeter) as Arc<dyn AppRuleRetargeter>)

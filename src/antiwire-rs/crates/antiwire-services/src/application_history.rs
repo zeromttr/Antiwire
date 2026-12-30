@@ -1,30 +1,25 @@
 //! Where an application has run from, and whose signature its programs carried there.
 
-use std::path::Path;
 use std::sync::Arc;
 
-use antiwire_code_signing::{Finding, SignatureVerifier, UnknownReason, Verification};
+use antiwire_code_signing::Verification;
 use antiwire_store::{
     Application, ApplicationPathHistoryEntry, SignatureStatus, Store, StoreError,
 };
-use antiwire_tuning::{CHECKED_PROGRAM_TTL, CHECKED_PROGRAMS_CACHE_CAP, PROGRAM_REPORT_INTERVAL};
+use antiwire_tuning::{CHECKED_PROGRAMS_CACHE_CAP, PROGRAM_REPORT_INTERVAL};
 use moka::sync::Cache;
 use time::OffsetDateTime;
-use tokio_util::sync::CancellationToken;
 
-use crate::bounded_verifier::BoundedVerifier;
+use crate::program_checks::ProgramChecks;
 use crate::recorded_signature::{Conclusion, signer_of};
 
 /// Keeps and reads the history of each application.
 pub struct ApplicationHistoryService {
     store: Arc<Store>,
-    signatures: Arc<dyn SignatureVerifier>,
-    /// What each program was last found to be, by its path. A check reads the whole program,
-    /// so a file that has not changed is not checked again for as long as this is kept.
-    checked: Cache<String, Verification>,
-    /// When the use of a program by an application was last recorded, for the programs in
-    /// `checked`.
-    recorded: Cache<(i32, String), OffsetDateTime>,
+    checks: Arc<ProgramChecks>,
+    /// When the use of a program by an application was last recorded, and what the program was
+    /// found to be then.
+    recorded: Cache<(i32, String), (OffsetDateTime, Verification)>,
 }
 
 /// What is on record of one application. Every list has the latest first.
@@ -51,20 +46,11 @@ pub struct SignaturePeriod {
 }
 
 impl ApplicationHistoryService {
-    /// A check that is being made when `shutdown` is cancelled is given up on.
     #[must_use]
-    pub fn new(store: Arc<Store>, shutdown: CancellationToken) -> Self {
-        Self::with_signatures(store, Arc::new(BoundedVerifier::new(shutdown)))
-    }
-
-    fn with_signatures(store: Arc<Store>, signatures: Arc<dyn SignatureVerifier>) -> Self {
+    pub fn new(store: Arc<Store>, checks: Arc<ProgramChecks>) -> Self {
         Self {
             store,
-            signatures,
-            checked: Cache::builder()
-                .max_capacity(CHECKED_PROGRAMS_CACHE_CAP)
-                .time_to_live(CHECKED_PROGRAM_TTL)
-                .build(),
+            checks,
             recorded: Cache::new(CHECKED_PROGRAMS_CACHE_CAP),
         }
     }
@@ -85,22 +71,17 @@ impl ApplicationHistoryService {
         path: &str,
         seen_at: OffsetDateTime,
     ) -> Result<Verification, StoreError> {
-        let file = Path::new(path);
-        let earlier = self
-            .checked
-            .get(path)
-            .filter(|earlier| self.signatures.is_current(file, earlier));
+        let verification = self.checks.check(path);
         let recorded = (app_id, path.to_owned());
-        if let Some(earlier) = &earlier
-            && let Some(at) = self.recorded.get(&recorded)
+        if let Some((at, earlier)) = self.recorded.get(&recorded)
+            && earlier == verification
             && std::time::Duration::try_from(seen_at - at)
                 .is_ok_and(|since| since < PROGRAM_REPORT_INTERVAL)
         {
-            return Ok(earlier.clone());
+            return Ok(verification);
         }
         self.store
             .record_application_location(app_id, path, seen_at)?;
-        let verification = earlier.unwrap_or_else(|| self.check(path));
         if let Some(found) = Conclusion::of(&verification.finding) {
             self.store.record_application_signature(
                 app_id,
@@ -110,7 +91,8 @@ impl ApplicationHistoryService {
                 |recorded| found.is(recorded),
             )?;
         }
-        self.recorded.insert(recorded, seen_at);
+        self.recorded
+            .insert(recorded, (seen_at, verification.clone()));
         Ok(verification)
     }
 
@@ -142,31 +124,18 @@ impl ApplicationHistoryService {
             application,
         }))
     }
-
-    fn check(&self, path: &str) -> Verification {
-        let check = self.signatures.verify(Path::new(path));
-        // Any other reason may be gone by the next time.
-        let settled = !matches!(
-            check.finding,
-            Finding::Unknown(reason) if reason != UnknownReason::Packaged
-        );
-        if settled {
-            self.checked.insert(path.to_owned(), check.clone());
-        } else {
-            self.checked.invalidate(path);
-        }
-        check
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use antiwire_code_signing::test_support::{ScriptedSignatures, doubtful_signer, signer};
+    use antiwire_code_signing::{Finding, SignatureVerifier, UnknownReason};
     use antiwire_policy::AppIdentity;
     use time::Duration;
     use time::macros::datetime;
 
     use super::*;
+    use crate::program_checks::tests::checks_by;
 
     const START: OffsetDateTime = datetime!(2026-01-01 00:00:00 UTC);
     const V1: &str = r"C:\apps\app-1.0\app.exe";
@@ -190,9 +159,9 @@ mod tests {
                 .app_id;
             let signatures = Arc::new(ScriptedSignatures::default());
             Self {
-                history: ApplicationHistoryService::with_signatures(
+                history: ApplicationHistoryService::new(
                     store,
-                    Arc::clone(&signatures) as Arc<dyn SignatureVerifier>,
+                    checks_by(Arc::clone(&signatures) as Arc<dyn SignatureVerifier>),
                 ),
                 signatures,
                 app_id,
@@ -293,32 +262,6 @@ mod tests {
             START + Duration::hours(2),
             "that it ran is known all the same"
         );
-    }
-
-    #[test]
-    fn a_program_is_read_again_only_when_it_was_replaced_or_could_not_be_told() {
-        let app = Harness::new();
-        let reads = || app.signatures.take_checked().len();
-        app.signatures.put_signed(V1, "Contoso");
-        app.run(V1, 0);
-        app.run(V1, 1);
-        assert_eq!(reads(), 1);
-
-        app.signatures.put_signed(V1, "Contoso");
-        app.run(V1, 2);
-        assert_eq!(reads(), 1, "another file");
-
-        app.signatures
-            .put(V1, Finding::Unknown(UnknownReason::Packaged));
-        app.run(V1, 3);
-        app.run(V1, 4);
-        assert_eq!(reads(), 1, "a package's program stays one");
-
-        app.signatures
-            .put(V1, Finding::Unknown(UnknownReason::CheckFailed));
-        app.run(V1, 5);
-        app.run(V1, 6);
-        assert_eq!(reads(), 2);
     }
 
     #[test]

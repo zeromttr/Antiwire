@@ -13,8 +13,8 @@ use antiwire_geo::GeoIpLookup;
 use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_services::{
-    ApplicationHistoryService, DomainServices, DomainServicesParts, LookupClients, RuleService,
-    ServiceContext, SignerChangeService,
+    ApplicationHistoryService, DomainServices, DomainServicesParts, LookupClients, ProgramChecks,
+    RuleService, ServiceContext, SignerChangeService,
 };
 use antiwire_store::{SettingsFeed, Store};
 use antiwire_update::launcher::DetachedLauncher;
@@ -101,11 +101,13 @@ impl TestParts {
         let enforce = EnforcementClient::with_filter(firewall.clone()).expect("firewall worker");
         enforce.start().expect("start the firewall worker");
         let engine = Arc::new(RwLock::new(RuleEngine::new()));
+        let checks = Arc::new(ProgramChecks::new(CancellationToken::new()));
         let rules = Arc::new(RuleService::new(
             Arc::clone(&store),
             Arc::clone(&engine),
             enforce,
             alerts.clone(),
+            Arc::clone(&checks),
         ));
         let services = DomainServices::assemble(DomainServicesParts {
             context: ServiceContext {
@@ -120,11 +122,11 @@ impl TestParts {
                 Arc::clone(&store),
                 rules,
                 alerts.clone(),
-                CancellationToken::new(),
+                Arc::clone(&checks),
             )),
             application_history: Arc::new(ApplicationHistoryService::new(
                 Arc::clone(&store),
-                CancellationToken::new(),
+                checks,
             )),
             engine,
             geo: Arc::new(ArcSwap::from_pointee(GeoIpLookup::new())),

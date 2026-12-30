@@ -82,7 +82,7 @@ mod tests {
     use antiwire_enforce::test_support::FakeFirewall;
     use antiwire_events::{AlertPublisher, NotificationHub};
     use antiwire_policy::{AppIdentity, RuleEngine};
-    use antiwire_services::RuleService;
+    use antiwire_services::{ProgramChecks, RuleService};
     use antiwire_store::Store;
     use parking_lot::RwLock;
 
@@ -100,9 +100,10 @@ mod tests {
             .record_application_sighting(&AppIdentity::program(path, "program"), long_ago)
             .expect("application")
             .app_id;
+        let checks = Arc::new(ProgramChecks::new(CancellationToken::new()));
         let history = Arc::new(ApplicationHistoryService::new(
             Arc::clone(&store),
-            CancellationToken::new(),
+            Arc::clone(&checks),
         ));
         let alerts = AlertPublisher::unsaved(NotificationHub::new(), None);
         let rules = RuleService::new(
@@ -110,12 +111,13 @@ mod tests {
             Arc::new(RwLock::new(RuleEngine::new())),
             EnforcementClient::with_filter(FakeFirewall::default()).expect("firewall worker"),
             alerts.clone(),
+            Arc::clone(&checks),
         );
         let changes = Arc::new(SignerChangeService::new(
             Arc::clone(&store),
             Arc::new(rules),
             alerts,
-            CancellationToken::new(),
+            checks,
         ));
         let last_seen = || {
             let history = history.of(app_id).expect("read").expect("application");
