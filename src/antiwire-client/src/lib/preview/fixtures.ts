@@ -9,7 +9,7 @@ import type {
 } from '../types';
 import type { CapturedPacketDto, SettingsDto, api } from '../api/daemon';
 import type { ApplicationHistory } from '../models/application-history';
-import type { ScriptRun } from '../models/scripts';
+import type { Origin, OriginParent } from '../models/origins';
 import type { SignerChange } from '../models/signer-changes';
 
 type NetworkState = Awaited<ReturnType<typeof api.getNetworkMappingState>>;
@@ -26,35 +26,42 @@ export function createFixtures(now: number) {
     'weather.example.org',
   ];
   const countries = ['US', 'DE', 'GB', 'NL', 'JP', 'AU'];
-  /** Code runs a script of its own in every other row, and code without a name in one of them. */
-  const scriptRun = (i: number): ScriptRun => ({
-    script: {
-      name: i === 3 ? '' : 'test.mjs',
-      path: i === 3 ? '' : 'C:\\Preview\\work\\test.mjs',
-      runtime: 'node',
-      kind: i === 3 ? 'inline' : 'file',
-    },
-    scriptSignatureStatus: 'unknown',
-    scriptSigner: '',
-    programSignatureStatus: 'verified',
-    programSigner: 'Code Example Ltd',
-    parents: [
-      {
-        name: 'pwsh.exe',
-        path: 'C:\\Preview\\PowerShell\\pwsh.exe',
-        script: 'build.ps1',
-        signatureStatus: 'verified',
-        signer: 'Shell Example Corporation',
-      },
-      {
-        name: 'terminal.exe',
-        path: 'C:\\Preview\\Terminal\\terminal.exe',
-        script: '',
-        signatureStatus: 'unsigned',
-        signer: '',
-      },
-    ],
+  const parent = (name: string, signer: string, script = ''): OriginParent => ({
+    name: `${name}.exe`,
+    path: `C:\\Preview\\${name}\\${name}.exe`,
+    script,
+    signatureStatus: signer ? 'verified' : 'unsigned',
+    signer,
   });
+  /**
+   * Every application was started by the desktop. Code runs a script from a terminal in every
+   * other row, and code without a name in one of them.
+   */
+  const origin = (name: string, i: number): Origin => {
+    const runsScript = name === 'Code' && i % 4 === 3;
+    const desktop = parent('desktop', 'Desktop Example Corporation');
+    return {
+      script: runsScript
+        ? {
+            name: i === 3 ? '' : 'test.mjs',
+            path: i === 3 ? '' : 'C:\\Preview\\work\\test.mjs',
+            runtime: 'node',
+            kind: i === 3 ? 'inline' : 'file',
+          }
+        : undefined,
+      scriptSignatureStatus: 'unknown',
+      scriptSigner: '',
+      programSignatureStatus: 'verified',
+      programSigner: `${name} Example Ltd`,
+      parents: runsScript
+        ? [
+            parent('pwsh', 'Shell Example Corporation', 'build.ps1'),
+            parent('terminal', ''),
+            desktop,
+          ]
+        : [desktop],
+    };
+  };
   const logs: ConnectionLog[] = Array.from({ length: 96 }, (_, i) => {
     const app = i % apps.length;
     const blocked = i % 7 === 0;
@@ -79,7 +86,7 @@ export function createFixtures(now: number) {
       closedAt: i % 4 === 0 ? second - i * 12 : 0,
       countryCode: countries[app],
       blocklistNames: blocked ? ['Preview privacy list'] : [],
-      scriptRun: apps[app] === 'Code' && i % 4 === 3 ? scriptRun(i) : undefined,
+      origin: origin(apps[app], i),
     };
   });
   const day = 86_400;

@@ -1,6 +1,6 @@
 import type { ActiveApplicationsResponse, StatsResponse } from '../daemon/messages';
 import { pick } from './pick';
-import { scriptToDto } from './scripts';
+import { scriptToDto } from './origins';
 
 export interface StatsDto {
   bytesSent: number;

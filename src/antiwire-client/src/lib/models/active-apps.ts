@@ -1,4 +1,4 @@
-import { normalizeScript, type Script } from '#lib/models/scripts.ts';
+import { normalizeScript, type Script } from '#lib/models/origins.ts';
 import { list, record } from '#lib/utils/untyped.ts';
 
 /** What some live connections amount to right now. */

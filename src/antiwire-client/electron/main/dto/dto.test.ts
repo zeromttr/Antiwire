@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import type { NotificationEvent, ScriptRun, TrafficEvent } from '../daemon/messages';
+import type { NotificationEvent, Origin, TrafficEvent } from '../daemon/messages';
 import { eventId, eventToDto, parseAlertId } from './alerts';
 import { applicationHistoryToDto, signatureStatusName } from './application-history';
 import {
@@ -7,6 +7,7 @@ import {
   logsToCsv,
   logsToJson,
   logToDto,
+  logsPageToDto,
   neutralizeFormula,
   outcomeName,
   type ConnectionLogDto,
@@ -89,6 +90,7 @@ const event: TrafficEvent = {
   closedAt: 0,
   isActive: true,
   appId: 12,
+  origin: 0,
 };
 
 const script = {
@@ -98,7 +100,7 @@ const script = {
   kind: 'SCRIPT_KIND_FILE',
 };
 
-const scriptRun: ScriptRun = {
+const origin: Origin = {
   script,
   scriptSignatureStatus: 'SIGNATURE_STATUS_UNSPECIFIED',
   scriptSigner: '',
@@ -116,34 +118,43 @@ const scriptRun: ScriptRun = {
 };
 
 describe('connection logs', () => {
-  it('names the script, and forwards nothing else the daemon may add to it', () => {
+  const page = (logs: TrafficEvent[], origins: Origin[]) =>
+    logsPageToDto({ logs, origins, totalCount: logs.length, blockedCount: 0 }).logs;
+
+  it('names what a connection came from, and forwards nothing else the daemon may add', () => {
     const extra = { commandLine: 'bun test.mjs --token secret' };
-    const parents = scriptRun.parents.map((parent) => ({ ...parent, ...extra }));
-    const sent = { ...scriptRun, ...extra, script: { ...script, ...extra }, parents };
-    expect(logToDto({ ...event, scriptRun: sent }).scriptRun).toEqual({
-      ...scriptRun,
+    const parents = origin.parents.map((parent) => ({ ...parent, ...extra }));
+    const sent = { ...origin, ...extra, script: { ...script, ...extra }, parents };
+    const plain = { ...origin, script: null, parents: [] };
+    const rows = page(
+      [{ ...event, origin: 2 }, event, { ...event, origin: 1 }, { ...event, origin: 9 }],
+      [plain, sent],
+    );
+    expect(rows[0].origin).toEqual({
+      ...origin,
       script: { ...script, kind: 'file' },
       scriptSignatureStatus: 'unknown',
       programSignatureStatus: 'verified',
-      parents: [{ ...scriptRun.parents[0], signatureStatus: 'ad_hoc' }],
+      parents: [{ ...origin.parents[0], signatureStatus: 'ad_hoc' }],
     });
-    expect(logToDto({ ...event, scriptRun: null }).scriptRun).toBeNull();
-    expect(logToDto(event).scriptRun).toBeNull();
+    expect(rows[1].origin).toBeNull();
+    expect(rows[2].origin).toMatchObject({ script: null, programSigner: 'Oven' });
+    expect(rows[3].origin).toBeNull();
   });
 
   it('exports the script, with formulas in its name defused', () => {
-    const row = logsToCsv([logToDto({ ...event, scriptRun })]).split('\n')[1];
+    const row = logsToCsv(page([{ ...event, origin: 1 }], [origin])).split('\n')[1];
     expect(row.endsWith(",false,'=test.mjs,file,C:\\work\\=test.mjs")).toBe(true);
   });
 
   it('carries the source port and the application', () => {
-    expect(logToDto(event).sourcePort).toBe(5000);
-    expect(logToDto(event).applicationId).toBe(12);
+    expect(logToDto(event, []).sourcePort).toBe(5000);
+    expect(logToDto(event, []).applicationId).toBe(12);
   });
 
   it('lets close evidence win over liveness', () => {
-    expect(logToDto(event).isActive).toBe(true);
-    expect(logToDto({ ...event, closedAt: 10 }).isActive).toBe(false);
+    expect(logToDto(event, []).isActive).toBe(true);
+    expect(logToDto({ ...event, closedAt: 10 }, []).isActive).toBe(false);
   });
 
   it('fills unset filters like the Rust request', () => {
@@ -167,7 +178,7 @@ describe('connection logs', () => {
 
   it('quotes awkward CSV values', () => {
     const log: ConnectionLogDto = {
-      ...logToDto(event),
+      ...logToDto(event, []),
       applicationName: 'evil",1,"x',
       domain: '=HYPERLINK("http://e")',
       action: 'allow',
@@ -182,7 +193,7 @@ describe('connection logs', () => {
   });
 
   it('exports JSON with the fields in order, indented', () => {
-    const json = logsToJson([logToDto(event)]);
+    const json = logsToJson([logToDto(event, [])]);
     expect(Object.keys(JSON.parse(json)[0])).toEqual([
       'id',
       'closedAt',
@@ -205,6 +216,18 @@ describe('connection logs', () => {
       'scriptRun',
     ]);
     expect(json.startsWith('[\n  {\n    "id": 9,')).toBe(true);
+  });
+
+  it('exports what led to a connection as JSON only where it was a script', () => {
+    const rows = page(
+      [
+        { ...event, origin: 1 },
+        { ...event, origin: 2 },
+      ],
+      [origin, { ...origin, script: null }],
+    );
+    const exported = JSON.parse(logsToJson(rows)) as { scriptRun: unknown }[];
+    expect(exported.map((row) => row.scriptRun)).toEqual([rows[0].origin, null]);
   });
 });
 

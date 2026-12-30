@@ -40,7 +40,7 @@ import {
 import { recordActionLabel } from './list/records-list';
 import RecordDnsRecords from './RecordDnsRecords';
 import RecordDomainLookup from './RecordDomainLookup';
-import RecordScript from './RecordScript';
+import RecordOrigin from './RecordOrigin';
 import RecordSubdomains from './RecordSubdomains';
 import {
   canTargetRecordRule,
@@ -99,7 +99,7 @@ export const RecordInspector = memo(function RecordInspector({
         : '';
   const blockedBy = tone === 'blocked' ? recordBlockedByText(record) : '';
   const exeName = recordExecutableName(record);
-  const script = record.scriptRun?.script;
+  const script = record.origin?.script;
   const title = recordDetailTitle(record);
 
   useEffect(() => {
@@ -350,7 +350,7 @@ export const RecordInspector = memo(function RecordInspector({
           </div>
         </dl>
 
-        <RecordScript record={record} />
+        <RecordOrigin record={record} />
         <RecordDomainLookup
           domain={record.domain}
           inferred={record.domainInferred}

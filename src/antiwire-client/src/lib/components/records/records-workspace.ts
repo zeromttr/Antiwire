@@ -222,7 +222,7 @@ export class RecordsWorkspace extends TrackedReactive {
    * its scripts apart.
    */
   get showApplicationColumn() {
-    return this.selectedApp === 'ALL' || this.logs.some((log) => log.scriptRun);
+    return this.selectedApp === 'ALL' || this.logs.some((log) => log.origin?.script);
   }
 
   get colDefs() {

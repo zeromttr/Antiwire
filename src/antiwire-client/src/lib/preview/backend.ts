@@ -202,13 +202,13 @@ export function createPreviewBackend(clock = Date.now) {
         };
         const byApp = groupLogs(fixtures.logs, (row) => row.applicationName);
         const applications = byApp.map((rows, index) => {
-          const byScript = groupLogs(rows, (row) => row.scriptRun?.script.name);
+          const byScript = groupLogs(rows, (row) => row.origin?.script?.name);
           return {
             appName: rows[0].applicationName,
             appPath: rows[0].applicationPath,
             ...live(rows, index),
             scripts: (byScript.length > 1 ? byScript : []).map((part, at) => ({
-              script: part[0].scriptRun?.script,
+              script: part[0].origin?.script,
               ...live(part, index + at),
             })),
           };

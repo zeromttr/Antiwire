@@ -4,7 +4,7 @@ import { applicationHistoryToDto } from '../dto/application-history';
 import { DECISIONS, signerChangeToDto } from '../dto/signer-changes';
 import { SETTINGS_FIELDS } from '../dto/settings';
 import { activeApplicationsToDto, statsToDto } from '../dto/stats';
-import { domainLookupToDto, logToDto } from '../dto/records';
+import { domainLookupToDto, logsPageToDto } from '../dto/records';
 import type { UnaryRpcs } from './messages';
 import { loadService, type AnyMethod } from './proto';
 
@@ -99,21 +99,20 @@ describe('proto decoding', () => {
     });
   });
 
-  it('reads the script of a connection, and every kind the proto has', () => {
+  it('reads what a connection came from, and every kind of script the proto has', () => {
     const kinds = ['file', 'file', 'module', 'task', 'package', 'inline'];
     const script = { name: 'test.mjs', path: 'C:\\work\\test.mjs', runtime: 'bun' };
     const signers = { scriptSigner: '', programSigner: 'Example Ltd' };
     const parent = { name: 'pwsh.exe', path: 'C:\\pwsh.exe', script: 'a.ps1', signer: 'Shell' };
-    const sent = kinds.map((_, kind) => ({
-      scriptRun: {
-        script: { ...script, kind },
-        ...signers,
-        programSignatureStatus: 1,
-        parents: [{ ...parent, signatureStatus: 3 }],
-      },
+    const origins = kinds.map((_, kind) => ({
+      script: { ...script, kind },
+      ...signers,
+      programSignatureStatus: 1,
+      parents: [{ ...parent, signatureStatus: 3 }],
     }));
-    const { logs } = roundTrip('GetConnectionLogs', { logs: [...sent, {}] });
-    expect(logs.map((log) => logToDto(log).scriptRun)).toEqual([
+    const sent = origins.map((_, at) => ({ origin: at + 1 }));
+    const page = roundTrip('GetConnectionLogs', { logs: [...sent, {}], origins });
+    expect(logsPageToDto(page).logs.map((log) => log.origin)).toEqual([
       ...kinds.map((kind) => ({
         script: { ...script, kind },
         ...signers,

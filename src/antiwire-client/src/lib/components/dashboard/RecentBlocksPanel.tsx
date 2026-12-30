@@ -68,7 +68,7 @@ function BlockRow({
         <span className={styles.target}>{displayText(blockedTarget(log))}</span>
         <span className={styles.origin}>
           <span className={styles.app}>
-            <ConnectionOrigin application={log.applicationName} script={log.scriptRun?.script} />
+            <ConnectionOrigin application={log.applicationName} script={log.origin?.script} />
           </span>
           {lists && <span className={styles.lists}>{displayText(lists)}</span>}
         </span>

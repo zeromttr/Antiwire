@@ -1,4 +1,4 @@
-import type { Script, ScriptKind, ScriptRun } from '../daemon/messages';
+import type { Origin, Script, ScriptKind } from '../daemon/messages';
 import { signatureStatusName } from './application-history';
 import { pick } from './pick';
 
@@ -24,16 +24,15 @@ export function scriptToDto(script: Script | null | undefined) {
   };
 }
 
-/** The run of a script, with its signatures and parents; `null` when there was none. */
-export function scriptRunToDto(run: ScriptRun | null | undefined) {
-  if (!run) return null;
+/** What a connection came from, with its signatures and parents. */
+export function originToDto(origin: Origin) {
   return {
-    script: scriptToDto(run.script),
-    scriptSignatureStatus: signatureStatusName(run.scriptSignatureStatus),
-    scriptSigner: run.scriptSigner,
-    programSignatureStatus: signatureStatusName(run.programSignatureStatus),
-    programSigner: run.programSigner,
-    parents: run.parents.map((parent) => ({
+    script: scriptToDto(origin.script),
+    scriptSignatureStatus: signatureStatusName(origin.scriptSignatureStatus),
+    scriptSigner: origin.scriptSigner,
+    programSignatureStatus: signatureStatusName(origin.programSignatureStatus),
+    programSigner: origin.programSigner,
+    parents: origin.parents.map((parent) => ({
       ...pick(parent, ['name', 'path', 'script'] as const),
       signatureStatus: signatureStatusName(parent.signatureStatus),
       signer: parent.signer,
@@ -41,4 +40,4 @@ export function scriptRunToDto(run: ScriptRun | null | undefined) {
   };
 }
 
-export type ScriptRunDto = NonNullable<ReturnType<typeof scriptRunToDto>>;
+export type OriginDto = ReturnType<typeof originToDto>;

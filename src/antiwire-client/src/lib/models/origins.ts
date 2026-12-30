@@ -1,4 +1,4 @@
-/** What a runtime such as Node.js or Python was running, and the processes that led to it. */
+/** What a connection came from: a program, the script it ran, and what started it. */
 
 import { m } from '#lib/i18n/messages.ts';
 import { SIGNATURE_STATUSES, type SignatureStatus } from '#lib/models/application-history.ts';
@@ -10,7 +10,7 @@ const SCRIPT_KINDS = ['file', 'module', 'task', 'package', 'inline'] as const;
 export type ScriptKind = (typeof SCRIPT_KINDS)[number];
 
 /** A signature's status is `unknown` when it was not checked or could not be told. */
-export type ScriptParent = {
+export type OriginParent = {
   name: string;
   path: string;
   /** The script it was running itself; empty when it ran none. */
@@ -28,21 +28,22 @@ export type Script = {
   kind: ScriptKind;
 };
 
-export type ScriptRun = {
-  script: Script;
+export type Origin = {
+  /** Absent when the application ran none, or that is not known. */
+  script?: Script;
   scriptSignatureStatus: SignatureStatus;
   scriptSigner: string;
-  /** The signature of the application the script ran through. */
+  /** The signature of the application that made the connection. */
   programSignatureStatus: SignatureStatus;
   programSigner: string;
   /** The nearest first. */
-  parents: ScriptParent[];
+  parents: OriginParent[];
 };
 
 function normalizeSignature(
   status: unknown,
   signer: unknown,
-): Pick<ScriptParent, 'signatureStatus' | 'signer'> {
+): Pick<OriginParent, 'signatureStatus' | 'signer'> {
   return { signatureStatus: oneOf(status, SIGNATURE_STATUSES, 'unknown'), signer: text(signer) };
 }
 
@@ -57,14 +58,13 @@ export function normalizeScript(raw: unknown): Script | undefined {
   };
 }
 
-export function normalizeScriptRun(raw: unknown): ScriptRun | undefined {
+export function normalizeOrigin(raw: unknown): Origin | undefined {
+  if (!raw) return undefined;
   const d = record(raw);
-  const script = normalizeScript(d.script);
-  if (!script) return undefined;
   const own = normalizeSignature(d.scriptSignatureStatus, d.scriptSigner);
   const program = normalizeSignature(d.programSignatureStatus, d.programSigner);
   return {
-    script,
+    script: normalizeScript(d.script),
     scriptSignatureStatus: own.signatureStatus,
     scriptSigner: own.signer,
     programSignatureStatus: program.signatureStatus,
@@ -94,20 +94,22 @@ export function connectionOrigin(
   return { name: scriptName(script), via: m.script_via({ application: applicationName }) };
 }
 
-/** The processes that led to a script, the first to start on top and its application last. */
+/** The processes that led to a connection, the first to start on top and its application last. */
 export function processChain(
-  run: ScriptRun,
+  origin: Origin,
   applicationName: string,
   applicationPath: string,
-): ScriptParent[] {
+): OriginParent[] {
+  // `svchost.exe::Dnscache`: the name says both, and the end of the path is no file name.
+  const isHosted = applicationPath.includes('::');
   return [
-    ...run.parents.toReversed(),
+    ...origin.parents.toReversed(),
     {
-      name: applicationFileName(applicationPath) || applicationName,
+      name: (!isHosted && applicationFileName(applicationPath)) || applicationName,
       path: applicationPath,
-      script: scriptName(run.script),
-      signatureStatus: run.programSignatureStatus,
-      signer: run.programSigner,
+      script: origin.script ? scriptName(origin.script) : '',
+      signatureStatus: origin.programSignatureStatus,
+      signer: origin.programSigner,
     },
   ];
 }

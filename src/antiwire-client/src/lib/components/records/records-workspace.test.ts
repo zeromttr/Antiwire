@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, mock, spyOn, test } from 'bun:test';
 import type { AppSummary, ConnectionLog } from '#lib/types/index.ts';
 import type { ActivityBucket } from '#lib/models/activity-heatmap.ts';
-import { normalizeScriptRun } from '#lib/models/scripts.ts';
+import { normalizeOrigin } from '#lib/models/origins.ts';
 import { loadMessages, m } from '#lib/i18n/messages.ts';
 import { RecordsWorkspace, type RecordsHost } from './records-workspace';
 import { recordsLogItemKey } from './list/records-list';
@@ -96,7 +96,8 @@ beforeAll(async () => {
 
 describe('RecordsWorkspace.showApplicationColumn', () => {
   test('hides a name every row would repeat, unless the rows name scripts', () => {
-    const scriptRun = normalizeScriptRun({
+    const plain = normalizeOrigin({ parents: [{ name: 'explorer.exe' }] });
+    const origin = normalizeOrigin({
       script: { name: 'test.mjs', runtime: 'bun', kind: 'file' },
     });
     const shown = (logs: ConnectionLog[], selectedApp: string) => {
@@ -106,7 +107,8 @@ describe('RecordsWorkspace.showApplicationColumn', () => {
     };
     expect(shown([log()], 'ALL')).toBe(true);
     expect(shown([log()], 'Chrome')).toBe(false);
-    expect(shown([log(), log({ scriptRun })], 'Chrome')).toBe(true);
+    expect(shown([log({ origin: plain })], 'Chrome')).toBe(false);
+    expect(shown([log(), log({ origin })], 'Chrome')).toBe(true);
   });
 });
 
