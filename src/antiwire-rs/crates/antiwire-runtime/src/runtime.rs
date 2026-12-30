@@ -514,8 +514,7 @@ async fn drain(parts: DrainParts) -> Result<()> {
             context.services.hosts_blocklist.shutdown(),
             context.services.geo_database.shutdown(),
             context.services.network_mapping.shutdown(),
-            context.rule_retargeter.shutdown(),
-            context.application_recorder.shutdown(),
+            context.program_watch.shutdown(),
         );
     };
     let flows = drain_flows(

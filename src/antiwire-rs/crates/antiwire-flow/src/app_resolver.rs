@@ -13,24 +13,15 @@ use tracing::warn;
 use crate::process_resolver::ProcessIdentities;
 use crate::sanitize;
 
-/// Re-points persisted firewall rules when an application's executable moves.
-///
-/// The flow layer observes the move; rule persistence and native enforcement
-/// live above it, so the wiring is injected as a callback. Implementations
-/// must be best-effort: the resolver cannot recover from a failed retarget.
-pub trait AppRuleRetargeter: Send + Sync {
-    /// Points rules targeting `previous_path` at `new_path`, where the application `app_id`
-    /// runs from now.
-    fn retarget_app_rules(&self, app_id: i32, previous_path: &str, new_path: &str);
-}
-
-/// Is told which programs use the network, to keep a history of them.
+/// Is told which programs use the network. What follows from that, such as rules that are to
+/// follow an application to its new version, is decided above the flow layer.
 pub trait ProgramObserver: Send + Sync {
-    /// The application `app_id` is running the program at `path`. Returns whether that was
-    /// taken in; when it was not, the program is reported again at its next connection.
+    /// The application `app_id` is running the program at `path`, and was updated to it when
+    /// that is `updated_from` another. Returns whether that was taken in; when it was not, the
+    /// program is reported again at its next connection, but the update is not.
     ///
     /// Called where traffic is processed, so it must not wait for anything.
-    fn program_seen(&self, app_id: i32, path: &str) -> bool;
+    fn program_seen(&self, app_id: i32, path: &str, updated_from: Option<&str>) -> bool;
 }
 
 /// Resolves executable paths to persisted application ids, creating rows on first sight.
@@ -45,7 +36,6 @@ pub struct AppIdResolver {
     alerts: AlertPublisher,
     siem: SiemExporter,
     known: Cache<ApplicationKey, i32>,
-    rule_retargeter: Option<Arc<dyn AppRuleRetargeter>>,
     observer: Option<Arc<dyn ProgramObserver>>,
     /// The runs of programs reported to `observer` of late.
     reported: Cache<ProgramRun, ()>,
@@ -88,7 +78,6 @@ impl AppIdResolver {
             alerts,
             siem,
             known: build_known_app_cache(KNOWN_APP_IDS_CACHE_CAP),
-            rule_retargeter: None,
             observer: None,
             reported: Cache::builder()
                 .max_capacity(KNOWN_APP_IDS_CACHE_CAP)
@@ -100,18 +89,10 @@ impl AppIdResolver {
         resolver
     }
 
-    /// Injects the callback that re-points firewall rules after a version move.
+    /// Has `observer` told of each program that uses the network.
     ///
-    /// Optional so a resolver without rule wiring (tests, collectors) keeps
-    /// working; production always installs it.
-    #[must_use]
-    pub fn with_rule_retargeter(mut self, retargeter: Arc<dyn AppRuleRetargeter>) -> Self {
-        self.rule_retargeter = Some(retargeter);
-        self
-    }
-
-    /// Has `observer` told of each program that uses the network. Optional like
-    /// [`Self::with_rule_retargeter`].
+    /// Optional so that a resolver without one (tests, collectors) keeps working; production
+    /// always installs it.
     #[must_use]
     pub fn with_program_observer(mut self, observer: Arc<dyn ProgramObserver>) -> Self {
         self.observer = Some(observer);
@@ -153,30 +134,34 @@ impl AppIdResolver {
             path: sanitize::trimmed(&app.path, sanitize::MAX_PATH_CHARS),
             name: sanitize::trimmed(&app.name, sanitize::MAX_NAME_CHARS),
         };
-        let app_id = self.recorded_app_id(&app);
+        let (app_id, updated_from) = self.recorded_app_id(&app);
         if app_id > 0 && app.kind == AppKind::Program {
             let process = (owner.and_then(Owner::pid), owner.and_then(Owner::start_ts));
-            self.report_program(app_id, (app.path, process.0, process.1));
+            let run = (app.path, process.0, process.1);
+            self.report_program(app_id, run, updated_from.as_deref());
         }
         app_id
     }
 
-    /// Tells the observer of a program that was started anew, or that it has not heard of for a
-    /// while. The file at its path may be another one by then.
-    fn report_program(&self, app_id: i32, run: ProgramRun) {
+    /// Tells the observer of a program that an application was updated to, that was started
+    /// anew, or that it has not heard of for a while. The file at its path may be another one by
+    /// then.
+    fn report_program(&self, app_id: i32, run: ProgramRun, updated_from: Option<&str>) {
         let Some(observer) = &self.observer else {
             return;
         };
-        if !self.reported.contains_key(&run) && observer.program_seen(app_id, &run.0) {
+        let is_due = updated_from.is_some() || !self.reported.contains_key(&run);
+        if is_due && observer.program_seen(app_id, &run.0, updated_from) {
             self.reported.insert(run, ());
         }
     }
 
-    /// The row of `app`, whose strings are sanitized, or zero.
-    fn recorded_app_id(&self, app: &AppIdentity) -> i32 {
+    /// The row of `app`, whose strings are sanitized, or zero, and the path of the version it
+    /// was just updated from, if it was.
+    fn recorded_app_id(&self, app: &AppIdentity) -> (i32, Option<String>) {
         let cache_key = application_key(app.kind, &app.path, &app.name);
         if let Some(app_id) = self.known.get(&cache_key) {
-            return app_id;
+            return (app_id, None);
         }
 
         let sighting = match self
@@ -189,8 +174,8 @@ impl AppIdResolver {
                 // A program's path is its identity. A failed write must
                 // not fall back to an older same-name row: caching that id
                 // would make the resolver stop retrying after the database
-                // recovers and could suppress a version-move retarget.
-                return 0;
+                // recovers and could keep an update from being reported.
+                return (0, None);
             }
         };
         // Any other kind of owner is no program, so it can be neither new nor moved.
@@ -198,7 +183,10 @@ impl AppIdResolver {
             self.notify_sighting(app, &sighting);
         }
         self.known.insert(cache_key, sighting.app_id);
-        sighting.app_id
+        let updated_from = sighting
+            .previous_path
+            .filter(|_| !sighting.is_new_application);
+        (sighting.app_id, updated_from)
     }
 
     /// Raises a program seen for the first time, or running from a new place.
@@ -213,9 +201,6 @@ impl AppIdResolver {
             // informational, not a new application or a relocation.
             Some(previous_path) => {
                 self.notify_path_change(&app.name, previous_path, &app.path, Severity::Info);
-                if let Some(retargeter) = &self.rule_retargeter {
-                    retargeter.retarget_app_rules(sighting.app_id, previous_path, &app.path);
-                }
             }
             None if sighting.is_new_application => {
                 self.notify_new_application(&app.name, &app.path);
@@ -292,33 +277,30 @@ mod tests {
         (store, publisher, resolver)
     }
 
-    #[derive(Default)]
-    struct RecordingRetargeter {
-        calls: std::sync::Mutex<Vec<(String, String)>>,
-    }
-
-    impl AppRuleRetargeter for RecordingRetargeter {
-        fn retarget_app_rules(&self, _app_id: i32, previous_path: &str, new_path: &str) {
-            self.calls
-                .lock()
-                .expect("calls")
-                .push((previous_path.to_owned(), new_path.to_owned()));
-        }
-    }
-
     /// Notes what it is told, and refuses it for as long as `refusing`.
     #[derive(Default)]
     struct RecordingObserver {
-        told: std::sync::Mutex<Vec<(i32, String)>>,
+        told: std::sync::Mutex<Vec<Report>>,
         refusing: std::sync::atomic::AtomicBool,
     }
 
+    /// An application, its program, and the one it was updated from.
+    type Report = (i32, String, Option<String>);
+
+    impl RecordingObserver {
+        /// What it was told since this was last asked.
+        fn take(&self) -> Vec<Report> {
+            std::mem::take(&mut *self.told.lock().expect("told"))
+        }
+    }
+
     impl ProgramObserver for RecordingObserver {
-        fn program_seen(&self, app_id: i32, path: &str) -> bool {
-            self.told
-                .lock()
-                .expect("told")
-                .push((app_id, path.to_owned()));
+        fn program_seen(&self, app_id: i32, path: &str, updated_from: Option<&str>) -> bool {
+            self.told.lock().expect("told").push((
+                app_id,
+                path.to_owned(),
+                updated_from.map(str::to_owned),
+            ));
             !self.refusing.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
@@ -330,7 +312,6 @@ mod tests {
         let observer = Arc::new(RecordingObserver::default());
         let resolver =
             resolver.with_program_observer(Arc::clone(&observer) as Arc<dyn ProgramObserver>);
-        let told = || std::mem::take(&mut *observer.told.lock().expect("told"));
         let refuse = |refusing| {
             observer
                 .refusing
@@ -342,13 +323,13 @@ mod tests {
         refuse(true);
         let app_id = run(&app);
         run(&app);
-        let report = (app_id, app.path.clone());
-        assert_eq!(told(), [report.clone(), report.clone()]);
+        let report = (app_id, app.path.clone(), None);
+        assert_eq!(observer.take(), [report.clone(), report.clone()]);
 
         refuse(false);
         run(&app);
         run(&app);
-        assert_eq!(told(), [report]);
+        assert_eq!(observer.take(), [report]);
 
         for other in [
             AppIdentity::system(),
@@ -358,7 +339,7 @@ mod tests {
         ] {
             run(&other);
         }
-        assert_eq!(told(), [], "none of these is a program");
+        assert_eq!(observer.take(), [], "none of these is a program");
     }
 
     #[test]
@@ -374,7 +355,7 @@ mod tests {
                 let owner = test_support::program(pid, path, "app.exe", start_ts);
                 resolver.application_for(AppIdentity::program(path, "app.exe"), &owner);
             }
-            std::mem::take(&mut *observer.told.lock().expect("told")).len()
+            observer.take().len()
         };
         assert_eq!(runs(41, 1_000), 1);
         assert_eq!(runs(42, 1_000), 1, "another process");
@@ -606,47 +587,37 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_version_move_retargets_firewall_rules_but_a_relocation_does_not() {
+    #[test]
+    fn a_new_version_is_reported_as_an_update_but_a_relocation_is_not() {
         let dir = tempdir().expect("tempdir");
-        let (_, publisher, resolver) = fixture(dir.path());
-        let retargeter = Arc::new(RecordingRetargeter::default());
-        let resolver = resolver.with_rule_retargeter(retargeter.clone());
-        let mut events = publisher.subscribe();
+        let (_, _, resolver) = fixture(dir.path());
+        let observer = Arc::new(RecordingObserver::default());
+        let resolver =
+            resolver.with_program_observer(Arc::clone(&observer) as Arc<dyn ProgramObserver>);
+        let run = |path: &str| {
+            let app = AppIdentity::program(path, "app.exe");
+            let app_id = resolver.get_or_create_app_id(&app);
+            resolver.get_or_create_app_id(&app);
+            app_id
+        };
+        let v1 = r"C:\Users\me\app-1.0\app.exe";
+        let v2 = r"C:\Users\me\app-2.0\app.exe";
+        // Outside the install root, so an application of its own: the rules on the installed
+        // one are not for it.
+        let copy = r"C:\Users\me\Desktop\app.exe";
 
-        resolver.get_or_create_app_id(&AppIdentity::program(
-            r"C:\Users\me\app-1.0\app.exe",
-            "app.exe",
-        ));
+        let app_id = run(v1);
+        assert_eq!(run(v2), app_id);
+        let copy_id = run(copy);
+
         assert_eq!(
-            events.recv().await.expect("new app").kind,
-            AlertKind::NewApplication
+            observer.take(),
+            [
+                (app_id, v1.to_owned(), None),
+                (app_id, v2.to_owned(), Some(v1.to_owned())),
+                (copy_id, copy.to_owned(), None),
+            ]
         );
-
-        resolver.get_or_create_app_id(&AppIdentity::program(
-            r"C:\Users\me\app-2.0\app.exe",
-            "app.exe",
-        ));
-        assert_eq!(
-            events.recv().await.expect("path change").kind.as_str(),
-            "APP_PATH_CHANGED"
-        );
-
-        // A copy outside the install root is a new application, so its rules
-        // must not be re-pointed at the installed binary's path.
-        resolver.get_or_create_app_id(&AppIdentity::program(
-            r"C:\Users\me\Desktop\app.exe",
-            "app.exe",
-        ));
-        assert_eq!(
-            events.recv().await.expect("path change").kind.as_str(),
-            "APP_PATH_CHANGED"
-        );
-
-        let calls = retargeter.calls.lock().expect("calls");
-        assert_eq!(calls.len(), 1, "only the version move retargets");
-        assert_eq!(calls[0].0, r"C:\Users\me\app-1.0\app.exe");
-        assert_eq!(calls[0].1, r"C:\Users\me\app-2.0\app.exe");
     }
 
     #[tokio::test]
@@ -837,16 +808,17 @@ mod tests {
     }
 
     #[test]
-    fn failed_version_move_retries_retarget_after_database_recovery() {
+    fn an_update_that_could_not_be_saved_is_reported_after_database_recovery() {
         let dir = tempdir().expect("tempdir");
         let (store, _hub, resolver) = fixture(dir.path());
-        let retargeter = Arc::new(RecordingRetargeter::default());
-        let retargeter_for_resolver: Arc<dyn AppRuleRetargeter> = retargeter.clone();
-        let resolver = resolver.with_rule_retargeter(retargeter_for_resolver);
+        let observer = Arc::new(RecordingObserver::default());
+        let resolver =
+            resolver.with_program_observer(Arc::clone(&observer) as Arc<dyn ProgramObserver>);
         let previous = r"C:\Users\me\app-1.0\app.exe";
         let updated = r"C:\Users\me\app-2.0\app.exe";
         let app_id = resolver.get_or_create_app_id(&AppIdentity::program(previous, "app.exe"));
         assert!(app_id > 0);
+        observer.take();
 
         let db = rusqlite::Connection::open(store.path()).expect("fault-injection connection");
         db.execute_batch(
@@ -860,7 +832,7 @@ mod tests {
             resolver.get_or_create_app_id(&AppIdentity::program(updated, "app.exe")),
             0
         );
-        assert!(retargeter.calls.lock().expect("calls").is_empty());
+        assert_eq!(observer.take(), []);
 
         db.execute_batch("DROP TRIGGER fail_application_move")
             .expect("remove update fault");
@@ -869,8 +841,8 @@ mod tests {
             app_id
         );
         assert_eq!(
-            retargeter.calls.lock().expect("calls").as_slice(),
-            &[(previous.to_owned(), updated.to_owned())]
+            observer.take(),
+            [(app_id, updated.to_owned(), Some(previous.to_owned()))]
         );
     }
 

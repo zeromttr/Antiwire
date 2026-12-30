@@ -65,7 +65,7 @@ impl ApplicationHistoryService {
     /// # Errors
     ///
     /// A store failure.
-    pub fn record_use(
+    pub(crate) fn record_use(
         &self,
         app_id: i32,
         path: &str,

@@ -19,6 +19,8 @@ use time::Duration;
 use time::macros::datetime;
 
 use super::*;
+use crate::ProgramUseService;
+use crate::application_history::ApplicationHistoryService;
 use crate::program_checks::tests::checks_by;
 use crate::rule_service::NewRule;
 
@@ -26,12 +28,12 @@ const START: OffsetDateTime = datetime!(2026-01-01 00:00:00 UTC);
 const V1: &str = r"c:\apps\app-1.0\app.exe";
 const V2: &str = r"c:\apps\app-2.0\app.exe";
 
-struct Harness {
-    changes: SignerChangeService,
-    signatures: Arc<ScriptedSignatures>,
+pub(crate) struct Harness {
+    changes: Arc<SignerChangeService>,
+    pub(crate) signatures: Arc<ScriptedSignatures>,
     firewall: FakeFirewall,
     programs: Arc<ScriptedPrograms>,
-    app_id: i32,
+    pub(crate) app_id: i32,
     // Last, so the store's files close before the directory is removed.
     _dir: tempfile::TempDir,
 }
@@ -54,7 +56,7 @@ impl Programs for ScriptedPrograms {
 }
 
 impl Harness {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = antiwire_store::test_support::tempdir().expect("tempdir");
         let store = Arc::new(Store::open(dir.path().join("changes.libsql")).expect("store"));
         let app_id = store
@@ -76,19 +78,37 @@ impl Harness {
             Arc::clone(&checks),
         );
         Self {
-            changes: SignerChangeService::with_programs(
+            changes: Arc::new(SignerChangeService::with_programs(
                 store,
                 Arc::new(rules),
                 alerts,
                 checks,
                 Arc::clone(&programs) as Arc<dyn Programs>,
-            ),
+            )),
             signatures,
             firewall,
             programs,
             app_id,
             _dir: dir,
         }
+    }
+
+    /// The follow-up of a program that is seen, over the services here.
+    pub(crate) fn program_use(&self) -> ProgramUseService {
+        let SignerChangeService {
+            store,
+            rules,
+            alerts,
+            checks,
+            ..
+        } = &*self.changes;
+        let history = ApplicationHistoryService::new(Arc::clone(store), Arc::clone(checks));
+        ProgramUseService::new(
+            Arc::clone(rules),
+            Arc::new(history),
+            Arc::clone(&self.changes),
+            alerts.clone(),
+        )
     }
 
     /// Runs the program at `path`, `minute` minutes after the start.
@@ -117,11 +137,11 @@ impl Harness {
         alerts
     }
 
-    fn titles(&self) -> Vec<String> {
+    pub(crate) fn titles(&self) -> Vec<String> {
         self.alerts().into_iter().map(|alert| alert.title).collect()
     }
 
-    fn allow(&self, path: &str) {
+    pub(crate) fn allow(&self, path: &str) {
         self.changes
             .rules
             .add_rule(&NewRule {
@@ -321,18 +341,6 @@ fn an_alert_that_was_not_saved_is_raised_at_the_next_start() {
         app.titles(),
         ["Application Signed by a Different Publisher"]
     );
-}
-
-#[test]
-fn what_counts_as_a_change_is_what_is_told_here() {
-    let app = Harness::new();
-    let is_change = |finding| app.changes.is_change(app.app_id, &finding).expect("judge");
-    assert!(!is_change(signed_by("Fabrikam")), "nobody is expected yet");
-    app.run_new(V1, signed_by("Contoso"));
-    assert!(is_change(signed_by("Fabrikam")));
-    assert!(!is_change(signed_by("Contoso")));
-    assert!(!is_change(Finding::Unknown(UnknownReason::Changed)));
-    assert_eq!(app.alerts(), [], "asking tells nobody");
 }
 
 impl Harness {

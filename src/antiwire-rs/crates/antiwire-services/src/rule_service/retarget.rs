@@ -11,13 +11,11 @@ use super::signer::{HeldAllow, may_have_signer, reason_to_hold};
 
 /// What [`RuleService::retarget_app_rules`] did with one application's rules.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RetargetOutcome {
+pub(crate) struct RetargetOutcome {
     /// Rules now targeting the new executable.
-    pub moved: usize,
+    pub(crate) moved: usize,
     /// Why each allow rule that was left on its old path was, oldest rule first.
-    pub held_allows: Vec<HeldAllow>,
-    /// What was found about the new executable, when it was checked for the sake of an allow.
-    pub found: Option<Finding>,
+    pub(crate) held_allows: Vec<HeldAllow>,
 }
 
 impl RuleService {
@@ -58,7 +56,7 @@ impl RuleService {
     /// failure reading the rules, or one
     /// [`RuleServiceError::Inconsistent`] per rule whose move could not be
     /// undone, combined in [`RuleServiceError::Several`] when there are more.
-    pub fn retarget_app_rules(
+    pub(crate) fn retarget_app_rules(
         &self,
         previous_path: &str,
         new_path: &str,
@@ -91,19 +89,15 @@ impl RuleService {
             .then(|| self.checks.check_to_the_end(&new_path));
 
         let guard = self.begin_change();
-        let found = check.map(|check| self.still_valid(&new_path, check));
-        let finding = found
-            .clone()
-            .unwrap_or(Finding::Unknown(UnknownReason::CheckFailed));
+        let finding = check.map_or(Finding::Unknown(UnknownReason::CheckFailed), |check| {
+            self.still_valid(&new_path, check)
+        });
         let family_rules = self.family_rules(&family)?;
         let blocks_follow = family_rules.last().is_some_and(|latest| {
             !may_have_signer(latest) || reason_to_hold(latest, &finding).is_none()
         });
 
-        let mut outcome = RetargetOutcome {
-            found,
-            ..RetargetOutcome::default()
-        };
+        let mut outcome = RetargetOutcome::default();
         let mut followers = Vec::new();
         for rule in family_rules {
             if antiwire_policy::same_app_path(&rule.target_value, &new_path) {

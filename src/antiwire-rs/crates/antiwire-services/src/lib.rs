@@ -19,6 +19,7 @@ mod lookup_clients;
 mod lookup_fakes;
 mod network_mapping;
 mod program_checks;
+mod program_use;
 mod recorded_signature;
 mod rule_service;
 mod settings_service;
@@ -44,9 +45,10 @@ pub use network_mapping::{
     watch_matches_addr,
 };
 pub use program_checks::ProgramChecks;
+pub use program_use::ProgramUseService;
 pub use rule_service::{
-    CountryRuleSummary, CountrySelector, DomainBlock, HeldAllow, NewCountryBlock, NewRule,
-    ProgramBlockState, RetargetOutcome, RuleListing, RuleSelector, RuleService, RuleServiceError,
+    CountryRuleSummary, CountrySelector, DomainBlock, NewCountryBlock, NewRule, ProgramBlockState,
+    RuleListing, RuleSelector, RuleService, RuleServiceError,
 };
 pub use settings_service::{SettingsError, SettingsService, SettingsServiceParts, SettingsUpdate};
 pub use signer_changes::{

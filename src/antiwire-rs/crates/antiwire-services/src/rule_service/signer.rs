@@ -19,7 +19,7 @@ use super::service::RuleService;
 ///
 /// Displays as the end of a sentence that begins with the new version.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HeldAllow {
+pub(crate) enum HeldAllow {
     /// The program the rule was given to had no signer on record to compare with.
     NoSignerOnRecord,
     /// The new version is signed by someone else.

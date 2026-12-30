@@ -6,10 +6,9 @@
 //! drain beside it. The runtime is single-use: it cannot be started again
 //! after stop or a failed start.
 
-mod application_recorder;
 mod context;
 mod host_revert;
-mod rule_retarget;
+mod program_watch;
 mod runtime;
 mod worker;
 
