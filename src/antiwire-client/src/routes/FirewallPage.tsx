@@ -25,6 +25,7 @@ import {
 import { useReactive, useSelector } from '#lib/state/reactive.ts';
 import { connection } from '#lib/stores/connection.ts';
 import { firewallRules } from '#lib/stores/firewall-rules.ts';
+import { signerChanges } from '#lib/stores/signer-changes.ts';
 import { toasts } from '#lib/stores/toasts.ts';
 import { api } from '#lib/api/daemon.ts';
 import { m } from '#lib/i18n/messages.ts';
@@ -65,6 +66,9 @@ const firewallHost: FirewallHost = {
   get applicationRulesSupported() {
     return firewallRules.applicationRulesSupported;
   },
+  get signerChanges() {
+    return signerChanges.changes;
+  },
   refreshRules: firewallRules.refresh,
   toast: toasts.add,
 };
@@ -74,6 +78,7 @@ export default function FirewallPage() {
   useReactive(fw);
   const connected = useSelector(connection, (c) => c.connected);
   const { enforcementWarning } = useReactive(firewallRules);
+  useReactive(signerChanges);
 
   useEffect(() => () => fw.dispose(), [fw]);
 
@@ -97,6 +102,7 @@ export default function FirewallPage() {
   useEffect(() => {
     if (!connected) return;
     firewallRules.refreshQuietly();
+    signerChanges.refreshQuietly();
     void fw.refreshSummaries();
   }, [fw, connected]);
 

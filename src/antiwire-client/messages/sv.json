@@ -560,6 +560,7 @@
   "firewall_stat_connections": "ANSLUTNINGAR",
   "firewall_badge_allowed": "TILLÅTEN",
   "firewall_badge_blocked": "BLOCKERAD",
+  "firewall_badge_changed_signer": "Ändrad undertecknare",
   "firewall_page_sub": "{apps} program · {blocked} blockerade",
   "firewall_tabs_aria": "Regellistor",
   "firewall_tab_domains": "Domäner",

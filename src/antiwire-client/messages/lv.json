@@ -560,6 +560,7 @@
   "firewall_stat_connections": "SAVIENOJUMI",
   "firewall_badge_allowed": "ATĻAUTS",
   "firewall_badge_blocked": "BLOĶĒTS",
+  "firewall_badge_changed_signer": "Mainīts parakstītājs",
   "firewall_page_sub": "Lietotnes: {apps} · bloķētas: {blocked}",
   "firewall_tabs_aria": "Kārtulu saraksti",
   "firewall_tab_domains": "Domēni",

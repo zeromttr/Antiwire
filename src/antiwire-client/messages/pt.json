@@ -560,6 +560,7 @@
   "firewall_stat_connections": "LIGAÇÕES",
   "firewall_badge_allowed": "PERMITIDO",
   "firewall_badge_blocked": "BLOQUEADO",
+  "firewall_badge_changed_signer": "Signatário alterado",
   "firewall_page_sub": "{apps} aplicações · {blocked} bloqueadas",
   "firewall_tabs_aria": "Listas de regras",
   "firewall_tab_domains": "Domínios",

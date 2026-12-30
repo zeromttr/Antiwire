@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, test } from 'bun:test';
 import type { AppSummary, CountryRule, Rule } from '#lib/types/index.ts';
 import { loadMessages, m } from '#lib/i18n/messages.ts';
+import { normalizeSignerChanges } from '#lib/models/signer-changes.ts';
 import {
   addTargetInitialType,
   appSummaryKey,
@@ -110,6 +111,7 @@ describe('firewallAppRows', () => {
       ],
       [],
       {},
+      [],
     );
     expect(rows.map((row) => row.name)).toEqual(['Big', 'Small']);
     expect(rows[0]?.allow).toBe(true);
@@ -132,7 +134,7 @@ describe('firewallAppRows', () => {
       }),
     ];
 
-    const rows = firewallAppRows([chrome, edge], blocked, {});
+    const rows = firewallAppRows([chrome, edge], blocked, {}, []);
     expect(filterFirewallAppRows(rows, 'edge', 'all').map((row) => row.name)).toEqual(['Edge']);
     expect(filterFirewallAppRows(rows, '', 'blocked').map((row) => row.name)).toEqual(['Chrome']);
     expect(filterFirewallAppRows(rows, '', 'allowed').map((row) => row.name)).toEqual(['Edge']);
@@ -148,7 +150,7 @@ describe('firewallAppRows for rules without traffic', () => {
       rule({ id: 3, targetType: 'APPLICATION', targetValue: 'c:\\tools\\sync.exe' }),
       rule({ id: 4, targetType: 'DNS', targetValue: 'c:\\tools\\other.exe' }),
     ];
-    const rows = firewallAppRows([chrome], rules, {});
+    const rows = firewallAppRows([chrome], rules, {}, []);
     expect(rows.map((row) => [row.name, row.path, row.allow, row.conns])).toEqual([
       ['Chrome', 'C:\\Apps\\chrome.exe', false, 2],
       ['sync.exe', 'c:\\tools\\sync.exe', false, 0],
@@ -159,7 +161,57 @@ describe('firewallAppRows for rules without traffic', () => {
     const rules = [
       rule({ id: 1, targetType: 'APPLICATION', targetValue: '/usr/bin/curl', action: 'BLOCK' }),
     ];
-    expect(firewallAppRows([], rules, {}).map((row) => row.name)).toEqual(['curl']);
+    expect(firewallAppRows([], rules, {}, []).map((row) => row.name)).toEqual(['curl']);
+  });
+});
+
+describe('firewallAppRows for changed signers', () => {
+  const chrome = summary({ applicationName: 'Chrome' });
+  const changed = (appPath: string, block: string) =>
+    normalizeSignerChanges([{ id: 1, appName: 'Chrome', appPath, block }]);
+
+  test('a blocked program is blocked whatever its rules say', () => {
+    const allow = rule({
+      targetType: 'APPLICATION',
+      targetValue: chrome.applicationPath,
+      action: 'ALLOW',
+    });
+    const rows = firewallAppRows(
+      [chrome],
+      [allow],
+      {},
+      changed('c:\\apps\\CHROME.exe', 'installed'),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      signerBlocked: true,
+      allow: false,
+      ruleLabel: m.firewall_badge_blocked(),
+    });
+    expect(filterFirewallAppRows(rows, '', 'blocked')).toHaveLength(1);
+    expect(filterFirewallAppRows(rows, '', 'allowed')).toHaveLength(0);
+  });
+
+  test('a block that is not in the firewall blocks nothing', () => {
+    for (const block of ['none', 'failed', 'inactive', 'unknown']) {
+      const rows = firewallAppRows([chrome], [], {}, changed(chrome.applicationPath, block));
+      expect(rows.map((row) => [row.signerBlocked, row.allow])).toEqual([[false, true]]);
+    }
+  });
+
+  test('a rule of the user is told from a block for a changed signer', () => {
+    const block = rule({ targetType: 'APPLICATION', targetValue: chrome.applicationPath });
+    const rows = firewallAppRows([chrome], [block], {}, []);
+    expect(rows.map((row) => [row.signerBlocked, row.allow])).toEqual([[false, false]]);
+  });
+
+  test('lists a blocked program that is not the one its application is known by', () => {
+    const copy = 'C:\\Downloads\\chrome.exe';
+    const rows = firewallAppRows([chrome], [], {}, changed(copy, 'installed'));
+    expect(rows.map((row) => [row.name, row.path, row.signerBlocked])).toEqual([
+      ['Chrome', chrome.applicationPath, false],
+      ['Chrome', copy, true],
+    ]);
   });
 });
 

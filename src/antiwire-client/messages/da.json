@@ -560,6 +560,7 @@
   "firewall_stat_connections": "FORBINDELSER",
   "firewall_badge_allowed": "TILLADT",
   "firewall_badge_blocked": "BLOKERET",
+  "firewall_badge_changed_signer": "Ændret underskriver",
   "firewall_page_sub": "{apps} programmer · {blocked} blokeret",
   "firewall_tabs_aria": "Regellister",
   "firewall_tab_domains": "Domæner",

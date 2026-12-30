@@ -560,6 +560,7 @@
   "firewall_stat_connections": "SPOJENÍ",
   "firewall_badge_allowed": "POVOLENO",
   "firewall_badge_blocked": "BLOKOVÁNO",
+  "firewall_badge_changed_signer": "Změněný podepisující",
   "firewall_page_sub": "{apps} aplikací · {blocked} blokováno",
   "firewall_tabs_aria": "Seznamy pravidel",
   "firewall_tab_domains": "Domény",

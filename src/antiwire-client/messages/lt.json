@@ -560,6 +560,7 @@
   "firewall_stat_connections": "RYŠIAI",
   "firewall_badge_allowed": "LEIDŽIAMA",
   "firewall_badge_blocked": "BLOKUOTA",
+  "firewall_badge_changed_signer": "Pasikeitęs pasirašiusysis",
   "firewall_page_sub": "Programos: {apps} · užblokuota: {blocked}",
   "firewall_tabs_aria": "Taisyklių sąrašai",
   "firewall_tab_domains": "Domenai",

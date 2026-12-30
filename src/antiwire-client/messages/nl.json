@@ -560,6 +560,7 @@
   "firewall_stat_connections": "VERBINDINGEN",
   "firewall_badge_allowed": "TOEGESTAAN",
   "firewall_badge_blocked": "GEBLOKKEERD",
+  "firewall_badge_changed_signer": "Gewijzigde ondertekenaar",
   "firewall_page_sub": "{apps} toepassingen · {blocked} geblokkeerd",
   "firewall_tabs_aria": "Regellijsten",
   "firewall_tab_domains": "Domeinen",

@@ -95,6 +95,19 @@
   justify-content: space-between;
   gap: 10px;
 }
+.access-state {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.access-reason {
+  overflow: hidden;
+  color: var(--t3);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 /* Revealed on hover or keyboard focus, so rows stay quiet at rest. */
 .row-action {
   display: flex;

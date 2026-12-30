@@ -560,6 +560,7 @@
   "firewall_stat_connections": "ΣΥΝΔΕΣΕΙΣ",
   "firewall_badge_allowed": "ΕΠΙΤΡΕΠΟΜΕΝΟ",
   "firewall_badge_blocked": "ΑΠΟΚΛΕΙΣΜΕΝΟ",
+  "firewall_badge_changed_signer": "Αλλαγή υπογράφοντος",
   "firewall_page_sub": "{apps} εφαρμογές · {blocked} αποκλεισμένες",
   "firewall_tabs_aria": "Λίστες κανόνων",
   "firewall_tab_domains": "Τομείς",

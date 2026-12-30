@@ -560,6 +560,7 @@
   "firewall_stat_connections": "З’ЄДНАННЯ",
   "firewall_badge_allowed": "ДОЗВОЛЕНО",
   "firewall_badge_blocked": "ЗАБЛОКОВАНО",
+  "firewall_badge_changed_signer": "Змінений підписувач",
   "firewall_page_sub": "Застосунки: {apps} · заблоковано: {blocked}",
   "firewall_tabs_aria": "Списки правил",
   "firewall_tab_domains": "Домени",

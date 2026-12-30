@@ -560,6 +560,7 @@
   "firewall_stat_connections": "ÜHENDUSED",
   "firewall_badge_allowed": "LUBATUD",
   "firewall_badge_blocked": "BLOKEERITUD",
+  "firewall_badge_changed_signer": "Muutunud allkirjastaja",
   "firewall_page_sub": "{apps} rakendust · {blocked} blokeeritud",
   "firewall_tabs_aria": "Reeglite loendid",
   "firewall_tab_domains": "Domeenid",

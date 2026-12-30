@@ -560,6 +560,7 @@
   "firewall_stat_connections": "ВРЪЗКИ",
   "firewall_badge_allowed": "РАЗРЕШЕНО",
   "firewall_badge_blocked": "БЛОКИРАНО",
+  "firewall_badge_changed_signer": "Променен подписал",
   "firewall_page_sub": "{apps} приложения · {blocked} блокирани",
   "firewall_tabs_aria": "Списъци с правила",
   "firewall_tab_domains": "Домейни",

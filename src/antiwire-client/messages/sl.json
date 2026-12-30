@@ -560,6 +560,7 @@
   "firewall_stat_connections": "POVEZAVE",
   "firewall_badge_allowed": "DOVOLJENO",
   "firewall_badge_blocked": "BLOKIRANO",
+  "firewall_badge_changed_signer": "Spremenjen podpisnik",
   "firewall_page_sub": "Aplikacije: {apps} · blokirane: {blocked}",
   "firewall_tabs_aria": "Seznami pravil",
   "firewall_tab_domains": "Domene",

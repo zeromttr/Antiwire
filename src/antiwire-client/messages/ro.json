@@ -560,6 +560,7 @@
   "firewall_stat_connections": "CONEXIUNI",
   "firewall_badge_allowed": "PERMIS",
   "firewall_badge_blocked": "BLOCAT",
+  "firewall_badge_changed_signer": "Semnatar schimbat",
   "firewall_page_sub": "{apps} aplicații · {blocked} blocate",
   "firewall_tabs_aria": "Liste de reguli",
   "firewall_tab_domains": "Domenii",

@@ -560,6 +560,7 @@
   "firewall_stat_connections": "KAPCSOLATOK",
   "firewall_badge_allowed": "ENGEDELYEZETT",
   "firewall_badge_blocked": "BLOKKOLT",
+  "firewall_badge_changed_signer": "Megváltozott aláíró",
   "firewall_page_sub": "{apps} alkalmazás · {blocked} letiltva",
   "firewall_tabs_aria": "Szabálylisták",
   "firewall_tab_domains": "Tartományok",

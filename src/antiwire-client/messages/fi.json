@@ -560,6 +560,7 @@
   "firewall_stat_connections": "YHTEYDET",
   "firewall_badge_allowed": "SALLITTU",
   "firewall_badge_blocked": "ESTETTY",
+  "firewall_badge_changed_signer": "Allekirjoittaja vaihtunut",
   "firewall_page_sub": "{apps} sovellusta · {blocked} estetty",
   "firewall_tabs_aria": "Sääntöluettelot",
   "firewall_tab_domains": "Verkkotunnukset",

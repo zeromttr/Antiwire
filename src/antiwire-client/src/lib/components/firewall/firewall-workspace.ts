@@ -1,5 +1,6 @@
 import { api } from '#lib/api/daemon.ts';
 import type { AppSummary, CountryRule, Rule } from '#lib/types/index.ts';
+import type { SignerChange } from '#lib/models/signer-changes.ts';
 import { hasApplicationPath } from '#lib/utils/application-path.ts';
 import { m } from '#lib/i18n/messages.ts';
 import type { ActionFilter } from './list/action-filter';
@@ -51,6 +52,8 @@ export type FirewallHost = {
   readonly rulesLoaded: boolean;
   /** Whether the daemon can enforce a rule on an application. */
   readonly applicationRulesSupported: boolean;
+  /** Programs with a changed signer, which can be blocked for that. */
+  readonly signerChanges: readonly SignerChange[];
   /** Refetches the rules after one changed. */
   refreshRules(): Promise<void>;
   toast(title: string, body: string, color: string): void;
@@ -152,8 +155,9 @@ export class FirewallWorkspace extends TrackedReactive {
   /** Every application with its access resolved, ignoring search and filter. */
   get allApps() {
     const { summariesWithPath, rules, appRules: optimistic } = this;
-    return this.memo('allApps', [summariesWithPath, rules, optimistic], () =>
-      firewallAppRows(summariesWithPath, rules, optimistic),
+    const { signerChanges } = this.host;
+    return this.memo('allApps', [summariesWithPath, rules, optimistic, signerChanges], () =>
+      firewallAppRows(summariesWithPath, rules, optimistic, signerChanges),
     );
   }
 

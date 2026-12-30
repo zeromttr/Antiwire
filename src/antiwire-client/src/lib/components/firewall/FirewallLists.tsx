@@ -129,12 +129,26 @@ const AppRow = memo(function AppRow({
             {app.ruleLabel}
           </Status>
         ) : (
-          <Status tone="bad">{app.ruleLabel}</Status>
+          <span
+            className={styles['access-state']}
+            title={app.signerBlocked ? m.signer_review_blocked() : undefined}
+          >
+            <Status tone="bad">{app.ruleLabel}</Status>
+            {app.signerBlocked && (
+              <span className={styles['access-reason']}>{m.firewall_badge_changed_signer()}</span>
+            )}
+          </span>
         )}
         <Toggle
           checked={app.allow}
-          // Unblocking works for any rule; blocking needs a path the daemon can enforce.
-          disabled={!connected || toggling || (app.allow && !hasExecutablePath(app.path))}
+          // Unblocking works for any rule; blocking needs a path the daemon can enforce. A block
+          // for a changed signer is no rule: it is lifted in the review of that change.
+          disabled={
+            !connected ||
+            toggling ||
+            app.signerBlocked ||
+            (app.allow && !hasExecutablePath(app.path))
+          }
           ariaLabel={m.firewall_toggle_app_aria({ name })}
           onCheckedChange={() => onToggleApp({ key: app.key, name: app.name, path: app.path })}
         />

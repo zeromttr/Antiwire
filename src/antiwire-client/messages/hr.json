@@ -560,6 +560,7 @@
   "firewall_stat_connections": "VEZE",
   "firewall_badge_allowed": "DOPUŠTENO",
   "firewall_badge_blocked": "BLOKIRANO",
+  "firewall_badge_changed_signer": "Promijenjen potpisnik",
   "firewall_page_sub": "{apps} aplikacija · {blocked} blokirano",
   "firewall_tabs_aria": "Popisi pravila",
   "firewall_tab_domains": "Domene",
