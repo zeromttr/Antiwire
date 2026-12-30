@@ -105,7 +105,7 @@ workspaces.
 | [anyhow](https://github.com/dtolnay/anyhow) | 1.0.105 | MIT OR Apache-2.0 |
 | [arc-swap](https://github.com/vorner/arc-swap) | 1.9.5 | MIT OR Apache-2.0 |
 | [atomic-write-file](https://github.com/andreacorbellini/rust-atomic-write-file) | 0.3.1 | BSD-3-Clause |
-| [aya](https://github.com/aya-rs/aya) | 0.13.1 | MIT OR Apache-2.0 |
+| [aya](https://github.com/aya-rs/aya) | 0.14.0 | MIT OR Apache-2.0 |
 | [bitflags](https://github.com/bitflags/bitflags) | 2.13.2 | MIT OR Apache-2.0 |
 | [blocking](https://github.com/smol-rs/blocking) | 1.7.0 | Apache-2.0 OR MIT |
 | [bytes](https://github.com/tokio-rs/bytes) | 1.12.2 | MIT |
