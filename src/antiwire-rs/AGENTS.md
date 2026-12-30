@@ -36,10 +36,10 @@ All under `crates/`. The name prefix `antiwire-` is dropped below.
 | Crate | What it holds |
 |---|---|
 | `daemon` | The binary. `cli.rs` has every flag. `daemon/` is the normal run (`daemon/windows` the Windows service), `heal/` is `--heal-host-state`, `reaper/` is `--reap-parent` (reverts host state when the watched daemon exits), `update_helper.rs` is `--apply-update` and `--recover-update`, `setup/` is the data directory and logging, `process_lock.rs` the single-instance lock. |
-| `runtime` | `AntiwireRuntime`: starts and stops DNS redirection, firewall rules, flow collection and the schedulers. `context.rs` is the service graph, `host_revert.rs` reverts DNS and firewall state, `program_watch.rs` takes the programs and scripts `flow` sees to the services, and `worker.rs` is the thread each of its queues runs on. |
+| `runtime` | `AntiwireRuntime`: starts and stops DNS redirection, firewall rules, flow collection and the schedulers. `context.rs` is the service graph, `host_revert.rs` reverts DNS and firewall state, `program_watch.rs` takes the programs `flow` sees, with what led to them, to the services, and `worker.rs` is the thread each of its queues runs on. |
 | `ipc` | The gRPC server. `handlers/` has one file per API area, `proto_bridge/` converts between domain and wire types, `auth.rs` is the token, `ipc_tls.rs` the certificate, `endpoint.rs` where it listens, `stream.rs` the streaming RPCs. |
 | `proto` | `proto/antiwire.proto`, the one `AntiwireService`, and its generated types. The client loads the same file at runtime. |
-| `services` | What the handlers call; nothing here knows about gRPC. `rule_service/` (its `doh.rs` is the block on public DoH resolvers), `hosts_blocklist/`, `geo_database/`, `network_mapping/`, `ai_decisions/`, `domain_lookup/`, `program_checks.rs` (who signed a file, checked once for everything that asks), `application_history.rs` (where an application ran from and who signed it), `script_signatures.rs` (who signed a script and the programs that led to it), `settings_service.rs`, `sync_runner.rs` and `background.rs` (scheduled downloads), `assemble.rs` (wires them together). |
+| `services` | What the handlers call; nothing here knows about gRPC. `rule_service/` (its `doh.rs` is the block on public DoH resolvers), `hosts_blocklist/`, `geo_database/`, `network_mapping/`, `ai_decisions/`, `domain_lookup/`, `program_checks.rs` (who signed a file, checked once for everything that asks), `application_history.rs` (where an application ran from and who signed it), `origin_signatures.rs` (who signed a program and what led to it), `settings_service.rs`, `sync_runner.rs` and `background.rs` (scheduled downloads), `assemble.rs` (wires them together). |
 | `events` | Domain events and fan-out hubs. Producers publish here; `ipc` subscribes and converts. |
 
 ### DNS
@@ -53,7 +53,7 @@ All under `crates/`. The name prefix `antiwire-` is dropped below.
 
 | Crate | What it holds |
 |---|---|
-| `flow` | netmetrics events to `connection_logs`. `bridge/` consumes the collector, `tracker/` owns flows (`attribution.rs`, `lifecycle.rs`, `persistence.rs`, `degradation.rs`) and adds up the live ones (`active_applications.rs`), `process_resolver/` and `app_resolver.rs` name the process (`launch.rs` reads how it was started, and `script_runs/` names the script it runs, with a reader for each runtime in `runtimes/`), `processor/` names each connection's remote address, `system_services/` attributes OS-originated requests, `dns_block_recorder/` records blocked DNS queries, `history.rs` is the one writer of connections and DNS answers, `domain_stats.rs` counts how names were found. |
+| `flow` | netmetrics events to `connection_logs`. `bridge/` consumes the collector, `tracker/` owns flows (`attribution.rs`, `lifecycle.rs`, `persistence.rs`, `degradation.rs`) and adds up the live ones (`active_applications.rs`), `process_resolver/` and `app_resolver.rs` name the process (`launch.rs` reads how it was started, `origins.rs` finds what led to it, and `scripts/` names the script it runs, with a reader for each runtime in `runtimes/`), `processor/` names each connection's remote address, `system_services/` attributes OS-originated requests, `dns_block_recorder/` records blocked DNS queries, `history.rs` is the one writer of connections and DNS answers, `domain_stats.rs` counts how names were found. |
 | `capture` | On-demand packet capture through Npcap or libpcap: `session.rs`, `native.rs`, `app_filter.rs`. |
 | `netmap` | LAN device discovery: `scan.rs`, `state.rs`. |
 | `geo` | GeoIP (`geo.rs`, MaxMind databases on disk) and MAC vendor lookups (`oui.rs`). |
@@ -294,7 +294,7 @@ sudo $cmd
 
 | Test | Needs |
 |---|---|
-| `antiwire-flow/tests/live_byte_pipeline.rs` | Kernel ETW; proves bytes and script names reach the store |
+| `antiwire-flow/tests/live_byte_pipeline.rs` | Administrator, or root on Linux with the eBPF objects; proves bytes, script names and process chains reach the store |
 | `antiwire-flow` `dns_block_recorder` live test | Administrator; starts a collector with its own ETW session |
 | `antiwire-capture/tests/live_capture.rs` | Npcap or libpcap with capture permission; the application-capture case also needs a loopback capture interface |
 | `antiwire-enforce/tests/live_firewall.rs`, `antiwire-enforce` `firew` live tests | Administrator or root; they use rule prefixes of their own, so an installed daemon keeps its rules |
