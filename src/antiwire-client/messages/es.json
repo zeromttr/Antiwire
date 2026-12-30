@@ -411,7 +411,7 @@
   "settings_group_signers_desc": "Programas que no están firmados por quien había firmado antes su aplicación.",
   "settings_block_signer_label": "Bloquear programas con el firmante cambiado",
   "settings_block_signer_desc": "Cuando un programa no está firmado con certeza por el firmante esperado, se bloquean todas sus conexiones hasta que decidas, aunque las hayas permitido.",
-  "settings_block_signer_warning": "También pueden bloquearse actualizaciones, por ejemplo cuando una empresa cambia de nombre. De los componentes de Windows, las aplicaciones de la Store y los servicios solo se avisa.",
+  "settings_block_signer_warning": "También pueden bloquearse actualizaciones, por ejemplo cuando una empresa cambia de nombre. De los componentes del sistema, las aplicaciones de la Store y los servicios solo se avisa.",
   "settings_group_history_title": "Historial",
   "settings_group_history_desc": "Cuánto tiempo se conservan los registros y la actividad en este dispositivo.",
   "settings_unit_days": "días",

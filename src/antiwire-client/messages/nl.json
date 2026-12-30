@@ -411,7 +411,7 @@
   "settings_group_signers_desc": "Programma’s die niet zijn ondertekend door wie hun toepassing eerder had ondertekend.",
   "settings_block_signer_label": "Programma’s met een gewijzigde ondertekenaar blokkeren",
   "settings_block_signer_desc": "Als een programma zeker niet door de verwachte ondertekenaar is ondertekend, worden al zijn verbindingen geblokkeerd tot u beslist, ook als u ze had toegestaan.",
-  "settings_block_signer_warning": "Ook updates kunnen worden geblokkeerd, bijvoorbeeld als een bedrijf van naam is veranderd. Onderdelen van Windows, Store-apps en services worden alleen gemeld.",
+  "settings_block_signer_warning": "Ook updates kunnen worden geblokkeerd, bijvoorbeeld als een bedrijf van naam is veranderd. Onderdelen van het systeem, Store-apps en services worden alleen gemeld.",
   "settings_group_history_title": "Geschiedenis",
   "settings_group_history_desc": "Hoe lang records en activiteit op dit apparaat blijven.",
   "settings_unit_days": "dagen",

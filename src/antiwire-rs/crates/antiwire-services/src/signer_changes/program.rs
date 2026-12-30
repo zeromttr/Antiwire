@@ -28,7 +28,13 @@ impl Programs for InstalledPrograms {
         windows::why_spared(path)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    fn why_spared(&self, path: &str) -> Option<&'static str> {
+        macos::why_spared(path)
+    }
+
+    /// Programs carry no signature here, so none is ever due to be blocked.
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn why_spared(&self, _path: &str) -> Option<&'static str> {
         None
     }
@@ -42,13 +48,93 @@ fn is_antiwire(path: &str) -> bool {
         .is_some_and(|folder| is_app_path_below(path, &folder))
 }
 
+/// Why a program that other programs may need is spared.
+#[cfg(any(windows, target_os = "macos"))]
+const RUNS_AS_SERVICE: &str = "it runs as a service that other programs may need";
+
+/// Whether `is_of_system` says so of a process that runs the program at `path`.
+#[cfg(any(windows, target_os = "macos"))]
+fn runs_in(
+    path: &str,
+    refresh: sysinfo::ProcessRefreshKind,
+    is_of_system: impl Fn(&sysinfo::Process) -> bool,
+) -> bool {
+    let refresh = refresh.with_exe(sysinfo::UpdateKind::Always);
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(refresh),
+    );
+    system.processes().values().any(|process| {
+        process
+            .exe()
+            .is_some_and(|program| antiwire_policy::same_app_path(&program.to_string_lossy(), path))
+            && is_of_system(process)
+    })
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use antiwire_policy::is_app_path_below;
+    use sysinfo::{ProcessRefreshKind, UpdateKind};
+
+    use super::{RUNS_AS_SERVICE, runs_in};
+
+    pub(super) fn why_spared(path: &str) -> Option<&'static str> {
+        if is_part_of_macos(path) {
+            Some("it is part of macOS")
+        } else if runs_without_a_user(path) {
+            Some(RUNS_AS_SERVICE)
+        } else {
+            None
+        }
+    }
+
+    /// Whether System Integrity Protection covers `path`, so that only Apple puts programs there.
+    ///
+    /// <https://support.apple.com/102149>
+    fn is_part_of_macos(path: &str) -> bool {
+        ["/System", "/usr", "/bin", "/sbin"]
+            .iter()
+            .any(|folder| is_app_path_below(path, folder))
+            && !is_app_path_below(path, "/usr/local")
+    }
+
+    /// Whether root or another account of the system runs the program at `path`. The accounts
+    /// of people have IDs from 501 on.
+    fn runs_without_a_user(path: &str) -> bool {
+        let refresh = ProcessRefreshKind::nothing().with_user(UpdateKind::Always);
+        runs_in(path, refresh, |process| {
+            process.user_id().is_none_or(|user| **user < 500)
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_program_of_macos_is_spared() {
+            assert!(why_spared("/usr/bin/curl").is_some());
+            assert!(why_spared("/System/Library/CoreServices/Finder.app/Finder").is_some());
+            assert_eq!(why_spared("/usr/local/bin/curl"), None);
+            assert_eq!(why_spared("/Applications/App.app/Contents/MacOS/App"), None);
+        }
+
+        #[test]
+        fn a_program_that_nobody_runs_is_no_service() {
+            assert!(!runs_without_a_user("/nowhere/app"));
+        }
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use std::path::Path;
 
-    use antiwire_policy::{is_app_path_below, same_app_path};
-    use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System, UpdateKind};
+    use antiwire_policy::is_app_path_below;
+    use sysinfo::{Pid, ProcessRefreshKind};
     use windows_registry::LOCAL_MACHINE;
+
+    use super::{RUNS_AS_SERVICE, runs_in};
 
     pub(super) fn why_spared(path: &str) -> Option<&'static str> {
         if is_part_of_windows(path) {
@@ -56,7 +142,7 @@ mod windows {
         } else if antiwire_code_signing::is_in_app_package(Path::new(path)) {
             Some("it is an app from a package")
         } else if is_service(path) || runs_without_a_user(path) {
-            Some("it runs as a service that other programs may need")
+            Some(RUNS_AS_SERVICE)
         } else {
             None
         }
@@ -143,15 +229,8 @@ mod windows {
     ///
     /// <https://learn.microsoft.com/windows/win32/services/service-changes-for-windows-vista>
     fn runs_without_a_user(path: &str) -> bool {
-        let system = System::new_with_specifics(
-            RefreshKind::nothing()
-                .with_processes(ProcessRefreshKind::nothing().with_exe(UpdateKind::Always)),
-        );
-        system.processes().values().any(|process| {
-            process
-                .exe()
-                .is_some_and(|program| same_app_path(&program.to_string_lossy(), path))
-                && process.session_id() == Some(Pid::from_u32(0))
+        runs_in(path, ProcessRefreshKind::nothing(), |process| {
+            process.session_id() == Some(Pid::from_u32(0))
         })
     }
 

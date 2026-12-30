@@ -411,7 +411,7 @@
   "settings_group_signers_desc": "Programas que não estão assinados por quem tinha assinado a respetiva aplicação.",
   "settings_block_signer_label": "Bloquear programas com signatário alterado",
   "settings_block_signer_desc": "Quando um programa de certeza não está assinado pelo signatário esperado, todas as suas ligações são bloqueadas até decidir, mesmo que as tenha permitido.",
-  "settings_block_signer_warning": "Também podem ser bloqueadas atualizações, por exemplo quando uma empresa muda de nome. Os componentes do Windows, as aplicações da Store e os serviços são apenas comunicados.",
+  "settings_block_signer_warning": "Também podem ser bloqueadas atualizações, por exemplo quando uma empresa muda de nome. Os componentes do sistema, as aplicações da Store e os serviços são apenas comunicados.",
   "settings_group_history_title": "Histórico",
   "settings_group_history_desc": "Durante quanto tempo os registos e a atividade ficam neste dispositivo.",
   "settings_unit_days": "dias",

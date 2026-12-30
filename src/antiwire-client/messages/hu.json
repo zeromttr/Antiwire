@@ -411,7 +411,7 @@
   "settings_group_signers_desc": "Programok, amelyeket nem az írt alá, aki korábban az alkalmazásukat aláírta.",
   "settings_block_signer_label": "Megváltozott aláírójú programok blokkolása",
   "settings_block_signer_desc": "Ha egy programot biztosan nem a várt aláíró írt alá, minden kapcsolata blokkolva lesz, amíg Ön nem dönt, akkor is, ha engedélyezte őket.",
-  "settings_block_signer_warning": "Frissítések is blokkolásra kerülhetnek, például ha egy cég nevet változtatott. A Windows részeiről, a Store-alkalmazásokról és a szolgáltatásokról csak értesítés készül.",
+  "settings_block_signer_warning": "Frissítések is blokkolásra kerülhetnek, például ha egy cég nevet változtatott. A rendszer részeiről, a Store-alkalmazásokról és a szolgáltatásokról csak értesítés készül.",
   "settings_group_history_title": "Előzmények",
   "settings_group_history_desc": "Mennyi ideig maradnak a bejegyzések és a tevékenység az eszközön.",
   "settings_unit_days": "nap",

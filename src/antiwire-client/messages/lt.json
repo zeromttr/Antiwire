@@ -411,7 +411,7 @@
   "settings_group_signers_desc": "Programos, kurių nepasirašė tas, kas anksčiau buvo pasirašęs jų programą.",
   "settings_block_signer_label": "Blokuoti programas su pasikeitusiu pasirašiusiuoju",
   "settings_block_signer_desc": "Kai programa tikrai nepasirašyta laukiamo pasirašiusiojo, visi jos ryšiai blokuojami, kol nuspręsite, net jei juos leidote.",
-  "settings_block_signer_warning": "Gali būti užblokuoti ir naujiniai, pavyzdžiui, įmonei pakeitus pavadinimą. Apie „Windows“ dalis, „Store“ programas ir paslaugas tik pranešama.",
+  "settings_block_signer_warning": "Gali būti užblokuoti ir naujiniai, pavyzdžiui, įmonei pakeitus pavadinimą. Apie sistemos dalis, „Store“ programas ir paslaugas tik pranešama.",
   "settings_group_history_title": "Istorija",
   "settings_group_history_desc": "Kiek laiko įrašai ir veikla lieka šiame įrenginyje.",
   "settings_unit_days": "d.",

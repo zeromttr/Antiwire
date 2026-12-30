@@ -411,7 +411,7 @@
   "settings_group_signers_desc": "Programi, ki jih ni podpisal tisti, ki je prej podpisal njihovo aplikacijo.",
   "settings_block_signer_label": "Blokiraj programe s spremenjenim podpisnikom",
   "settings_block_signer_desc": "Ko programa zagotovo ni podpisal pričakovani podpisnik, se blokirajo vse njegove povezave, dokler se ne odločite, tudi če ste jih dovolili.",
-  "settings_block_signer_warning": "Blokirane so lahko tudi posodobitve, na primer ko podjetje spremeni ime. O delih sistema Windows, aplikacijah iz trgovine Store in storitvah ste samo obveščeni.",
+  "settings_block_signer_warning": "Blokirane so lahko tudi posodobitve, na primer ko podjetje spremeni ime. O delih sistema, aplikacijah iz trgovine Store in storitvah ste samo obveščeni.",
   "settings_group_history_title": "Zgodovina",
   "settings_group_history_desc": "Kako dolgo zapisi in dejavnost ostanejo v tej napravi.",
   "settings_unit_days": "dni",

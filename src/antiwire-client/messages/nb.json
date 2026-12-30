@@ -411,7 +411,7 @@
   "settings_group_signers_desc": "Programmer som ikke er signert av den som tidligere hadde signert dem.",
   "settings_block_signer_label": "Blokker programmer med endret underskriver",
   "settings_block_signer_desc": "Når et program med sikkerhet ikke er signert av den forventede underskriveren, blokkeres alle tilkoblingene til du tar stilling, selv om du har tillatt dem.",
-  "settings_block_signer_warning": "Oppdateringer kan også bli blokkert, for eksempel når et selskap har skiftet navn. Deler av Windows, apper fra Store og tjenester blir bare rapportert.",
+  "settings_block_signer_warning": "Oppdateringer kan også bli blokkert, for eksempel når et selskap har skiftet navn. Deler av systemet, apper fra Store og tjenester blir bare rapportert.",
   "settings_group_history_title": "Historikk",
   "settings_group_history_desc": "Hvor lenge oppføringer og aktivitet blir på enheten.",
   "settings_unit_days": "dager",
