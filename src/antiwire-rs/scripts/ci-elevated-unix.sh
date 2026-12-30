@@ -71,6 +71,8 @@ case "$SUITE:$platform" in
       --features test-support -- "${FLAGS[@]}"
     run "netmetrics native Unix" --manifest-path "$NETMET" -p netmetrics --test native_unix \
       --features test-support -- "${FLAGS[@]}"
+    run "netmetrics program blocking" --manifest-path "$NETMET" -p netmetrics --test program_block \
+      -- "${FLAGS[@]}"
     # The divert is installed with nft, which a runner image does not have to carry.
     test -x /usr/sbin/nft || sudo apt-get install -y --no-install-recommends nftables
     run "netmetrics port 53 divert" --manifest-path "$NETMET" -p netmetrics --test dns_divert \

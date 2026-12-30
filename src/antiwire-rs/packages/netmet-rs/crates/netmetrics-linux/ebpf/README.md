@@ -6,14 +6,15 @@ kernel, passing only IP packets to or from port 53 over UDP and TCP, including b
 IPv4 options and IPv6 extension-header handling. Its socket is opened for every protocol
 (`ETH_P_ALL`), the only kind the kernel hands outgoing packets to. There is no
 handwritten architecture-specific or classic-BPF instruction stream.
+`program_block.bpf.c` blocks the traffic of programs; its contract is [below](#blocking-programs).
 Run `./build.sh` on a Linux build host with Clang, bpftool, libbpf headers, and
 kernel BTF. The script maps the build host architecture to libbpf's target
 macro; cross builds can set `ARCH` explicitly to a libbpf target name. Install
 the resulting object as
 `/usr/lib/netmetrics/netmetrics.bpf.o`, beside the daemon executable, or point
-`NETMETRICS_BPF_OBJECT` to it. Install `dns_filter.bpf.o` beside it: the loader looks
-for it beside the object `NETMETRICS_BPF_OBJECT` names, and then in the same installed
-places. DNS packet hints are disabled explicitly if the verified filter cannot be loaded
+`NETMETRICS_BPF_OBJECT` to it. Install `dns_filter.bpf.o` and `program_block.bpf.o` beside
+it: the loader looks for them beside the object `NETMETRICS_BPF_OBJECT` names, and then in
+the same installed places. DNS packet hints are disabled explicitly if the verified filter cannot be loaded
 and attached.
 
 - tracepoint `inet_sock_set_state` attached to `sock/inet_sock_set_state`. It emits an
@@ -119,3 +120,37 @@ socket cookie, a flags byte and three reserved bytes. Keeping the kernel program
 built CO-RE artifact avoids binding the userspace crate to one kernel's
 `vmlinux.h`. If loading or privilege checks fail, the backend emits explicit
 `SourceUnavailable` and `SnapshotOnly` degradation events before using procfs.
+
+## Blocking programs
+
+`program_block.bpf.c` attaches to the cgroup v2 root and blocks the IP traffic of programs. The
+loader is `src/linux/program_block.rs`. The object needs Linux 5.11 with BTF, and the loader
+refuses it when any of its programs does not load.
+
+- **A program is named by a hash of its executable's path**, the path `/proc/<pid>/exe` shows.
+  The eBPF side walks from `mm->exe_file` to the root of its mount namespace, as
+  `__prepend_path()` does; `src/program_path.rs` makes the same hash from a path. The hash takes
+  the names from last to first, each padded with zeros to 256 bytes. `HASH_START`,
+  `HASH_FACTOR`, `NAME_WORDS` and the mixing step have to be the same on both sides. A path
+  can have 64 names, and the walk takes 80 steps, which leaves 16 for the mounts it crosses.
+- hash map `BLOCKED`, written by the loader: for each blocked program, `OUTBOUND` (1),
+  `INBOUND` (2) or both. 16,384 programs at most.
+- socket storage `OWNERS`, which only the eBPF programs use: the program each socket belongs
+  to, and which end opened its traffic. An accepted connection gets a copy of its listener's
+  entry.
+- `own_new_socket` (`cgroup/sock_create`) and `own_bound_socket4`/`6` (`cgroup/bind4`/`6`)
+  give a socket the program that opens it. Process 1 is left out, because it opens sockets for
+  services it starts later.
+- `allow_connect4`/`6` and `allow_sendmsg4`/`6` refuse a connection, or a datagram to an address
+  its sender names, with `EPERM`.
+- `allow_egress` and `allow_ingress` (`cgroup_skb`) drop the packets of a blocked program's
+  socket, so a connection that is already open stops too. The loader attaches them only while
+  a program is blocked.
+- `adopt_sockets` (`iter/task_file`) gives each open socket without a program the one that holds
+  it. The loader runs it when it starts and whenever its caller asks.
+
+Traffic over loopback always passes. A socket's traffic is outbound when it connected, or sent
+its first datagram from a port the kernel chose, and inbound when it was accepted. A datagram
+socket whose program chose its port is judged by the first packet it has while something is
+blocked. Nothing says which end opened a TCP connection older than the programs, so it is
+dropped only when both directions are blocked.
