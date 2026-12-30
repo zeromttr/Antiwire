@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use antiwire_policy::RuleDirection;
 use netmetrics::program_block::{self, BlockedTraffic, ProgramBlocker};
 
 use super::{Blocked, ProgramFilter};
@@ -37,11 +36,14 @@ pub(super) fn clear_leftover(prefix: &str) -> Result<(), String> {
 
 impl ProgramFilter for ProgramBlocker {
     fn block_only(&mut self, programs: &Blocked) -> Result<(), String> {
-        let programs = programs
-            .iter()
-            .map(|(path, direction)| (path.clone(), traffic(*direction)))
-            .collect();
-        ProgramBlocker::block_only(self, &programs)
+        let programs = programs.iter().map(|(path, blocked)| {
+            let blocked = BlockedTraffic {
+                outbound: blocked.outbound,
+                inbound: blocked.inbound,
+            };
+            (path.clone(), blocked)
+        });
+        ProgramBlocker::block_only(self, &programs.collect())
     }
 
     fn catch_up(&mut self) -> Result<(), String> {
@@ -50,12 +52,5 @@ impl ProgramFilter for ProgramBlocker {
 
     fn leave_installed(self: Box<Self>) -> Result<(), String> {
         ProgramBlocker::leave_installed(*self)
-    }
-}
-
-fn traffic(direction: RuleDirection) -> BlockedTraffic {
-    BlockedTraffic {
-        outbound: direction != RuleDirection::Inbound,
-        inbound: direction != RuleDirection::Outbound,
     }
 }

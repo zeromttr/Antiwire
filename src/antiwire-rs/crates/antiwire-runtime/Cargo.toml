@@ -10,6 +10,10 @@ description = "Antiwire daemon lifecycle orchestration"
 [lints]
 workspace = true
 
+[features]
+# See antiwire-enforce.
+application-filter = ["antiwire-enforce/application-filter"]
+
 [dependencies]
 antiwire-capture = { workspace = true }
 antiwire-dns = { workspace = true }

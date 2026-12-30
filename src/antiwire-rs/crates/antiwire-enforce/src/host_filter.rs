@@ -138,7 +138,7 @@ mod tests {
     use antiwire_policy::{ProgramBlock, RuleDirection};
 
     use super::*;
-    use crate::program_rules::tests::Scripted;
+    use crate::program_rules::{Traffic, tests::Scripted};
     use crate::test_support::{FakeFirewall, blocked_app, blocked_ip};
 
     /// A started host whose firewall cannot tell programs apart.
@@ -175,8 +175,14 @@ mod tests {
         assert_eq!(
             programs.blocked(),
             [
-                ("/opt/app".to_owned(), RuleDirection::Outbound),
-                ("/opt/changed".to_owned(), RuleDirection::Both),
+                (
+                    "/opt/app".to_owned(),
+                    Traffic::from(RuleDirection::Outbound)
+                ),
+                (
+                    "/opt/changed".to_owned(),
+                    Traffic::from(RuleDirection::Both)
+                ),
             ]
         );
 

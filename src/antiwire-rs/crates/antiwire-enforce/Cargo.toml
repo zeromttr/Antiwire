@@ -13,6 +13,9 @@ workspace = true
 
 [features]
 test-support = []
+# Blocks applications on macOS. Not in releases: macOS runs the filter only when it is signed
+# with an Apple Developer ID. See packaging/macos/application-filter/README.md.
+application-filter = ["dep:antiwire-application-filter"]
 
 [dependencies]
 antiwire-policy = { workspace = true }
@@ -27,6 +30,7 @@ netmetrics = { workspace = true }
 
 # For the pf reference it holds.
 [target.'cfg(target_os = "macos")'.dependencies]
+antiwire-application-filter = { workspace = true, optional = true }
 netmetrics = { workspace = true }
 
 # Dynamic WFP DNS filters.

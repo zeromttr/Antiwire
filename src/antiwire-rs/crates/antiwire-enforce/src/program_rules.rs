@@ -15,8 +15,15 @@ use crate::{EnforceError, Result};
 #[path = "program_rules/linux.rs"]
 mod host;
 
+#[cfg(all(target_os = "macos", feature = "application-filter"))]
+#[path = "program_rules/macos.rs"]
+mod host;
+
 /// This host has nothing that blocks programs.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(
+    target_os = "linux",
+    all(target_os = "macos", feature = "application-filter")
+)))]
 mod host {
     const REASON: &str = "nothing here tells programs apart";
     pub(super) const UNSUPPORTED: Option<&str> = Some(REASON);
@@ -31,12 +38,42 @@ mod host {
     }
 }
 
-/// The direction of the traffic blocked of each program, by the path of its executable.
-type Blocked = BTreeMap<String, RuleDirection>;
+/// The traffic blocked of each program, by the path of its executable.
+type Blocked = BTreeMap<String, Traffic>;
+
+/// Traffic of a program, by the end that opens the connection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Traffic {
+    outbound: bool,
+    inbound: bool,
+}
+
+impl From<RuleDirection> for Traffic {
+    fn from(direction: RuleDirection) -> Self {
+        Self {
+            outbound: direction != RuleDirection::Inbound,
+            inbound: direction != RuleDirection::Outbound,
+        }
+    }
+}
+
+impl Traffic {
+    fn and(self, other: Self) -> Self {
+        Self {
+            outbound: self.outbound || other.outbound,
+            inbound: self.inbound || other.inbound,
+        }
+    }
+}
 
 /// Blocks programs while it lives. It starts with none blocked, and dropping it ends every
 /// block. An error is the words to report it in.
 trait ProgramFilter: Send {
+    /// Whether it can block a program now. What it cannot do yet, it may do later.
+    fn is_available(&self) -> bool {
+        true
+    }
+
     /// Blocks each program in `programs`, and no other. Changes nothing when it fails.
     fn block_only(&mut self, programs: &Blocked) -> std::result::Result<(), String>;
 
@@ -82,10 +119,10 @@ impl ProgramRule {
         }
     }
 
-    /// The program it blocks and in which direction, by each path the program can have. A
-    /// symbolic link stands for the program it leads to, whose path is the one that runs.
-    fn blocked(&self) -> impl Iterator<Item = (String, RuleDirection)> {
-        let direction = self.blocks;
+    /// The program it blocks and what of it, by each path the program can have. A symbolic
+    /// link stands for the program it leads to, whose path is the one that runs.
+    fn blocked(&self) -> impl Iterator<Item = (String, Traffic)> {
+        let traffic = self.blocks.map(Traffic::from);
         let target = std::fs::canonicalize(&self.path)
             .ok()
             .and_then(|target| target.to_str().map(ToOwned::to_owned))
@@ -93,7 +130,7 @@ impl ProgramRule {
         [Some(self.path.clone()), target]
             .into_iter()
             .flatten()
-            .filter_map(move |path| Some((path, direction?)))
+            .filter_map(move |path| Some((path, traffic?)))
     }
 }
 
@@ -126,6 +163,10 @@ impl ProgramRules {
     /// Whether this host can block programs, as far as is known.
     pub(crate) fn are_supported(&self) -> bool {
         self.unsupported.is_none()
+            && self
+                .filter
+                .as_ref()
+                .is_none_or(|filter| filter.is_available())
     }
 
     /// Makes `rule` the one with `id`. On an error the rule from before is still enforced.
@@ -148,13 +189,14 @@ impl ProgramRules {
     }
 
     /// Takes the rule with `id` out. Returns whether there was one. On an error it is still
-    /// enforced.
+    /// enforced. A filter that is not available enforces none, and gets the rest once it is.
     pub(crate) fn clear(&mut self, id: i32) -> Result<bool> {
         let Some(before) = self.rules.remove(&id) else {
             return Ok(false);
         };
         match self.enforce() {
             Ok(()) => Ok(true),
+            Err(_) if !self.are_supported() => Ok(true),
             Err(error) => {
                 self.rules.insert(id, before);
                 Err(error)
@@ -195,15 +237,9 @@ impl ProgramRules {
             return Ok(());
         };
         let mut programs = Blocked::new();
-        for (path, direction) in self.rules.values().flat_map(ProgramRule::blocked) {
-            programs
-                .entry(path)
-                .and_modify(|blocked| {
-                    if *blocked != direction {
-                        *blocked = RuleDirection::Both;
-                    }
-                })
-                .or_insert(direction);
+        for (path, traffic) in self.rules.values().flat_map(ProgramRule::blocked) {
+            let blocked = programs.entry(path).or_default();
+            *blocked = blocked.and(traffic);
         }
         filter
             .block_only(&programs)
