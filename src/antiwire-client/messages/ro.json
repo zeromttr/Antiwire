@@ -411,7 +411,7 @@
   "settings_group_signers_desc": "Programe care nu sunt semnate de cel care le semnase anterior aplicația.",
   "settings_block_signer_label": "Blochează programele cu semnatar schimbat",
   "settings_block_signer_desc": "Când un program sigur nu este semnat de semnatarul așteptat, toate conexiunile lui sunt blocate până când decizi, chiar dacă le-ai permis.",
-  "settings_block_signer_warning": "Pot fi blocate și actualizări, de exemplu când o companie și-a schimbat numele. Componentele Windows, aplicațiile din Store și serviciile sunt doar raportate.",
+  "settings_block_signer_warning": "Pot fi blocate și actualizări, de exemplu când o companie și-a schimbat numele. Componentele sistemului, aplicațiile din Store și serviciile sunt doar raportate.",
   "settings_group_history_title": "Istoric",
   "settings_group_history_desc": "Cât timp rămân înregistrările și activitatea pe acest dispozitiv.",
   "settings_unit_days": "zile",

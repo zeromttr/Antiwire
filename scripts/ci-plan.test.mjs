@@ -131,6 +131,7 @@ describe('ci-plan areas', () => {
       'packaging/linux/preremove.sh',
       'packaging/macos/install.sh',
       'packaging/macos/uninstall.sh',
+      'packaging/macos/application-filter/build.sh',
       'installer.iss',
       'scripts/shell-fixture.mjs',
     ]) {

@@ -78,6 +78,8 @@ DNS-over-HTTPS resolvers and on countries, leave their IPv6 addresses out and sa
 nftables, iptables and PF match addresses and ports, not the program that opened a
 connection. So on macOS Antiwire shows what each application does, but cannot block one, and the
 app leaves those controls out. Rules on domains, addresses and countries work on every platform.
+A [filter for macOS](packaging/macos/application-filter/README.md) that can block applications
+is written but in no release, since macOS only runs one signed with an Apple Developer ID.
 
 On Linux, Antiwire blocks applications with eBPF programs of its own, beside the firewall:
 

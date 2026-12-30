@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>antiwire-application-filter</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.antiwire.application-filter</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Antiwire Application Filter</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@BUILD@</string>
+	<!-- proc_pidpath_audittoken, by which the extension knows a program, came with macOS 11. -->
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<!-- It has no window and no icon in the Dock. -->
+	<key>LSUIElement</key>
+	<true/>
+</dict>
+</plist>

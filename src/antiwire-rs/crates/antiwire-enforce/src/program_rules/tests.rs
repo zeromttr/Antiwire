@@ -13,6 +13,7 @@ pub(crate) struct Scripted(Arc<Mutex<Script>>);
 struct Script {
     blocked: Blocked,
     fails: bool,
+    is_away: bool,
     caught_up: usize,
     left_installed: bool,
 }
@@ -22,7 +23,7 @@ impl Scripted {
         self.0.lock().expect("script")
     }
 
-    pub(crate) fn blocked(&self) -> Vec<(String, RuleDirection)> {
+    pub(crate) fn blocked(&self) -> Vec<(String, Traffic)> {
         self.state().blocked.clone().into_iter().collect()
     }
 
@@ -42,9 +43,13 @@ impl Scripted {
 }
 
 impl ProgramFilter for Scripted {
+    fn is_available(&self) -> bool {
+        !self.state().is_away
+    }
+
     fn block_only(&mut self, programs: &Blocked) -> std::result::Result<(), String> {
         let mut state = self.state();
-        if state.fails {
+        if state.fails || state.is_away {
             return Err("scripted failure".to_owned());
         }
         state.blocked.clone_from(programs);
@@ -100,7 +105,7 @@ fn rules_on_one_program_add_up() {
         .expect("inbound");
     assert_eq!(
         filter.blocked(),
-        [("/opt/app".to_owned(), RuleDirection::Both)]
+        [("/opt/app".to_owned(), RuleDirection::Both.into())]
     );
 
     // An allow rule lifts no block.
@@ -109,7 +114,7 @@ fn rules_on_one_program_add_up() {
     assert!(rules.clear(1).expect("clear"));
     assert_eq!(
         filter.blocked(),
-        [("/opt/app".to_owned(), RuleDirection::Inbound)]
+        [("/opt/app".to_owned(), RuleDirection::Inbound.into())]
     );
     assert!(rules.clear(2).expect("clear"));
     assert_eq!(filter.blocked(), []);
@@ -150,6 +155,35 @@ fn a_rule_that_is_gone_from_the_system_is_put_back() {
     assert_eq!(filter.state().caught_up, 1);
 }
 
+/// As on macOS, where the user turns the filter on and off.
+#[test]
+fn rules_wait_for_a_filter_that_is_not_available() {
+    let filter = Scripted::default();
+    let mut rules = filter.rules();
+    for (id, path) in [(1, "/opt/app"), (2, "/opt/other")] {
+        rules
+            .set(id, block(path, RuleDirection::Both))
+            .expect("block");
+    }
+    assert!(rules.are_supported());
+
+    filter.state().is_away = true;
+    filter.state().blocked.clear();
+    assert!(!rules.are_supported());
+    rules
+        .set(3, block("/opt/third", RuleDirection::Both))
+        .expect_err("nothing would enforce it");
+    rules.check().expect_err("nothing enforces the others");
+    assert!(rules.clear(1).expect("one is still taken out"));
+
+    filter.state().is_away = false;
+    rules.check().expect("check");
+    assert_eq!(
+        filter.blocked(),
+        [("/opt/other".to_owned(), RuleDirection::Both.into())]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_stands_for_the_program_it_leads_to() {
@@ -166,7 +200,7 @@ fn a_link_stands_for_the_program_it_leads_to() {
 
     let filter = Scripted::default();
     let mut rules = filter.rules();
-    let blocked = |name: &str| (path(name), RuleDirection::Both);
+    let blocked = |name: &str| (path(name), RuleDirection::Both.into());
     lead_to("app-1");
     rules
         .set(1, block(&path("app"), RuleDirection::Both))

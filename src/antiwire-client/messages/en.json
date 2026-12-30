@@ -411,7 +411,7 @@
   "settings_group_signers_desc": "Programs that are not signed by whoever had signed their application before.",
   "settings_block_signer_label": "Block programs with a changed signer",
   "settings_block_signer_desc": "When a program is certainly not signed by the expected signer, block all its connections until you decide on it, even if you allowed them.",
-  "settings_block_signer_warning": "Updates can be blocked too, for example after a company changed its name. Parts of Windows, Store apps and services are only reported.",
+  "settings_block_signer_warning": "Updates can be blocked too, for example after a company changed its name. Parts of the system, Store apps and services are only reported.",
   "settings_group_history_title": "History",
   "settings_group_history_desc": "How long connection records and activity stay on this device.",
   "settings_unit_days": "days",

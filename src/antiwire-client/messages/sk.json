@@ -411,7 +411,7 @@
   "settings_group_signers_desc": "Programy, ktoré nepodpísal ten, kto predtým podpisoval ich aplikáciu.",
   "settings_block_signer_label": "Blokovať programy so zmeneným podpisovateľom",
   "settings_block_signer_desc": "Keď program s istotou nepodpísal očakávaný podpisovateľ, zablokujú sa všetky jeho spojenia, kým nerozhodnete, aj keď ste ich povolili.",
-  "settings_block_signer_warning": "Zablokované môžu byť aj aktualizácie, napríklad keď firma zmenila názov. Súčasti Windows, aplikácie zo Store a služby sa iba ohlásia.",
+  "settings_block_signer_warning": "Zablokované môžu byť aj aktualizácie, napríklad keď firma zmenila názov. Súčasti systému, aplikácie zo Store a služby sa iba ohlásia.",
   "settings_group_history_title": "História",
   "settings_group_history_desc": "Ako dlho záznamy a aktivita zostávajú v tomto zariadení.",
   "settings_unit_days": "dní",

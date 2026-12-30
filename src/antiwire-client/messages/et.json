@@ -411,7 +411,7 @@
   "settings_group_signers_desc": "Programmid, mida ei ole allkirjastanud see, kes nende rakenduse varem allkirjastas.",
   "settings_block_signer_label": "Blokeeri muutunud allkirjastajaga programmid",
   "settings_block_signer_desc": "Kui programm ei ole kindlasti oodatud allkirjastaja allkirjastatud, blokeeritakse kõik selle ühendused, kuni sa otsustad, isegi kui oled need lubanud.",
-  "settings_block_signer_warning": "Blokeerida võidakse ka uuendusi, näiteks kui ettevõte on nime muutnud. Windowsi osadest, Store'i rakendustest ja teenustest ainult teavitatakse.",
+  "settings_block_signer_warning": "Blokeerida võidakse ka uuendusi, näiteks kui ettevõte on nime muutnud. Süsteemi osadest, Store'i rakendustest ja teenustest ainult teavitatakse.",
   "settings_group_history_title": "Ajalugu",
   "settings_group_history_desc": "Kui kaua kirjed ja tegevus sellesse seadmesse jäävad.",
   "settings_unit_days": "päeva",

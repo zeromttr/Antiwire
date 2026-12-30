@@ -18,6 +18,10 @@ path = "src/lib.rs"
 name = "antiwire-daemon"
 path = "src/main.rs"
 
+[features]
+# Blocks applications on macOS. Off, and so not in releases; see antiwire-enforce.
+application-filter = ["antiwire-runtime/application-filter"]
+
 [dependencies]
 antiwire-ipc = { workspace = true }
 antiwire-runtime = { workspace = true }

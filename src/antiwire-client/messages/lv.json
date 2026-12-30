@@ -411,7 +411,7 @@
   "settings_group_signers_desc": "Programmas, kuras nav parakstījis tas, kurš iepriekš bija parakstījis to lietotni.",
   "settings_block_signer_label": "Bloķēt programmas ar mainītu parakstītāju",
   "settings_block_signer_desc": "Ja programmu noteikti nav parakstījis gaidītais parakstītājs, visi tās savienojumi tiek bloķēti, līdz jūs izlemjat, pat ja tos atļāvāt.",
-  "settings_block_signer_warning": "Var tikt bloķēti arī atjauninājumi, piemēram, ja uzņēmums ir mainījis nosaukumu. Par Windows daļām, Store lietotnēm un pakalpojumiem tikai tiek ziņots.",
+  "settings_block_signer_warning": "Var tikt bloķēti arī atjauninājumi, piemēram, ja uzņēmums ir mainījis nosaukumu. Par sistēmas daļām, Store lietotnēm un pakalpojumiem tikai tiek ziņots.",
   "settings_group_history_title": "Vēsture",
   "settings_group_history_desc": "Cik ilgi ieraksti un darbības paliek šajā ierīcē.",
   "settings_unit_days": "dienas",
