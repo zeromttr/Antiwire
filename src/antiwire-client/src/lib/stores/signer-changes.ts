@@ -1,5 +1,5 @@
 import { api } from '#lib/api/daemon.ts';
-import type { SignerChange, SignerDecision } from '#lib/models/signer-changes.ts';
+import { isBlocked, type SignerChange, type SignerDecision } from '#lib/models/signer-changes.ts';
 import { Epoch } from '#lib/state/epoch.ts';
 import { Reactive } from '#lib/state/reactive.ts';
 import { debugError } from '#lib/utils/index.ts';
@@ -19,7 +19,7 @@ export class SignerChangesStore extends Reactive {
     link.onOpen(this.refreshQuietly);
   }
 
-  /** Those the user has not decided on, and the latest of those they have. */
+  /** Those to decide on, those whose program is blocked, and the latest that were decided on. */
   get changes(): SignerChange[] {
     return this.#changes;
   }
@@ -56,6 +56,21 @@ export class SignerChangesStore extends Reactive {
       this.refreshQuietly();
       if (giveAllowRules) this.#rules.refreshQuietly();
     }
+  };
+
+  /** Removes the block on every program. Rejects with the first reason one is still there for. */
+  readonly removeBlocks = async (): Promise<void> => {
+    const problems: unknown[] = [];
+    try {
+      for (const change of this.#changes.filter(isBlocked)) {
+        await api
+          .decideSignerChange(change, 'remove_block', false)
+          .catch((problem: unknown) => problems.push(problem));
+      }
+    } finally {
+      this.refreshQuietly();
+    }
+    if (problems.length > 0) throw problems[0];
   };
 
   async #load() {

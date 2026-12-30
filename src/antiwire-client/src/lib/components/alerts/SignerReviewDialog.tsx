@@ -10,6 +10,7 @@ import { SignatureLabel } from '#lib/components/ui/SignatureLabel.tsx';
 import { Spinner } from '#lib/components/ui/Spinner.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import {
+  isBlocked,
   signerDecisions,
   type SignerChange,
   type SignerDecision,
@@ -18,6 +19,22 @@ import { useSelector } from '#lib/state/reactive.ts';
 import { signerChanges } from '#lib/stores/signer-changes.ts';
 import { displayText, formatDateTime, formatErrorMessage } from '#lib/utils/index.ts';
 import styles from './SignerReviewDialog.module.css';
+
+const BLOCK_NOTES: Record<SignerChange['block'], (() => string) | undefined> = {
+  none: undefined,
+  installed: () => m.signer_review_blocked(),
+  failed: () => m.signer_review_block_failed(),
+  inactive: () => m.signer_review_block_inactive(),
+  unknown: undefined,
+};
+
+const STATE_NOTES: Record<SignerChange['state'], (() => string) | undefined> = {
+  open: undefined,
+  accepted: () => m.signer_review_state_accepted(),
+  acknowledged: () => m.signer_review_state_acknowledged(),
+  past: () => m.signer_review_state_past(),
+  unknown: undefined,
+};
 
 /** Who was expected, and who says so. */
 function Expected({ change }: { change: SignerChange }) {
@@ -51,6 +68,9 @@ function ChangeCard({ change, busy, ondecide }: CardProps) {
   const [confirming, setConfirming] = useState(false);
   const offered = signerDecisions(change);
   const canTrust = offered.includes('trust_signer');
+  const blocked = isBlocked(change);
+  const blockNote = BLOCK_NOTES[change.block]?.();
+  const stateNote = STATE_NOTES[change.state]?.();
 
   return (
     <li className={styles.card}>
@@ -60,12 +80,7 @@ function ChangeCard({ change, busy, ondecide }: CardProps) {
           <h3>{displayText(change.appName)}</h3>
           <span className={clsx('mono', styles.path)}>{displayText(change.appPath)}</span>
         </div>
-        {change.state === 'accepted' && (
-          <span className={styles.note}>{m.signer_review_state_accepted()}</span>
-        )}
-        {change.state === 'acknowledged' && (
-          <span className={styles.note}>{m.signer_review_state_acknowledged()}</span>
-        )}
+        {stateNote && <span className={styles.note}>{stateNote}</span>}
       </header>
 
       <dl className={styles.signers}>
@@ -85,7 +100,9 @@ function ChangeCard({ change, busy, ondecide }: CardProps) {
       </dl>
 
       {canTrust && !change.certain && <p className={styles.note}>{m.signer_review_doubtful()}</p>}
-      {change.allowRulesHere > 0 && (
+      {blockNote && <p className={styles.blocked}>{blockNote}</p>}
+      {/* While the program is blocked they have no effect. */}
+      {!blocked && change.allowRulesHere > 0 && (
         <p className={styles.note}>
           {m.signer_review_rules_here({ count: change.allowRulesHere })}
         </p>
@@ -99,6 +116,19 @@ function ChangeCard({ change, busy, ondecide }: CardProps) {
             onCheckedChange={setGiveAllowRules}
           />
           <span>{m.signer_review_give_rules({ count: change.allowRulesOfOthers })}</span>
+        </label>
+      )}
+      {change.canBlock && (
+        <label className={styles.option}>
+          <Checkbox
+            checked={change.neverBlock}
+            disabled={busy}
+            ariaLabel={m.signer_review_never_block()}
+            onCheckedChange={(never) =>
+              ondecide(change, never ? 'never_block' : 'may_block', false)
+            }
+          />
+          <span>{m.signer_review_never_block()}</span>
         </label>
       )}
 
@@ -128,12 +158,26 @@ function ChangeCard({ change, busy, ondecide }: CardProps) {
                 disabled={busy}
                 onClick={() => ondecide(change, 'trust_signer', giveAllowRules)}
               >
-                {m.signer_review_trust()}
+                {blocked ? m.signer_review_trust_unblock() : m.signer_review_trust()}
               </Button>
             )}
             {offered.includes('accept_unsigned') && (
               <Button size="sm" disabled={busy} onClick={() => setConfirming(true)}>
                 {m.signer_review_accept_unsigned()}
+              </Button>
+            )}
+            {offered.includes('block') && (
+              <Button size="sm" disabled={busy} onClick={() => ondecide(change, 'block', false)}>
+                {blocked ? m.signer_review_keep_blocked() : m.signer_review_block()}
+              </Button>
+            )}
+            {offered.includes('remove_block') && (
+              <Button
+                size="sm"
+                disabled={busy}
+                onClick={() => ondecide(change, 'remove_block', false)}
+              >
+                {m.signer_review_remove_block()}
               </Button>
             )}
             {offered.includes('acknowledge') && (
@@ -143,7 +187,7 @@ function ChangeCard({ change, busy, ondecide }: CardProps) {
                 disabled={busy}
                 onClick={() => ondecide(change, 'acknowledge', false)}
               >
-                {m.signer_review_acknowledge()}
+                {blocked ? m.signer_review_acknowledge_unblock() : m.signer_review_acknowledge()}
               </Button>
             )}
           </div>
@@ -164,12 +208,13 @@ export function SignerReviewDialog() {
   const [problem, setProblem] = useState('');
   const undecided = changes.filter((change) => change.state === 'open');
   const decided = changes.filter((change) => change.state !== 'open');
+  const blocks = changes.filter(isBlocked).length;
 
-  async function decide(change: SignerChange, decision: SignerDecision, giveAllowRules: boolean) {
+  async function carryOut(work: () => Promise<void>) {
     setBusy(true);
     setProblem('');
     try {
-      await signerChanges.decide(change, decision, giveAllowRules);
+      await work();
     } catch (error) {
       setProblem(formatErrorMessage(error));
     } finally {
@@ -184,7 +229,7 @@ export function SignerReviewDialog() {
           key={`${change.id}.${change.revision}`}
           change={change}
           busy={busy}
-          ondecide={(...decision) => void decide(...decision)}
+          ondecide={(...decision) => void carryOut(() => signerChanges.decide(...decision))}
         />
       ))}
     </ul>
@@ -217,6 +262,17 @@ export function SignerReviewDialog() {
             <Spinner size={14} />
             {m.signer_review_checking()}
           </p>
+        )}
+        {blocks > 1 && (
+          <div className={styles.actions}>
+            <Button
+              size="sm"
+              disabled={busy}
+              onClick={() => void carryOut(signerChanges.removeBlocks)}
+            >
+              {m.signer_review_remove_blocks({ count: blocks })}
+            </Button>
+          </div>
         )}
         {undecided.length > 0 ? (
           cards(undecided)

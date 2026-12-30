@@ -4,6 +4,7 @@
 
 import { Plus } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { SignerReviewNotice } from '#lib/components/alerts/SignerReviewNotice.tsx';
 import DaemonOffline from '#lib/components/shell/DaemonOffline.tsx';
 import Button from '#lib/components/ui/Button.tsx';
 import UnderlineTabs from '#lib/components/ui/UnderlineTabs.tsx';
@@ -166,6 +167,7 @@ export default function FirewallPage() {
                 {enforcementWarning}
               </p>
             )}
+            <SignerReviewNotice onlyBlocked />
             <div className={styles.tabs} data-motion-stage="1">
               <UnderlineTabs
                 tabs={fw.listTypes.map((type) => ({

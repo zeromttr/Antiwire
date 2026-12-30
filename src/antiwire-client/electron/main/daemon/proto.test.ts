@@ -115,19 +115,24 @@ describe('proto decoding', () => {
       lastSeen: 30,
       allowRulesHere: 1,
       allowRulesOfOthers: 2,
+      canBlock: true,
+      neverBlock: true,
     };
-    const states = ['unknown', 'open', 'accepted', 'acknowledged'];
+    const states = ['unknown', 'open', 'accepted', 'acknowledged', 'past'];
+    const blocks = ['none', 'installed', 'failed', 'inactive', 'unknown'];
     const sent = states.map((_, state) => ({
       ...change,
       state,
+      block: state,
       previousStatus: 1,
       foundStatus: 3,
     }));
     const { changes } = roundTrip('GetSignerChanges', { changes: sent });
     expect(changes.map(signerChangeToDto)).toEqual(
-      states.map((state) => ({
+      states.map((state, index) => ({
         ...change,
         state,
+        block: blocks[index],
         previousStatus: 'verified',
         foundStatus: 'unsigned',
       })),

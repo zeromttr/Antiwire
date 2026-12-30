@@ -132,11 +132,13 @@ export function createFixtures(now: number) {
       firstSeen: second - ago,
       lastSeen: second - 60,
       allowRulesHere: 0,
+      canBlock: true,
+      neverBlock: false,
     } as const;
   };
   const signerChanges: SignerChange[] = [
-    { id: 2, ...signerChange('Safari', 5 * 60), allowRulesOfOthers: 1 },
-    { id: 1, ...signerChange('Mail', 3 * 3600), allowRulesOfOthers: 0 },
+    { id: 2, ...signerChange('Safari', 5 * 60), allowRulesOfOthers: 1, block: 'installed' },
+    { id: 1, ...signerChange('Mail', 3 * 3600), allowRulesOfOthers: 0, block: 'none' },
   ];
   const rules: Rule[] = [
     {
@@ -178,7 +180,7 @@ export function createFixtures(now: number) {
     {
       id: 'preview-signer',
       title: 'Application Signed by a Different Publisher',
-      body: `'C:\\Preview\\Safari\\app.exe' is signed by Another Publisher Inc. Until now this application was signed by Safari Example Ltd.`,
+      body: `'C:\\Preview\\Safari\\app.exe' is signed by Another Publisher Inc. Until now this application was signed by Safari Example Ltd. It is blocked until you lift that.`,
       severity: 'bad',
       timestamp: String(second - 5 * 60),
       tag: 'APP_SIGNER_CHANGED',

@@ -87,6 +87,20 @@ describe('sample backend', () => {
     expect(changes().map((change) => change.state)).toEqual(['accepted', second!.state]);
   });
 
+  test('a changed program is blocked, kept from it and unblocked', () => {
+    const backend = createPreviewBackend(() => now);
+    const second = () => normalizeSignerChanges(backend.call('get_signer_changes'))[1]!;
+    const decide = (decision: string) => {
+      const { id, revision } = second();
+      backend.call('decide_signer_change', { id, revision, decision });
+      return second();
+    };
+    expect(decide('block')).toMatchObject({ block: 'installed', state: 'acknowledged' });
+    expect(decide('never_block')).toMatchObject({ block: 'installed', neverBlock: true });
+    expect(decide('may_block')).toMatchObject({ neverBlock: false });
+    expect(decide('remove_block')).toMatchObject({ block: 'none', state: 'acknowledged' });
+  });
+
   test('mutations update only one session and return detached data', () => {
     const backend = createPreviewBackend(() => now);
     const rules = (from = backend) => (from.call('get_rules_state') as { rules: unknown[] }).rules;
