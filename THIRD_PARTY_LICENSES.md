@@ -107,6 +107,7 @@ workspaces.
 | [atomic-write-file](https://github.com/andreacorbellini/rust-atomic-write-file) | 0.3.1 | BSD-3-Clause |
 | [aya](https://github.com/aya-rs/aya) | 0.14.0 | MIT OR Apache-2.0 |
 | [bitflags](https://github.com/bitflags/bitflags) | 2.13.2 | MIT OR Apache-2.0 |
+| [block2](https://github.com/madsmtm/objc2) | 0.6.2 | MIT |
 | [blocking](https://github.com/smol-rs/blocking) | 1.7.0 | Apache-2.0 OR MIT |
 | [bytes](https://github.com/tokio-rs/bytes) | 1.12.2 | MIT |
 | [clap](https://github.com/clap-rs/clap) | 4.6.10 | MIT OR Apache-2.0 |
@@ -115,6 +116,7 @@ workspaces.
 | [data-encoding](https://github.com/ia0/data-encoding) | 2.11.1 | MIT |
 | [digest-io](https://github.com/RustCrypto/utils) | 0.1.0 | MIT OR Apache-2.0 |
 | [directories](https://github.com/soc/directories-rs) | 6.0.0 | MIT OR Apache-2.0 |
+| [dispatch2](https://github.com/madsmtm/objc2) | 0.3.1 | Zlib OR Apache-2.0 OR MIT |
 | [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) | 3.0.0 | BSD-3-Clause |
 | [etherparse](https://github.com/JulianSchmid/etherparse) | 0.21.2 | MIT OR Apache-2.0 |
 | [ferrisetw](https://github.com/n4r1b/ferrisetw) | 1.2.0 | MIT OR Apache-2.0 |
@@ -133,6 +135,12 @@ workspaces.
 | [maxminddb](https://github.com/oschwald/maxminddb-rust) | 0.34.1 | ISC |
 | [moka](https://github.com/moka-rs/moka) | 0.12.16 | (MIT OR Apache-2.0) AND Apache-2.0 |
 | [nftables](https://github.com/nftables-rs/nftables-rs) | 0.6.3 | MIT OR Apache-2.0 |
+| [objc2](https://github.com/madsmtm/objc2) | 0.6.5 | MIT |
+| [objc2-core-foundation](https://github.com/madsmtm/objc2) | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| [objc2-foundation](https://github.com/madsmtm/objc2) | 0.3.2 | MIT |
+| [objc2-network-extension](https://github.com/madsmtm/objc2) | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| [objc2-security](https://github.com/madsmtm/objc2) | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| [objc2-system-extensions](https://github.com/madsmtm/objc2) | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | [parking_lot](https://github.com/Amanieu/parking_lot) | 0.12.5 | MIT OR Apache-2.0 |
 | [pfctl](https://github.com/mullvad/pfctl-rs) | 0.7.0 | MIT OR Apache-2.0 |
 | [prefix-trie](https://github.com/tiborschneider/prefix-trie) | 0.10.2 | MIT OR Apache-2.0 |
