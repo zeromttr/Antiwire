@@ -1,0 +1,40 @@
+[package]
+name = "antiwire-application-filter"
+description = "Blocks the traffic of applications on macOS with a content filter, which runs as a system extension"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6.2", default-features = false, features = ["std"] }
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "objc2"] }
+libc = { workspace = true }
+objc2 = { version = "0.6.4", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "NSArray",
+  "NSData",
+  "NSError",
+  "NSString",
+] }
+objc2-network-extension = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "block2",
+] }
+objc2-system-extensions = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "dispatch2",
+] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = { workspace = true }
