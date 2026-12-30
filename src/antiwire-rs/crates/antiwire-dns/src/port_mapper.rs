@@ -110,13 +110,18 @@ impl HandedOffLookups {
 pub(crate) mod tests {
     use super::*;
     use netmetrics::Ownership;
+    use parking_lot::Mutex;
     use std::net::{Ipv4Addr, UdpSocket};
     use std::time::{Duration, Instant};
 
-    /// A client that has just asked from the socket returned with it. The socket has been
-    /// open for longer than netmet goes without reading the tables, so whichever read
-    /// answers for it, another test's or its own, shows it.
-    pub(crate) fn waiting_client() -> (UdpSocket, DnsQueryContext) {
+    /// A client that has just asked, and the socket it asked from, open until dropped.
+    ///
+    /// Tests take turns, each long enough for the tables to be due a read again. A lookup
+    /// made while another test's read runs gets none before the reply, and by the time it
+    /// can read them itself the socket is closed.
+    pub(crate) fn waiting_client() -> (impl Sized, DnsQueryContext) {
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock();
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("client socket");
         let local = socket.local_addr().expect("client address");
         std::thread::sleep(Duration::from_millis(300));
@@ -127,7 +132,7 @@ pub(crate) mod tests {
             transport: Transport::Udp,
             received_at: Instant::now(),
         };
-        (socket, context)
+        ((socket, turn), context)
     }
 
     /// The owner found for a client that closes its socket once it is answered.
