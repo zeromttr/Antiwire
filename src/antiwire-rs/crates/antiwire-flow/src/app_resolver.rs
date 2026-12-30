@@ -3,7 +3,7 @@ use std::sync::Arc;
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_platform::SiemExporter;
 use antiwire_policy::{AppIdentity, AppKind};
-use antiwire_store::{ApplicationSighting, Store};
+use antiwire_store::{ApplicationSighting, ScriptRun, Store};
 use antiwire_tuning::{KNOWN_APP_IDS_CACHE_CAP, PROGRAM_REPORT_INTERVAL};
 use moka::sync::Cache;
 use netmetrics::Owner;
@@ -48,6 +48,8 @@ pub(crate) struct ResolvedApplication {
     /// Zero when the store would not take one.
     pub app_id: i32,
     pub app: AppIdentity,
+    /// What it runs, when it is the runtime of a script.
+    pub script_run: Option<Arc<ScriptRun>>,
 }
 
 /// One run of a program: its path, and the PID and start time of its process, as far as they
@@ -108,10 +110,14 @@ impl AppIdResolver {
         &self.processes
     }
 
-    /// `app`, which `owner` is, with its row, created on first sight.
+    /// `app`, which `owner` is, with its row, created on first sight, and the script it runs.
     pub(crate) fn application_for(&self, app: AppIdentity, owner: &Owner) -> ResolvedApplication {
         ResolvedApplication {
             app_id: self.app_id_of(&app, Some(owner)),
+            // Nothing but a program runs one.
+            script_run: (app.kind == AppKind::Program)
+                .then(|| self.processes.script_run_of(owner))
+                .flatten(),
             app,
         }
     }
@@ -128,7 +134,7 @@ impl AppIdResolver {
     /// the store and a later name collision cannot repoint an existing row.
     /// Its strings are sanitized here, the single boundary through which
     /// process-chosen strings enter the applications table and its alerts.
-    pub(crate) fn app_id_of(&self, app: &AppIdentity, owner: Option<&Owner>) -> i32 {
+    fn app_id_of(&self, app: &AppIdentity, owner: Option<&Owner>) -> i32 {
         let app = AppIdentity {
             kind: app.kind,
             path: sanitize::trimmed(&app.path, sanitize::MAX_PATH_CHARS),

@@ -15,9 +15,10 @@ use antiwire_tuning::{HOST_LABEL_CACHE_CAP, HOST_LABEL_CACHE_TTL_MS};
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 
+use super::launch::Started;
 use super::path::{is_system_host_binary, path_ends_with_ignore_ascii_case};
 use antiwire_policy::AppIdentity;
-use netmetrics::Owner;
+use netmetrics::{Owner, Owners, ProcessInfo};
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,17 +32,25 @@ impl HostedIdentities {
     pub(super) fn new() -> Self {
         Self {
             hosts: [
-                Host::new("svchost.exe", svchost::hosted_services),
+                Host::new("svchost.exe", |host| {
+                    svchost::hosted_services(host.process().pid)
+                }),
                 Host::new("rundll32.exe", rundll32::hosted_module),
             ],
         }
     }
 
     /// Gives a host process, which `owner` names and is known as `identity`, the
-    /// identity of what it hosts. Any other identity is returned unchanged.
-    pub(super) fn disambiguate(&self, owner: &Owner, identity: AppIdentity) -> AppIdentity {
+    /// identity of what it hosts. Any other identity is returned unchanged. `owners` knows how
+    /// the process was started.
+    pub(super) fn disambiguate(
+        &self,
+        owners: &Owners,
+        owner: &Owner,
+        identity: AppIdentity,
+    ) -> AppIdentity {
         match self.hosts.iter().find(|host| host.names(&identity)) {
-            Some(host) => host.disambiguate(owner, identity),
+            Some(host) => host.disambiguate(owners, owner, identity),
             None => identity,
         }
     }
@@ -70,9 +79,9 @@ fn process_key(owner: &Owner) -> Option<ProcessKey> {
 struct Host {
     /// Image file name, as installed under the Windows directory.
     file: &'static str,
-    /// Names what the instance with this PID hosts, or `None` when that cannot
-    /// be read or the instance hosts nothing identifiable.
-    label: fn(u32) -> Option<String>,
+    /// Names what an instance hosts, or `None` when that cannot be read or the
+    /// instance hosts nothing identifiable.
+    label: fn(&Started<'_>) -> Option<String>,
     /// Labelled identities of the processes asked.
     cache: Cache<ProcessKey, AppIdentity>,
     /// How many times `label` ran, so tests can prove a query was skipped.
@@ -81,7 +90,7 @@ struct Host {
 }
 
 impl Host {
-    fn new(file: &'static str, label: fn(u32) -> Option<String>) -> Self {
+    fn new(file: &'static str, label: fn(&Started<'_>) -> Option<String>) -> Self {
         Self {
             file,
             label,
@@ -103,15 +112,15 @@ impl Host {
             || path_ends_with_ignore_ascii_case(&identity.path, self.file)
     }
 
-    fn disambiguate(&self, owner: &Owner, identity: AppIdentity) -> AppIdentity {
+    fn disambiguate(&self, owners: &Owners, owner: &Owner, identity: AppIdentity) -> AppIdentity {
         // Only a program's path can be checked against the Windows directory.
-        let (Some(pid), Some(_)) = (owner.pid(), identity.executable()) else {
+        let (Owner::Process(instance), Some(_)) = (owner, identity.executable()) else {
             return identity;
         };
         if let Some(cached) = self.cached(owner) {
             return cached;
         }
-        let labelled = self.labelled(pid, &identity);
+        let labelled = self.labelled(owners, instance, &identity);
         if let Some(process) = process_key(owner) {
             self.cache.insert(process, labelled.clone());
         }
@@ -122,14 +131,19 @@ impl Host {
         self.cache.get(&process_key(owner)?)
     }
 
-    fn labelled(&self, pid: u32, identity: &AppIdentity) -> AppIdentity {
+    fn labelled(
+        &self,
+        owners: &Owners,
+        instance: &ProcessInfo,
+        identity: &AppIdentity,
+    ) -> AppIdentity {
         // Only the copy installed under the Windows directory is asked what it
         // hosts. Asking every self-named binary would let any process make the
         // daemon walk the service database or read its command line.
         let label = if is_system_host_binary(&identity.path, self.file) {
             #[cfg(test)]
             self.queries.fetch_add(1, Ordering::Relaxed);
-            (self.label)(pid)
+            (self.label)(&Started::new(owners, instance.clone()))
         } else {
             None
         };
@@ -228,7 +242,7 @@ mod tests {
         // Five three-byte characters: 15 bytes, so a host-name suffix window
         // starting at byte 3 or 4 lands inside a character.
         let (owner, identity) = running(UNREADABLE, "€€€€€", "tool.exe", 1);
-        let result = HostedIdentities::new().disambiguate(&owner, identity.clone());
+        let result = HostedIdentities::new().disambiguate(&Owners::new(), &owner, identity.clone());
         assert_eq!(result, identity);
     }
 
@@ -237,7 +251,10 @@ mod tests {
         for host in &HostedIdentities::new().hosts {
             let path = format!(r"C:\Users\me\AppData\Local\Temp\{}", host.file);
             let (owner, identity) = running(51_500, &path, host.file, 1);
-            assert_eq!(host.disambiguate(&owner, identity.clone()), identity);
+            assert_eq!(
+                host.disambiguate(&Owners::new(), &owner, identity.clone()),
+                identity
+            );
             assert_eq!(
                 host.query_count(),
                 0,
@@ -255,7 +272,10 @@ mod tests {
         for host in &HostedIdentities::new().hosts {
             let owner = program(pid, "", host.file, 1);
             let named = AppIdentity::name_only(host.file);
-            assert_eq!(host.disambiguate(&owner, named.clone()), named);
+            assert_eq!(
+                host.disambiguate(&Owners::new(), &owner, named.clone()),
+                named
+            );
             assert_eq!(host.query_count(), 0);
         }
     }
@@ -267,13 +287,37 @@ mod tests {
         let path = system_path(rundll32.file);
         let (owner, identity) = running(UNREADABLE, &path, "RUNDLL32", 1);
         assert_eq!(
-            rundll32.disambiguate(&owner, identity),
+            rundll32.disambiguate(&Owners::new(), &owner, identity),
             AppIdentity::program(path, "rundll32.exe")
         );
         assert_eq!(
             rundll32.query_count(),
             1,
             "the system host is still asked once"
+        );
+    }
+
+    /// How a process was started is reported as it is, so one that has ended is named too.
+    #[test]
+    fn a_host_that_has_ended_is_named_by_the_command_line_it_was_started_with() {
+        let hosted = HostedIdentities::new();
+        let owners = Owners::new();
+        let path = system_path("rundll32.exe");
+        let start_ts = netmetrics_core::unix_now_ms();
+        let (owner, identity) = running(UNREADABLE, &path, "rundll32.exe", start_ts);
+        let Owner::Process(process) = &owner else {
+            panic!("a process");
+        };
+        let seen = crate::test_support::timestamp_of(start_ts);
+        owners.report_start(process.clone(), seen);
+        let launch = netmetrics::Launch {
+            parent: 0,
+            command_line: Some("rundll32.exe a.dll,Entry".to_owned()),
+        };
+        owners.report_launch(UNREADABLE, launch, seen.at);
+        assert_eq!(
+            hosted.disambiguate(&owners, &owner, identity).name,
+            "a.dll,Entry (rundll32.exe)"
         );
     }
 
@@ -284,14 +328,14 @@ mod tests {
         let must_ask = |(owner, identity): &(Owner, AppIdentity)| hosted.must_ask(owner, identity);
         let host = running(UNREADABLE, &path, "rundll32.exe", 1_000);
         assert!(must_ask(&host));
-        hosted.disambiguate(&host.0, host.1.clone());
+        hosted.disambiguate(&Owners::new(), &host.0, host.1.clone());
         assert!(!must_ask(&host), "the answer is remembered");
         let next = running(UNREADABLE, &path, "rundll32.exe", 1_001);
         assert!(must_ask(&next), "the next process with the PID is another");
 
         // Nothing would tell the next process with the PID from this one.
         let undated = running(UNREADABLE, &path, "rundll32.exe", 0);
-        hosted.disambiguate(&undated.0, undated.1.clone());
+        hosted.disambiguate(&Owners::new(), &undated.0, undated.1.clone());
         assert!(must_ask(&undated));
 
         let impostor = r"C:\Users\me\AppData\Local\Temp\rundll32.exe";

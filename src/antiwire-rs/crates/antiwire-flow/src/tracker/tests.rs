@@ -1328,6 +1328,81 @@ fn active_applications_group_live_flows_and_keep_closed_bytes() {
     assert_eq!(tracker.active_applications(), []);
 }
 
+/// Has bun run with `arguments`, and opens a connection of it for each of `ports`.
+fn bun_connects(
+    tracker: &FlowTracker<HistoryWriter>,
+    pid: u32,
+    arguments: &str,
+    ports: &[u16],
+) -> Owner {
+    let owners = tracker.processor.owners();
+    let bun = test_support::app_path("bun");
+    let process = test_support::process(pid, &bun, "bun.exe", netmetrics_core::unix_now_ms());
+    owners.report_start(process.clone(), Timestamp::now());
+    let launch = netmetrics::Launch {
+        parent: 0,
+        command_line: Some(format!("bun {arguments}")),
+    };
+    owners.report_launch(pid, launch, Instant::now());
+    let owner = Owner::from(process);
+    for port in ports {
+        let meta = FlowMeta {
+            owner: owner.clone(),
+            opened: Timestamp::now(),
+        };
+        tracker.handle_event(&FlowEvent::Opened(from_port(*port), meta));
+    }
+    owner
+}
+
+fn from_port(port: u16) -> FlowKey {
+    FlowKey {
+        local_port: port,
+        ..sample_key()
+    }
+}
+
+/// A connection's row names the script. An owner found to run another gives the row that one.
+#[test]
+fn the_row_of_a_connection_names_its_script() {
+    let (_dir, store) = test_support::fixture();
+    let tracker = system_tracker(&store);
+    let pid = test_support::NO_SUCH_PID;
+    let (test, other) = ("https://a.test/test.mjs", "https://a.test/other.mjs");
+    bun_connects(&tracker, pid, "", &[50_039]);
+    bun_connects(&tracker, pid - 4, test, &[50_040, 50_041]);
+    let owner = bun_connects(&tracker, pid - 8, other, &[50_042]);
+
+    let recorded = || {
+        tracker.save_unsaved();
+        let page = store
+            .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
+            .expect("query");
+        let mut paths: Vec<_> = page
+            .logs
+            .into_iter()
+            .map(|log| {
+                let script = log.script_run.map(|run| run.run.script.path.clone());
+                (log.src_port, script)
+            })
+            .collect();
+        paths.sort();
+        paths
+    };
+    let named = |path: &str| Some(path.to_owned());
+    assert_eq!(
+        recorded(),
+        [
+            (50_039, None),
+            (50_040, named(test)),
+            (50_041, named(test)),
+            (50_042, named(other))
+        ]
+    );
+    tracker.handle_event(&FlowEvent::OwnerChanged(from_port(50_041), owner));
+    assert_eq!(recorded()[2].1, named(other));
+}
+
 /// A connection that is no longer established is not one of its application's
 /// connections any more, but stays the application's until it closes: what it
 /// still receives is the application's, and its row is written once.
@@ -2823,6 +2898,7 @@ fn active_flow() -> ActiveFlow {
             opener: test_support::opening(0, None, Instant::now()).opener,
             app_id: 0,
             app: AppIdentity::unidentified(),
+            script_run: None,
         },
         bytes_sent: 100,
         bytes_received: 0,
@@ -2831,6 +2907,7 @@ fn active_flow() -> ActiveFlow {
         byte_saves: ByteSaves::default(),
         db_row_created: false,
         persisted_app_id: 0,
+        persisted_script_run: None,
         persisted_domain: RemoteName::default(),
         geo: None,
         name_lookup: NameLookup::default(),

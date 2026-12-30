@@ -1,6 +1,9 @@
 //! Turns the owner netmet names into an application: a path and a name.
 
+mod command_line;
+mod launch;
 mod path;
+mod script_runs;
 
 #[cfg(windows)]
 mod hosted;
@@ -8,7 +11,10 @@ mod hosted;
 #[cfg(windows)]
 mod windows;
 
+use std::sync::Arc;
+
 use antiwire_policy::AppIdentity;
+use antiwire_store::ScriptRun;
 use netmetrics::{Owner, Owners};
 #[cfg(test)]
 use parking_lot::Mutex;
@@ -30,6 +36,7 @@ pub(crate) struct ProcessIdentities {
     owners: Owners,
     #[cfg(windows)]
     hosted: hosted::HostedIdentities,
+    scripts: script_runs::ScriptRuns,
     /// Identities tests give PIDs, standing in for what a live host process says it
     /// hosts.
     #[cfg(test)]
@@ -42,6 +49,7 @@ impl ProcessIdentities {
             owners: Owners::new(),
             #[cfg(windows)]
             hosted: hosted::HostedIdentities::new(),
+            scripts: script_runs::ScriptRuns::new(),
             #[cfg(test)]
             labelled: Mutex::default(),
         }
@@ -95,8 +103,14 @@ impl ProcessIdentities {
         }
         let identity = reported_identity(owner);
         #[cfg(windows)]
-        let identity = self.hosted.disambiguate(owner, identity);
+        let identity = self.hosted.disambiguate(&self.owners, owner, identity);
         identity
+    }
+
+    /// The script `owner` runs, when it is a process of a runtime that runs one, and the
+    /// processes that led to it. Asks the system about a process seen for the first time.
+    pub(crate) fn script_run_of(&self, owner: &Owner) -> Option<Arc<ScriptRun>> {
+        self.scripts.run_of(self, owner)
     }
 
     /// Whether [`Self::identity_of`] would ask Windows what `owner` hosts, which can take
