@@ -10,6 +10,10 @@ description = "Antiwire daemon lifecycle orchestration"
 [lints]
 workspace = true
 
+[features]
+# See antiwire-flow.
+endpoint-security = ["antiwire-flow/endpoint-security"]
+
 [dependencies]
 antiwire-capture = { workspace = true }
 antiwire-dns = { workspace = true }

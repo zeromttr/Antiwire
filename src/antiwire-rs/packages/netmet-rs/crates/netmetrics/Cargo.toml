@@ -10,6 +10,11 @@ repository.workspace = true
 [features]
 # Settings and a counter that only this crate's integration tests use. No compatibility promise.
 test-support = []
+# Learns what started each program on macOS from Endpoint Security. macOS allows that only to a
+# program that runs as root, has Full Disk Access, and is signed with the entitlement
+# `com.apple.developer.endpoint-security.client`. Without them the collector reports the source
+# as unavailable and goes on without it.
+endpoint-security = ["netmetrics-macos/endpoint-security"]
 
 [dependencies]
 netmetrics-core.workspace = true

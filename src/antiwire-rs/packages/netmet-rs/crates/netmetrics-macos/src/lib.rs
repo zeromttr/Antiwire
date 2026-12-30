@@ -10,6 +10,9 @@ mod capture;
 
 mod flows;
 
+#[cfg(any(feature = "endpoint-security", test))]
+mod launch_trace;
+
 mod pktap;
 
 #[cfg(target_os = "macos")]

@@ -18,6 +18,10 @@ path = "src/lib.rs"
 name = "antiwire-daemon"
 path = "src/main.rs"
 
+[features]
+# What started each program, on macOS. Off, and so not in releases; see antiwire-flow.
+endpoint-security = ["antiwire-runtime/endpoint-security"]
+
 [dependencies]
 antiwire-ipc = { workspace = true }
 antiwire-runtime = { workspace = true }

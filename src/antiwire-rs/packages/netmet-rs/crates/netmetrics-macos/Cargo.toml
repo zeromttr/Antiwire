@@ -7,10 +7,16 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[features]
+# Learns what started each program from Endpoint Security, which macOS allows only a program
+# signed for it. See `src/launch_trace.rs`.
+endpoint-security = ["dep:endpoint-sec"]
+
 # The crate is empty on every other target, so it depends on nothing there.
 [target.'cfg(target_os = "macos")'.dependencies]
 netmetrics-core.workspace = true
 netmetrics-sys.workspace = true
+endpoint-sec = { version = "0.6.2", default-features = false, features = ["macos_11_0_0"], optional = true }
 libc = "0.2"
 
 # For the unit tests that make no macOS system call, which run on every host.

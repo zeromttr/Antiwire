@@ -11,6 +11,11 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Learns on macOS what started each program that ends at once. Not in releases: macOS allows it
+# only to a daemon signed for it with an Apple Developer ID. See netmetrics.
+endpoint-security = ["netmetrics/endpoint-security"]
+
 [dependencies]
 antiwire-capture = { workspace = true }
 antiwire-dns = { workspace = true }
