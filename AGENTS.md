@@ -41,6 +41,14 @@ See [elevated tests](src/antiwire-rs/AGENTS.md#elevated-tests). Say what you did
 **Keep the README's privacy section true.** It lists every connection Antiwire makes. Change it
 with any change to what the daemon or the updater fetches.
 
+**Ask before downloading anything.** Get the user's yes before anything is downloaded from the
+internet to their computer: a tool, an installer, an archive, a VM or container image, a
+toolchain, or a package the project does not already use. This holds whatever its size, and also
+for temporary folders, scripts and subagents. Say what it is, where it comes from, how big it is,
+where it goes and why it is needed, and ask whether the user would rather set up something else,
+such as WSL. Restoring the dependencies already in the lockfiles and reading a web page need no
+question.
+
 **Do not edit any `AGENTS.md` on your own.** This covers every `AGENTS.md` file anywhere in the
 repository, including one added later, and creating, moving or deleting one. Such a file changes
 only when the user explicitly asks for that change, and only after they confirm the exact edit
