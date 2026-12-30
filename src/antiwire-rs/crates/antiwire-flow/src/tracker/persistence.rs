@@ -217,6 +217,7 @@ impl<S: FlowStore> FlowTracker<S> {
             is_close: false,
             // Set, as the bytes are, by `set_to_unwritten`.
             updates: 1,
+            script_run: None,
         }
     }
 }

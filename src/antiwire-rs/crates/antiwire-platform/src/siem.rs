@@ -1833,6 +1833,7 @@ mod tests {
             id: 1,
             is_close: false,
             updates: 1,
+            script_run: None,
             timestamp: OffsetDateTime::now_utc(),
             app_id: 1,
             app_path: String::new(),

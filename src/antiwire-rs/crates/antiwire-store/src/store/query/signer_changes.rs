@@ -6,6 +6,7 @@ use antiwire_policy::{RuleDirection, RuleTargetKind, Verdict, same_app_path};
 use rusqlite::OptionalExtension;
 use time::OffsetDateTime;
 
+use super::application_signatures::get_optional_signature;
 use crate::error::Result;
 use crate::models::{
     AcceptedBy, AcceptedSignature, NewSignerChange, RecordedChange, RecordedSignature,
@@ -509,17 +510,3 @@ row_mapper!(map_change(row) -> SignerChange {
         .map(|_| get_stored(row, 14, SignerBlock::from_stored))
         .transpose()?),
 });
-
-fn get_optional_signature(
-    row: &rusqlite::Row<'_>,
-    status: usize,
-    signer_key: usize,
-) -> rusqlite::Result<Option<RecordedSignature>> {
-    if row.get_ref(status)? == rusqlite::types::ValueRef::Null {
-        return Ok(None);
-    }
-    Ok(Some(RecordedSignature {
-        status: get_stored(row, status, SignatureStatus::from_stored)?,
-        signer_key: row.get(signer_key)?,
-    }))
-}

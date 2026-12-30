@@ -4,6 +4,7 @@ use antiwire_policy::UNKNOWN_APP_NAME;
 use antiwire_tuning::{DEFAULT_LOG_PAGE_SIZE, MAX_LOG_PAGE_SIZE};
 use rusqlite::{params_from_iter, types::Value};
 
+use super::super::script_runs::attach_script_runs;
 use super::filter::{blocked_clause, build_log_where_clause};
 use crate::error::Result;
 use crate::models::{ConnectionLog, ConnectionLogPage, ConnectionLogQuery, from_unix_nanos};
@@ -28,7 +29,7 @@ impl Store {
              )
              SELECT id, timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port,
                     dst_domain, bytes_sent, bytes_received, action_taken, last_seen, country_code, isp,
-                    blocklist_names, closed_at, app_path, dst_domain_inferred
+                    blocklist_names, closed_at, app_path, dst_domain_inferred, script_run_id
              FROM connection_logs
              WHERE id IN (SELECT id FROM page)
              ORDER BY {order_clause}"
@@ -41,9 +42,12 @@ impl Store {
                 })?;
             let mut statement = tx.prepare_cached(&page_sql)?;
             params.extend([Value::from(limit), Value::from(offset)]);
-            let logs = statement
-                .query_map(params_from_iter(&params), map_connection_log)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let (mut logs, runs) = statement
+                .query_map(params_from_iter(&params), |row| {
+                    Ok((map_connection_log(row)?, row.get::<_, Option<i64>>(19)?))
+                })?
+                .collect::<rusqlite::Result<(Vec<_>, Vec<_>)>>()?;
+            attach_script_runs(tx, &mut logs, &runs)?;
             Ok((counts, logs))
         })?;
 
@@ -188,6 +192,8 @@ fn remote_name(
 
 row_mapper!(map_connection_log(row) -> ConnectionLog {
     is_active: (false),
+    // The page's rows are given theirs together ([`attach_script_runs`]).
+    script_run: (None),
     id: 0,
     timestamp: (get_unix_nanos(row, 1)?),
     app_id: 2, protocol: 3, src_ip: 4, src_port: 5, dst_ip: 6, dst_port: 7,

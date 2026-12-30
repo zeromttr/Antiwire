@@ -143,6 +143,7 @@ mod tests {
                     format!("{index}.{}.example", "long".repeat(50)),
                     now,
                     String::new(),
+                    None,
                 )
             })
             .collect();

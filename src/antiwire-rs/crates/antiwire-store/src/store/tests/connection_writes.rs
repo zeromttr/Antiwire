@@ -232,6 +232,7 @@ fn dns_block_log_appends_each_block_as_its_own_row() {
             "ads.example".to_owned(),
             now,
             "hagezi_light".to_owned(),
+            None,
         )])
         .expect("insert dns block");
 
@@ -254,6 +255,7 @@ fn dns_block_log_appends_each_block_as_its_own_row() {
             "ads.example".to_owned(),
             later,
             "hagezi_light\nhagezi_tif".to_owned(),
+            None,
         )])
         .expect("second block is a new row");
     let page = store
@@ -269,6 +271,7 @@ fn dns_block_log_appends_each_block_as_its_own_row() {
             "ads.example".to_owned(),
             later + time::Duration::seconds(30),
             String::new(),
+            None,
         )])
         .expect("third block is a new row");
     let page = store

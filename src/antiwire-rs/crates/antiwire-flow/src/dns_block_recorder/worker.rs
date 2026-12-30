@@ -138,6 +138,7 @@ impl DnsBlockWorker {
             item.domain.clone(),
             from_unix_ms(item.blocked_at.unix_ms).unwrap_or_else(OffsetDateTime::now_utc),
             antiwire_store::encode_blocklist_names(&item.blocklist_names),
+            None,
         );
         // A later lookup inside the dedup window keeps its row, SIEM event and
         // sighting: that window only throttles the user notification.

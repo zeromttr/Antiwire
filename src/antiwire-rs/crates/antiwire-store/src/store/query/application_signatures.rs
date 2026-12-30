@@ -106,3 +106,15 @@ fn get_signature(
         signer_key: row.get(signer_key)?,
     })
 }
+
+/// [`get_signature`] of columns that are NULL when there is none.
+pub(super) fn get_optional_signature(
+    row: &rusqlite::Row<'_>,
+    status: usize,
+    signer_key: usize,
+) -> rusqlite::Result<Option<RecordedSignature>> {
+    if row.get_ref(status)? == rusqlite::types::ValueRef::Null {
+        return Ok(None);
+    }
+    get_signature(row, status, signer_key).map(Some)
+}
