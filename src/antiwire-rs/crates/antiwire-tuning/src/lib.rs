@@ -331,7 +331,7 @@ pub const PROGRAM_REPORT_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// How long the operating system may take to check one signature. It reads the whole file: a
 /// game of 900 MB took 15 s here, and a slow disk is several times slower.
 pub const SIGNATURE_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
-/// Programs whose signature is remembered rather than checked again.
+/// Programs and scripts whose signature is remembered rather than checked again.
 pub const CHECKED_PROGRAMS_CACHE_CAP: u64 = 1024;
 /// How long it is remembered. The file is watched, so this is for what changes without it: a
 /// certificate that has since expired or been refused.

@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 
 use super::judge::{Judgement, judge};
 use super::{SignerChangeService, finding_of};
-use crate::recorded_signature::{Conclusion, finding_on_record, signer_of};
+use crate::recorded_signature::{Conclusion, finding_on_record, signer_name};
 use crate::rule_service::{ProgramAllows, ProgramBlockState, RuleServiceError};
 
 /// A change, with what it takes to decide on it.
@@ -107,11 +107,10 @@ impl SignerChangeService {
                 } else {
                     ProgramAllows::default()
                 };
-                let name = |signature| signer_of(signature).map(|signer| signer.to_string());
                 Ok(SignerChangeReview {
                     app_name,
-                    previous_signer: change.previous.as_ref().and_then(name),
-                    found_signer: change.found.as_ref().and_then(name),
+                    previous_signer: change.previous.as_ref().and_then(signer_name),
+                    found_signer: change.found.as_ref().and_then(signer_name),
                     previous_accepted: accepted
                         .filter(|accepted| accepted.revision == change.baseline_revision)
                         .map(|accepted| (accepted.accepted_at, accepted.accepted_by)),

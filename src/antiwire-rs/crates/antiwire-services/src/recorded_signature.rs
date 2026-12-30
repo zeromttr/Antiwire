@@ -58,6 +58,12 @@ pub(crate) fn signer_of(signature: &RecordedSignature) -> Option<Signer> {
     signature.signer_key.as_deref().and_then(Signer::from_key)
 }
 
+/// The name of the signer of `signature`, when it has one that this version can read.
+#[must_use]
+pub fn signer_name(signature: &RecordedSignature) -> Option<String> {
+    signer_of(signature).map(|signer| signer.to_string())
+}
+
 /// The finding that `signature` was recorded for. Where the program had several signers, only
 /// the one on record is known.
 pub(crate) fn finding_on_record(signature: &RecordedSignature) -> Finding {

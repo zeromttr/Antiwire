@@ -15,7 +15,7 @@ use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_services::{
     ApplicationHistoryService, DomainServices, DomainServicesParts, LookupClients, ProgramChecks,
-    ProgramUseService, RuleService, ServiceContext, SignerChangeService,
+    ProgramUseService, RuleService, ScriptSignatureService, ServiceContext, SignerChangeService,
 };
 use antiwire_store::{DaemonSetting, SettingsFeed, Store};
 use antiwire_tuning::{DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, UPDATE_CHECK_INTERVAL_HOURS};
@@ -104,14 +104,23 @@ impl ProgramServices {
             alerts.clone(),
             Arc::clone(&checks),
         ));
-        let history = Arc::new(ApplicationHistoryService::new(Arc::clone(store), checks));
+        let history = Arc::new(ApplicationHistoryService::new(
+            Arc::clone(store),
+            Arc::clone(&checks),
+        ));
         let uses = Arc::new(ProgramUseService::new(
             Arc::clone(&rules),
             Arc::clone(&history),
             Arc::clone(&changes),
             alerts.clone(),
         ));
-        let watch = ProgramWatch::spawn(&uses, Arc::clone(&rules), Arc::clone(&changes), shutdown);
+        let watch = ProgramWatch::spawn(
+            &uses,
+            Arc::clone(&rules),
+            Arc::clone(&changes),
+            ScriptSignatureService::new(Arc::clone(store), checks),
+            shutdown,
+        );
         Self {
             rules,
             history,

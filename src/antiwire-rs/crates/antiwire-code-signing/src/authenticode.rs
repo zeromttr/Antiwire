@@ -818,6 +818,21 @@ mod tests {
         assert!(!signers.in_file());
     }
 
+    #[test]
+    fn a_script_is_signed_as_a_program_is() {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let signed = Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\Examples\profile.ps1");
+        let Finding::Verified(signers) = check_file(&signed) else {
+            panic!("{} is {}", signed.display(), check_file(&signed));
+        };
+        assert_eq!(signers.to_string(), "Microsoft Corporation");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unsigned = dir.path().join("test.ps1");
+        std::fs::write(&unsigned, "Write-Output 1").expect("write");
+        assert_eq!(check_file(&unsigned), Finding::Unsigned);
+    }
+
     /// The catalog lists what is in the file, so a copy elsewhere is as good, and one that was
     /// changed is not in it.
     #[test]

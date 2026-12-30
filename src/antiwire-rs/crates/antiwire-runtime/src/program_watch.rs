@@ -1,30 +1,35 @@
-//! Takes the programs that the flow layer sees use the network to the services.
+//! Takes the programs and scripts that the flow layer sees use the network to the services.
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use antiwire_flow::ProgramObserver;
-use antiwire_services::{ProgramUseService, RuleService, SignerChangeService};
+use antiwire_services::{
+    ProgramUseService, RuleService, ScriptSignatureService, SignerChangeService,
+};
+use antiwire_store::ScriptRun;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::worker::Worker;
 
-/// Programs waiting for each of the threads. One that does not fit is reported again at its next
-/// connection.
+/// Programs or scripts waiting for each of the threads. One that does not fit is reported again at
+/// its next connection.
 const QUEUE_CAPACITY: usize = 256;
 
-/// Has each program recorded on a thread of its own, one at a time: that can read the whole file,
-/// and traffic may not wait for it.
+/// Has each program and script recorded on a thread of its own, one at a time: that can read whole
+/// files, and traffic may not wait for it.
 ///
-/// At shutdown the programs still queued are dropped. They are reported again after the next
-/// start, and rules that were to follow an update do so at the next one.
+/// At shutdown those still queued are dropped. They are reported again after the next start, and
+/// rules that were to follow an update do so at the next one.
 pub(crate) struct ProgramWatch {
     /// For the programs that an application was updated to. Its rules follow, which must not wait
     /// until every other program was read.
     updates: Worker<Program>,
     others: Worker<Program>,
+    /// Nothing waits for who signed a script, and nothing is to wait behind one.
+    scripts: Worker<Arc<ScriptRun>>,
 }
 
 /// A program that used the network.
@@ -42,47 +47,73 @@ impl ProgramWatch {
         uses: &Arc<ProgramUseService>,
         rules: Arc<RuleService>,
         changes: Arc<SignerChangeService>,
+        scripts: ScriptSignatureService,
         shutdown: &CancellationToken,
     ) -> Self {
+        let record = |uses: &Arc<ProgramUseService>| {
+            let uses = Arc::clone(uses);
+            move |program: Program| {
+                let updated_from = program.updated_from.as_deref();
+                uses.record(program.app_id, &program.path, updated_from, program.seen_at);
+            }
+        };
         Self {
-            // A rule needs its signer on record to follow its program.
-            updates: Self::worker("antiwire-app-updates", uses, shutdown, move |shutdown| {
-                if let Err(error) = rules.record_missing_signers(|| shutdown.is_cancelled()) {
-                    warn!(%error, "could not record who signed the programs of the allow rules");
-                }
-            }),
-            others: Self::worker("antiwire-apps", uses, shutdown, move |_| {
+            updates: Self::worker(
+                "antiwire-app-updates",
+                shutdown,
+                record(uses),
+                move |shutdown| {
+                    // A rule needs its signer on record to follow its program.
+                    if let Err(error) = rules.record_missing_signers(|| shutdown.is_cancelled()) {
+                        warn!(%error, "could not record who signed the programs of the allow rules");
+                    }
+                },
+            ),
+            others: Self::worker("antiwire-apps", shutdown, record(uses), move |_| {
                 if let Err(error) = changes.tell_missed() {
                     warn!(%error, "could not tell of the changes of signer found earlier");
                 }
             }),
+            scripts: Self::worker(
+                "antiwire-scripts",
+                shutdown,
+                move |run: Arc<ScriptRun>| {
+                    if let Err(error) = scripts.record(&run) {
+                        warn!(%error, "could not record who signed a script");
+                    }
+                },
+                |_| {},
+            ),
         }
     }
 
-    fn worker(
+    /// A thread that does `first`, and then has each item it is given `record`ed.
+    fn worker<T: Send + 'static>(
         name: &'static str,
-        uses: &Arc<ProgramUseService>,
         shutdown: &CancellationToken,
+        record: impl Fn(T) + Send + 'static,
         first: impl FnOnce(&CancellationToken) + Send + 'static,
-    ) -> Worker<Program> {
-        let uses = Arc::clone(uses);
+    ) -> Worker<T> {
         let shutdown = shutdown.clone();
-        Worker::spawn(name, QUEUE_CAPACITY, move |programs: Receiver<Program>| {
+        Worker::spawn(name, QUEUE_CAPACITY, move |items: Receiver<T>| {
             first(&shutdown);
-            for program in programs {
+            for item in items {
                 if shutdown.is_cancelled() {
                     break;
                 }
-                let updated_from = program.updated_from.as_deref();
-                uses.record(program.app_id, &program.path, updated_from, program.seen_at);
+                record(item);
             }
         })
     }
 
-    /// Takes no more programs, and waits for those being recorded. Call after cancelling the
-    /// token given to [`Self::spawn`].
+    /// Takes nothing more, and waits for what is being recorded. Call after cancelling the token
+    /// given to [`Self::spawn`].
     pub(crate) async fn shutdown(&self) {
-        tokio::join!(self.updates.shutdown(), self.others.shutdown());
+        tokio::join!(
+            self.updates.shutdown(),
+            self.others.shutdown(),
+            self.scripts.shutdown()
+        );
     }
 }
 
@@ -108,6 +139,10 @@ impl ProgramObserver for ProgramWatch {
         }
         is_taken
     }
+
+    fn script_seen(&self, run: &Arc<ScriptRun>) -> bool {
+        self.scripts.submit(Arc::clone(run))
+    }
 }
 
 #[cfg(test)]
@@ -117,10 +152,73 @@ mod tests {
     use antiwire_events::{AlertPublisher, NotificationHub};
     use antiwire_policy::{AppIdentity, RuleDirection, RuleEngine, TargetType, Verdict};
     use antiwire_services::{ApplicationHistoryService, NewRule, ProgramChecks};
-    use antiwire_store::Store;
+    use antiwire_store::{
+        ConnectionLogQuery, NewConnectionLog, Script, ScriptKind, ScriptSignatures, Store,
+    };
     use parking_lot::RwLock;
 
     use super::*;
+
+    /// What a [`ProgramWatch`] reports to.
+    struct Services {
+        store: Arc<Store>,
+        checks: Arc<ProgramChecks>,
+        rules: Arc<RuleService>,
+        history: Arc<ApplicationHistoryService>,
+        changes: Arc<SignerChangeService>,
+        uses: Arc<ProgramUseService>,
+    }
+
+    impl Services {
+        fn new(store: &Arc<Store>) -> Self {
+            let checks = Arc::new(ProgramChecks::new(CancellationToken::new()));
+            let history = Arc::new(ApplicationHistoryService::new(
+                Arc::clone(store),
+                Arc::clone(&checks),
+            ));
+            let alerts = AlertPublisher::unsaved(NotificationHub::new(), None);
+            let enforce =
+                EnforcementClient::with_filter(FakeFirewall::default()).expect("firewall worker");
+            enforce.start().expect("start");
+            let rules = Arc::new(RuleService::new(
+                Arc::clone(store),
+                Arc::new(RwLock::new(RuleEngine::new())),
+                enforce,
+                alerts.clone(),
+                Arc::clone(&checks),
+            ));
+            let changes = Arc::new(SignerChangeService::new(
+                Arc::clone(store),
+                Arc::clone(&rules),
+                alerts.clone(),
+                Arc::clone(&checks),
+            ));
+            let uses = Arc::new(ProgramUseService::new(
+                Arc::clone(&rules),
+                Arc::clone(&history),
+                Arc::clone(&changes),
+                alerts,
+            ));
+            Self {
+                store: Arc::clone(store),
+                checks,
+                rules,
+                history,
+                changes,
+                uses,
+            }
+        }
+
+        fn watch(&self, shutdown: &CancellationToken) -> ProgramWatch {
+            ProgramWatch::spawn(
+                &self.uses,
+                Arc::clone(&self.rules),
+                Arc::clone(&self.changes),
+                ScriptSignatureService::new(Arc::clone(&self.store), Arc::clone(&self.checks)),
+                shutdown,
+            )
+        }
+    }
 
     /// The test's own executable stands in for a program.
     #[tokio::test]
@@ -134,43 +232,14 @@ mod tests {
             .record_application_sighting(&AppIdentity::program(path, "program"), long_ago)
             .expect("application")
             .app_id;
-        let checks = Arc::new(ProgramChecks::new(CancellationToken::new()));
-        let history = Arc::new(ApplicationHistoryService::new(
-            Arc::clone(&store),
-            Arc::clone(&checks),
-        ));
-        let alerts = AlertPublisher::unsaved(NotificationHub::new(), None);
-        let enforce =
-            EnforcementClient::with_filter(FakeFirewall::default()).expect("firewall worker");
-        enforce.start().expect("start");
-        let rules = Arc::new(RuleService::new(
-            Arc::clone(&store),
-            Arc::new(RwLock::new(RuleEngine::new())),
-            enforce,
-            alerts.clone(),
-            Arc::clone(&checks),
-        ));
-        let changes = Arc::new(SignerChangeService::new(
-            Arc::clone(&store),
-            Arc::clone(&rules),
-            alerts.clone(),
-            checks,
-        ));
-        let uses = Arc::new(ProgramUseService::new(
-            Arc::clone(&rules),
-            Arc::clone(&history),
-            Arc::clone(&changes),
-            alerts,
-        ));
+        let services = Services::new(&store);
+        let Services { rules, history, .. } = &services;
         let last_seen = || {
             let history = history.of(app_id).expect("read").expect("application");
             history.locations[0].last_seen
         };
-        let watch = |shutdown: &CancellationToken| {
-            ProgramWatch::spawn(&uses, Arc::clone(&rules), Arc::clone(&changes), shutdown)
-        };
 
-        let running = watch(&CancellationToken::new());
+        let running = services.watch(&CancellationToken::new());
         assert!(running.program_seen(app_id, path, None));
         running.shutdown().await;
         assert!(last_seen() > long_ago);
@@ -195,16 +264,60 @@ mod tests {
         let before = last_seen();
         let stopping = CancellationToken::new();
         stopping.cancel();
-        let stopped = watch(&stopping);
+        let stopped = services.watch(&stopping);
         stopped.program_seen(app_id, path, None);
         stopped.program_seen(app_id, v2, Some(v1));
         stopped.shutdown().await;
         assert_eq!(last_seen(), before, "nothing is begun while stopping");
         assert_eq!(target(), v1);
 
-        let running = watch(&CancellationToken::new());
+        let running = services.watch(&CancellationToken::new());
         running.program_seen(app_id, v2, Some(v1));
         running.shutdown().await;
         assert_eq!(target(), v2);
+    }
+
+    /// The test's own executable stands in for the program that runs the script.
+    #[tokio::test]
+    async fn who_signed_what_ran_a_script_is_recorded_until_shutdown() {
+        let dir = antiwire_store::test_support::tempdir().expect("tempdir");
+        let store = Arc::new(Store::open(dir.path().join("scripts.libsql")).expect("store"));
+        let services = Services::new(&store);
+        let program = std::env::current_exe().expect("this program");
+        let run = Arc::new(ScriptRun {
+            program: program.to_str().expect("a readable path").to_owned(),
+            script: Script {
+                runtime: "bun".to_owned(),
+                kind: ScriptKind::Task,
+                name: "dev".to_owned(),
+                path: String::new(),
+            },
+            parents: Vec::new(),
+        });
+        let now = OffsetDateTime::now_utc();
+        let none = String::new;
+        let log =
+            NewConnectionLog::blocked_query(1, 1, none(), none(), now, none(), Some(run.clone()));
+        store.insert_connection_logs(&[log]).expect("a connection");
+        let signatures = || {
+            let page = store.query_connection_logs(&ConnectionLogQuery::default());
+            let recorded = page.expect("read").logs.remove(0).script_run;
+            recorded.expect("its script").signatures.clone()
+        };
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+        let stopped = services.watch(&stopping);
+        stopped.script_seen(&run);
+        stopped.shutdown().await;
+        assert_eq!(signatures(), ScriptSignatures::default());
+
+        let running = services.watch(&CancellationToken::new());
+        assert!(running.script_seen(&run));
+        running.shutdown().await;
+        assert_eq!(
+            signatures().program.is_some(),
+            antiwire_services::SIGNATURES_SUPPORTED
+        );
+        assert!(!running.script_seen(&run));
     }
 }
