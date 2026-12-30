@@ -286,6 +286,7 @@ export function createFixtures(now: number) {
     notifyNewApp: true,
     notifyThreatDetected: true,
     notifySignerChange: true,
+    blockSignerChange: true,
     persistRulesOffline: true,
     privateRelayCompatibility: false,
     windivertEnabled: false,

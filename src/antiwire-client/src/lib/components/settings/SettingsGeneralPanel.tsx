@@ -15,6 +15,8 @@ import { SettingsToggleRow as ToggleRow } from '#lib/components/settings/form/Se
 import { TextSizePicker } from '#lib/components/settings/form/TextSizePicker.tsx';
 import { ThemePicker } from '#lib/components/settings/form/ThemePicker.tsx';
 import { m } from '#lib/i18n/messages.ts';
+import { useReactive } from '#lib/state/reactive.ts';
+import { firewallRules } from '#lib/stores/firewall-rules.ts';
 import { retentionDaysInvalid } from './form/settings-form.ts';
 import type { SettingsWorkspace } from './settings-workspace.ts';
 import styles from './SettingsGeneralPanel.module.css';
@@ -24,6 +26,8 @@ interface Props {
 }
 
 export function SettingsGeneralPanel({ set }: Props) {
+  // A program can only be blocked where the firewall can tell programs apart.
+  const { applicationRulesSupported } = useReactive(firewallRules);
   if (set.section === 'General') {
     return (
       <div className={styles.appearance}>
@@ -117,6 +121,20 @@ export function SettingsGeneralPanel({ set }: Props) {
               onCheckedChange={(v) => set.patch('persistRulesOffline', v)}
             />
           </SettingsGroup>
+          {applicationRulesSupported && (
+            <SettingsGroup
+              title={m.signer_review_title()}
+              description={m.settings_group_signers_desc()}
+            >
+              <ToggleRow
+                label={m.settings_block_signer_label()}
+                description={m.settings_block_signer_desc()}
+                warning={m.settings_block_signer_warning()}
+                checked={settings.blockSignerChange}
+                onCheckedChange={(v) => set.patch('blockSignerChange', v)}
+              />
+            </SettingsGroup>
+          )}
           <SettingsGroup
             title={m.settings_group_history_title()}
             description={m.settings_group_history_desc()}

@@ -135,6 +135,7 @@ export function normalizeSettings(data: SettingsDto & Record<string, unknown>): 
     notifyNewApp: bool(data, 'notifyNewApp', 'notify_new_app'),
     notifyThreatDetected: bool(data, 'notifyThreatDetected', 'notify_threat_detected'),
     notifySignerChange: onByDefault(data, 'notifySignerChange', 'notify_signer_change'),
+    blockSignerChange: bool(data, 'blockSignerChange', 'block_signer_change'),
     persistRulesOffline: bool(data, 'persistRulesOffline', 'persist_rules_offline'),
     privateRelayCompatibility: bool(
       data,
