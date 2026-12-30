@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_flow::AppRuleRetargeter;
-use antiwire_services::RuleService;
+use antiwire_services::{RuleService, SignerChangeService};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -29,27 +29,35 @@ const RETARGET_QUEUE_CAPACITY: usize = 256;
 /// the firewall is being reverted, and the next move of the same application
 /// catches its rules again.
 pub(crate) struct RuleRetargeter {
-    worker: Worker<(String, String)>,
+    worker: Worker<Move>,
+}
+
+/// An application that runs from another path than before.
+struct Move {
+    app_id: i32,
+    previous_path: String,
+    new_path: String,
 }
 
 impl RuleRetargeter {
     pub(crate) fn spawn(
         service: Arc<RuleService>,
+        changes: Arc<SignerChangeService>,
         alerts: AlertPublisher,
         shutdown: CancellationToken,
     ) -> Self {
         let worker = Worker::spawn(
             "antiwire-retarget",
             RETARGET_QUEUE_CAPACITY,
-            move |moves: Receiver<(String, String)>| {
+            move |moves: Receiver<Move>| {
                 if let Err(error) = service.record_missing_signers(|| shutdown.is_cancelled()) {
                     warn!(%error, "could not record who signed the programs of the allow rules");
                 }
-                for (previous_path, new_path) in moves {
+                for moved in moves {
                     if shutdown.is_cancelled() {
                         break;
                     }
-                    retarget_after_move(&service, &alerts, &previous_path, &new_path);
+                    retarget_after_move(&service, &changes, &alerts, &moved);
                 }
             },
         );
@@ -64,11 +72,12 @@ impl RuleRetargeter {
 }
 
 impl AppRuleRetargeter for RuleRetargeter {
-    fn retarget_app_rules(&self, previous_path: &str, new_path: &str) {
-        if !self
-            .worker
-            .submit((previous_path.to_owned(), new_path.to_owned()))
-        {
+    fn retarget_app_rules(&self, app_id: i32, previous_path: &str, new_path: &str) {
+        if !self.worker.submit(Move {
+            app_id,
+            previous_path: previous_path.to_owned(),
+            new_path: new_path.to_owned(),
+        }) {
             warn!(
                 previous_path,
                 new_path, "rule retarget worker unavailable; this version move was not applied"
@@ -81,10 +90,15 @@ impl AppRuleRetargeter for RuleRetargeter {
 /// behind and why.
 fn retarget_after_move(
     service: &RuleService,
+    changes: &SignerChangeService,
     alerts: &AlertPublisher,
-    previous_path: &str,
-    new_path: &str,
+    moved: &Move,
 ) {
+    let Move {
+        app_id,
+        previous_path,
+        new_path,
+    } = moved;
     let outcome = match service.retarget_app_rules(previous_path, new_path) {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -109,6 +123,16 @@ fn retarget_after_move(
             count = outcome.held_allows.len(),
             previous_path, new_path, "allow rules not moved: the new executable {reason}"
         );
+        // The alert about another signer says what became of the allow rules as well.
+        let is_told = outcome.found.as_ref().is_some_and(|found| {
+            changes.is_change(*app_id, found).unwrap_or_else(|error| {
+                warn!(%error, "could not read who is expected to sign an application");
+                false
+            })
+        });
+        if is_told {
+            return;
+        }
         alerts.publish(Alert::new(
             AlertKind::ApplicationRulesNotMoved,
             Severity::Warning,

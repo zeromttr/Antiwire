@@ -2,8 +2,9 @@ import { app } from 'electron';
 import path from 'node:path';
 import { DEFAULT_TEXT_SCALE } from '#shared/appearance';
 import { normalizeLocale } from '#shared/locales';
+import { setNotificationSettings } from '../alert-notifications';
 import { ClientSettingsStore, clientSettingsPatchSchema } from '../client-settings-store';
-import { daemon, setDesktopNotificationsEnabled } from '../daemon/connection';
+import { daemon } from '../daemon/connection';
 import { rejected } from '../daemon/errors';
 import { settingsSchema, settingsToDto, settingsToRequest } from '../dto/settings';
 import { listSystemFonts } from '../system-fonts';
@@ -51,7 +52,7 @@ export async function applySavedClientSettings(): Promise<void> {
 export const settingsCommands = {
   get_settings: noArgs(async () => {
     const settings = settingsToDto(await daemon.unary('GetSettings', {}));
-    setDesktopNotificationsEnabled(settings.notifyEveryConnection);
+    setNotificationSettings(settings);
     return settings;
   }),
 
@@ -61,7 +62,7 @@ export const settingsCommands = {
    */
   update_settings: command({ settings: settingsSchema }, async ({ settings }) => {
     const response = await daemon.unary('UpdateSettings', settingsToRequest(settings), 'slow');
-    if (response.success) setDesktopNotificationsEnabled(settings.notifyEveryConnection);
+    if (response.success) setNotificationSettings(settings);
     // `notApplied`: saved settings the daemon could not put into effect, each with the reason.
     return { success: response.success, notApplied: response.notApplied };
   }),

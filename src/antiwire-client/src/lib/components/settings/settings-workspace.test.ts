@@ -71,6 +71,7 @@ function dto(overrides: Partial<SettingsDto> = {}): SettingsDto {
     notifyNewConnection: false,
     notifyNewApp: true,
     notifyThreatDetected: true,
+    notifySignerChange: true,
     persistRulesOffline: false,
     privateRelayCompatibility: false,
     windivertEnabled: false,

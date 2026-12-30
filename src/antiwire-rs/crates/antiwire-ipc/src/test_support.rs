@@ -14,7 +14,7 @@ use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_services::{
     ApplicationHistoryService, DomainServices, DomainServicesParts, LookupClients, RuleService,
-    ServiceContext,
+    ServiceContext, SignerChangeService,
 };
 use antiwire_store::{SettingsFeed, Store};
 use antiwire_update::launcher::DetachedLauncher;
@@ -111,7 +111,13 @@ impl TestParts {
                 data_paths,
                 shutdown: CancellationToken::new(),
             },
-            rules,
+            rules: Arc::clone(&rules),
+            signer_changes: Arc::new(SignerChangeService::new(
+                Arc::clone(&store),
+                rules,
+                alerts.clone(),
+                CancellationToken::new(),
+            )),
             application_history: Arc::new(ApplicationHistoryService::new(
                 Arc::clone(&store),
                 CancellationToken::new(),

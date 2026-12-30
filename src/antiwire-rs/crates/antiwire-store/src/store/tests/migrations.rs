@@ -454,3 +454,34 @@ fn a_program_once_found_to_have_no_signer_is_looked_at_again() {
         ]
     );
 }
+
+/// Whoever turned desktop notifications off was told that events then stay on the Alerts page.
+#[test]
+fn a_new_kind_of_notification_keeps_to_what_the_user_chose() {
+    for (used, wanted, expected) in [(true, 0, false), (true, 1, true), (false, 0, true)] {
+        let (_file, store) = store_at_schema(15);
+        store
+            .db
+            .execute(
+                "UPDATE daemon_settings SET notify_every_connection = ?1",
+                [wanted],
+            )
+            .expect("choice");
+        if used {
+            store
+                .db
+                .execute(
+                    "INSERT INTO applications (app_path, first_seen, kind)
+                     VALUES ('app.exe', ?1, 'program')",
+                    [format_timestamp(OffsetDateTime::UNIX_EPOCH)],
+                )
+                .expect("an application");
+        }
+        store.migrate().expect("migrate");
+        assert_eq!(
+            store.get_settings().expect("settings").notify_signer_change,
+            expected,
+            "used: {used}, wanted: {wanted}"
+        );
+    }
+}

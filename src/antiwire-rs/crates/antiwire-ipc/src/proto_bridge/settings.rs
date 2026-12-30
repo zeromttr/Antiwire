@@ -113,6 +113,7 @@ pub(crate) fn settings_to_proto(
         update_check_interval_hours: settings.update_check_interval_hours,
         windivert_enabled: settings.windivert_enabled,
         windivert_supported: antiwire_dns::windivert_supported(),
+        notify_signer_change: settings.notify_signer_change,
         ..SettingsResponse::default()
     };
     copy_shared_settings!(settings => response, counts through i32_to_u32);
@@ -203,6 +204,9 @@ pub(crate) fn settings_merge_request(
     // Likewise for the hours between update checks.
     if request.update_check_interval_hours != 0 {
         settings.update_check_interval_hours = request.update_check_interval_hours;
+    }
+    if let Some(notify) = request.notify_signer_change {
+        settings.notify_signer_change = notify;
     }
     copy_shared_settings!(request => settings, counts through u32_to_i32);
     settings

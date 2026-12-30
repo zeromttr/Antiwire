@@ -9,9 +9,10 @@ use std::fmt;
 use std::path::Path;
 
 use antiwire_code_signing::{Comparison, Finding, Signer, UnknownReason, Verification};
-use antiwire_policy::{RuleTargetKind, Verdict};
+use antiwire_policy::{RuleTargetKind, TargetType, Verdict, app_rule_identity, same_app_path};
 use antiwire_store::{FirewallRule, RuleSigner};
 
+use super::classify::normalize_target;
 use super::error::Result;
 use super::service::RuleService;
 
@@ -46,6 +47,17 @@ impl fmt::Display for HeldAllow {
             Self::NotVerified(finding) => write!(f, "is {finding}"),
         }
     }
+}
+
+/// How many allow rules of an application matter to one of its programs.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ProgramAllows {
+    /// Those on its own path, which are for whatever program is there.
+    pub(crate) here: usize,
+    /// Those on the path of another version that may not be given to this program.
+    pub(crate) held: usize,
+    /// Those that were given to somebody else than the program's signer, wherever they are.
+    pub(crate) of_others: usize,
 }
 
 /// Whether `rule` is one that a signer is recorded with: an allow on an application. Any other
@@ -103,6 +115,24 @@ impl RuleService {
             self.store.record_rule_signer(rule, &signer)?;
         }
         Ok(signer)
+    }
+
+    /// The allow rules that matter to the program at `path`, which `finding` is about.
+    pub(crate) fn allows_for(&self, path: &str, finding: &Finding) -> Result<ProgramAllows> {
+        let path = normalize_target(TargetType::App, path)?;
+        let _gate = self.hold_gate();
+        let mut allows = ProgramAllows::default();
+        for rule in self.family_rules(&app_rule_identity(&path))? {
+            if !may_have_signer(&rule) {
+                continue;
+            }
+            let is_here = same_app_path(&rule.target_value, &path);
+            let is_held = reason_to_hold(&rule, finding).is_some();
+            allows.here += usize::from(is_here);
+            allows.held += usize::from(is_held && !is_here);
+            allows.of_others += usize::from(is_held);
+        }
+        Ok(allows)
     }
 
     /// What `check` found about the program at `path`, unless the program has been replaced

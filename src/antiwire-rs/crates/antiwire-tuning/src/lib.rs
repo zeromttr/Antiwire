@@ -318,9 +318,9 @@ pub const SEEN_DOMAINS_CAP: usize = 100_000;
 
 // ---- Flow/AppIdResolver ----
 pub const KNOWN_APP_IDS_CACHE_CAP: u64 = 50_000;
-/// Least time between two reports of one program to the history of its application. It is
-/// how soon a program that was replaced where it is, and how exactly when it was last used,
-/// is known.
+/// Least time between two reports of one run of a program to the history of its application. It
+/// is how exactly the time a program was last used is known, and how soon one that was replaced
+/// while it runs is.
 pub const PROGRAM_REPORT_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 // ---- BoundedVerifier ----
@@ -334,6 +334,12 @@ pub const CHECKED_PROGRAMS_CACHE_CAP: u64 = 1024;
 /// How long it is remembered. The file is watched, so this is for what changes without it: a
 /// certificate that has since expired or been refused.
 pub const CHECKED_PROGRAM_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+// ---- SignerChangeService ----
+/// How often, and for how long, a program with an expected signer has to fail its check before
+/// the user is told that it cannot be checked.
+pub const UNCHECKED_PROGRAM_CHECKS: u32 = 3;
+pub const UNCHECKED_PROGRAM_PERIOD: Duration = Duration::from_secs(30 * 60);
 
 // ---- RuleEngine ----
 /// Interval between managed firewall checks and retries of rejected rules.

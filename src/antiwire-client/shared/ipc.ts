@@ -48,6 +48,9 @@ export const COMMANDS = [
   'get_alerts',
   'dismiss_alert',
   'clear_alerts',
+  // Programs signed by someone else than their application was
+  'get_signer_changes',
+  'decide_signer_change',
   // Connection
   'connect_daemon',
   'disconnect_daemon',
@@ -177,6 +180,8 @@ export interface EventPayloads {
   'window://fullscreen': boolean;
   /** The user clicked the system notification about an available update. */
   'update-notification://open': null;
+  /** The user clicked a system notification about a changed signer. */
+  'signer-review://open': null;
   'packet-inspector://packet': unknown;
   'packet-inspector://theme': unknown;
 }
@@ -193,6 +198,7 @@ export const EVENTS: readonly EventName[] = [
   'window://maximized',
   'window://fullscreen',
   'update-notification://open',
+  'signer-review://open',
   'packet-inspector://packet',
   'packet-inspector://theme',
 ];

@@ -27,6 +27,8 @@ Antiwire is at version `0.1.2` and under active development.
   applications.
 - DNS filtering with encrypted upstreams (DoH, DoT, DoQ), optional community blocklists, and
   optional blocking of newly registered domains.
+- On Windows and macOS, a notification when an application is no longer signed by whoever signed
+  it before.
 - GeoIP lookup, local network mapping, activity analytics, and on-demand packet capture.
 - Optional SIEM forwarding (Wazuh, syslog, HTTP webhook).
 - Everything is stored locally, with sensitive settings encrypted.
@@ -102,6 +104,22 @@ system's DNS settings, and what Private Relay carries, Safari browsing for one, 
 
 The daemon needs Administrator or root. Without it, it still runs but cannot enforce rules or
 count traffic. When it falls back to a weaker collector, the app shows a degraded state.
+
+## Changed signers
+
+On Windows and macOS, Antiwire checks who signed each program that uses the network, and remembers
+the signer it first saw for the application. When a program of that application turns up with
+another signer, without a signature, or with one that is invalid or not trusted, Antiwire notifies
+you and lists the program under Alerts. There you trust the new signer, or acknowledge the program
+and keep expecting the earlier signer. Programs on Linux carry no signature to check.
+
+What this does not catch:
+
+- A program that was replaced before Antiwire first saw it: its signer is the one Antiwire expects.
+- A malicious program by the same signer, a library or script that a good program loads, and code
+  injected into a running program.
+- A certificate that was revoked, unless the system already knows. The check fetches nothing.
+- An attacker who has Administrator or root.
 
 ## Installed version: prerequisites
 
@@ -295,7 +313,7 @@ These are the only connections Antiwire makes to the internet.
 | GeoIP | `cdn.jsdelivr.net` | Nothing | Downloads a country/city database about every 90 days. Lookups then happen locally |
 | Newly registered domain blocking | IANA and each domain's registry (RDAP or WHOIS) | Registered domain names (`example.com` for `www.example.com`) | Looks up when each domain was registered and blocks those younger than the age you pick (1 week to 3 months). Dates are cached for a day |
 | AI domain classification | `api.typesafe.ai` (needs your API key) | Domain names | Rates unknown domains (ads, tracking, malware) to suggest block or allow |
-| SIEM forwarding | The syslog server or webhook you enter | Event details (app, domain, action) | Sends events to your security tools |
+| SIEM forwarding | The syslog server or webhook you enter | Event details (app, its signers when they change, domain, action) | Sends events to your security tools |
 | Network map | Your local network only | Local discovery traffic | Finds devices on your LAN. Runs when you click Scan, or on a schedule if you enable it |
 
 **Only when you click**

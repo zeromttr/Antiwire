@@ -8,7 +8,10 @@ use crate::error::{Result, StoreError};
 use crate::models::{
     Application, ApplicationPathHistoryEntry, ApplicationSighting, format_timestamp,
 };
-use crate::store::{APPLICATION_PATH_HISTORY_LIMIT, SAME_NAME_LIMIT, get_timestamp, row_id_to_i32};
+use crate::store::{
+    APPLICATION_PATH_HISTORY_LIMIT, SAME_NAME_LIMIT, get_stored, get_timestamp, row_id_to_i32,
+    same_app_path,
+};
 
 impl crate::store::Store {
     /// Records that `app` was seen, and returns the row it is filed under.
@@ -47,11 +50,11 @@ impl crate::store::Store {
 
         self.db.transaction(|tx| {
             // By name only, the key is the whole identity. Otherwise the path is looked
-            // for first, whatever its case: a recased spelling is the same file.
+            // for first: a recased spelling is the same file where case does not count.
             let same_path = if app.kind == AppKind::NameOnly {
                 None
             } else {
-                find_row(tx, "LOWER(app_path) = LOWER(?1)", &app.path)?
+                find_row(tx, &same_app_path("?1"), &app.path)?
             };
             let known = match same_path {
                 Some(row) => Some(row),
@@ -68,8 +71,8 @@ impl crate::store::Store {
                 if app.kind != AppKind::NameOnly {
                     record_path_history(tx, known.id, &app.path, seen_at)?;
                 }
-                let moved =
-                    app.kind == AppKind::Program && !known.path.eq_ignore_ascii_case(&app.path);
+                let moved = app.kind == AppKind::Program
+                    && !antiwire_policy::same_app_path(&known.path, &app.path);
                 return Ok(ApplicationSighting {
                     app_id: known.id,
                     is_new_application: false,
@@ -383,19 +386,8 @@ fn fallback_app_name(app_name: &str, app_path: &str) -> String {
 
 row_mapper!(map_application(row) -> Application {
     id: 0, app_path: 1, app_name: 2, signature_fingerprint: 3,
-    first_seen: (get_timestamp(row, 4)?), kind: (get_kind(row, 5)?),
+    first_seen: (get_timestamp(row, 4)?), kind: (get_stored(row, 5, AppKind::from_stored)?),
 });
-
-fn get_kind(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<AppKind> {
-    let stored: String = row.get(index)?;
-    AppKind::from_stored(&stored).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Text,
-            format!("no application kind is called {stored:?}").into(),
-        )
-    })
-}
 
 row_mapper!(map_application_path_history(row) -> ApplicationPathHistoryEntry {
     app_path: 0,

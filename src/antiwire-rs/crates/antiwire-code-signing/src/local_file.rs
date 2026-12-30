@@ -15,6 +15,21 @@ pub(crate) use macos::LocalFile;
 #[cfg(windows)]
 pub(crate) use windows::LocalFile;
 
+impl LocalFile {
+    /// SHA-256 of the whole file, in hexadecimal. `None` when it cannot be read.
+    pub(crate) fn sha256(&self) -> Option<String> {
+        use std::io::{Seek as _, SeekFrom};
+
+        use sha2::Digest as _;
+
+        let mut file = self.file();
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut hasher = digest_io::IoWrapper(sha2::Sha256::new());
+        std::io::copy(&mut file, &mut hasher).ok()?;
+        Some(data_encoding::HEXLOWER.encode(&hasher.0.finalize()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;

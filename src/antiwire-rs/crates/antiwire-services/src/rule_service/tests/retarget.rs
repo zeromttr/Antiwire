@@ -116,7 +116,8 @@ fn an_allow_follows_the_signer_it_was_given_to() {
         outcome,
         RetargetOutcome {
             moved: 1,
-            held_allows: Vec::new()
+            held_allows: Vec::new(),
+            found: Some(Finding::Verified(signer("Contoso").into())),
         }
     );
     assert_eq!(h.enforced(), [V2]);
@@ -145,7 +146,8 @@ fn a_refused_version_does_not_vouch_for_the_next() {
             outcome,
             RetargetOutcome {
                 moved: 0,
-                held_allows: vec![HeldAllow::DifferentSigner(signer("Stranger"))]
+                held_allows: vec![HeldAllow::DifferentSigner(signer("Stranger"))],
+                found: Some(Finding::Verified(signer("Stranger").into())),
             },
             "{new}"
         );
@@ -235,7 +237,8 @@ fn each_allow_answers_to_its_own_signer() {
         outcome,
         RetargetOutcome {
             moved: 1,
-            held_allows: vec![HeldAllow::DifferentSigner(signer("Fabrikam"))]
+            held_allows: vec![HeldAllow::DifferentSigner(signer("Fabrikam"))],
+            found: Some(Finding::Verified(signer("Fabrikam").into())),
         }
     );
     assert_eq!(saved_targets(&h), [V1, V3]);

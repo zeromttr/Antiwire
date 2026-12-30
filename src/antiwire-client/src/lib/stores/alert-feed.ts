@@ -1,23 +1,32 @@
 import { api } from '#lib/api/daemon.ts';
 import { Epoch } from '#lib/state/epoch.ts';
 import { Reactive } from '#lib/state/reactive.ts';
+import { isSignerAlert } from '#lib/models/alerts.ts';
 import type { NotificationEvent } from '#lib/types/index.ts';
 import { debugError } from '#lib/utils/index.ts';
 import { connection, type ConnectionStore } from './connection.ts';
 import { firewallRules, type FirewallRulesStore } from './firewall-rules.ts';
 import { savedHistory, type SavedHistory } from './saved-history.ts';
+import { signerChanges, type SignerChangesStore } from './signer-changes.ts';
 
 const MAX_ALERTS = 100;
 
 /** The newest alerts, newest first: the saved ones, and those the live stream brings. */
 export class AlertFeedStore extends Reactive {
   readonly #rules: FirewallRulesStore;
+  readonly #signerChanges: SignerChangesStore;
   readonly #loads = new Epoch();
   #alerts: NotificationEvent[] = [];
 
-  constructor(link: ConnectionStore, history: SavedHistory, rules: FirewallRulesStore) {
+  constructor(
+    link: ConnectionStore,
+    history: SavedHistory,
+    rules: FirewallRulesStore,
+    changes: SignerChangesStore,
+  ) {
     super();
     this.#rules = rules;
+    this.#signerChanges = changes;
     link.onOpen(() => void this.#load());
     history.onDeleted((range) =>
       this.#keep((alert) => !range.all && Number(alert.timestamp) < range.since),
@@ -70,6 +79,7 @@ export class AlertFeedStore extends Reactive {
     if (added.length > 0) this.#set([...added].reverse().concat(this.#alerts));
     // The daemon started or stopped enforcing something, which the rules state shows.
     if (added.some((alert) => alert.tag === 'FIREWALL_ENFORCEMENT')) this.#rules.refreshQuietly();
+    if (added.some(isSignerAlert)) this.#signerChanges.refreshQuietly();
     return added;
   };
 
@@ -84,4 +94,4 @@ export class AlertFeedStore extends Reactive {
   };
 }
 
-export const alertFeed = new AlertFeedStore(connection, savedHistory, firewallRules);
+export const alertFeed = new AlertFeedStore(connection, savedHistory, firewallRules, signerChanges);

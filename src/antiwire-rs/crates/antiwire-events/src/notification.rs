@@ -123,6 +123,8 @@ struct Writer {
 
 enum WriterMessage {
     Alert(Alert),
+    /// Answered with whether it was saved.
+    Awaited(Alert, mpsc::Sender<bool>),
     /// Answered once every alert queued before it is saved and delivered.
     Flush(mpsc::Sender<()>),
 }
@@ -191,6 +193,20 @@ impl AlertPublisher {
                 }
             }
         }
+    }
+
+    /// Publishes `alert` and waits until it is saved and delivered, for one that must not be
+    /// lost. Returns whether it was saved, or need not be. Blocking: not for where traffic is
+    /// processed.
+    #[must_use]
+    pub fn publish_and_wait(&self, alert: Alert) -> bool {
+        let alert = sanitized(alert);
+        let Some((queue, _)) = self.writer() else {
+            self.inner.sinks.deliver(Notification::from_alert(alert, 0));
+            return true;
+        };
+        let (done, wait) = mpsc::channel();
+        queue.send(WriterMessage::Awaited(alert, done)).is_ok() && wait.recv().unwrap_or(false)
     }
 
     /// Waits until every alert published before this call is saved and
@@ -269,6 +285,11 @@ fn run_writer(
         for message in batch {
             match message {
                 WriterMessage::Alert(alert) => pending.push(alert),
+                WriterMessage::Awaited(alert, done) => {
+                    pending.push(alert);
+                    let saved = save_and_deliver(store, sinks, std::mem::take(&mut pending));
+                    let _ = done.send(saved);
+                }
                 WriterMessage::Flush(done) => {
                     save_and_deliver(store, sinks, std::mem::take(&mut pending));
                     let _ = done.send(());
@@ -280,16 +301,17 @@ fn run_writer(
     }
 }
 
-fn save_and_deliver(store: &Store, sinks: &Sinks, alerts: Vec<Alert>) {
+/// Delivers `alerts` even when they cannot be saved. Returns whether they were.
+fn save_and_deliver(store: &Store, sinks: &Sinks, alerts: Vec<Alert>) -> bool {
     if alerts.is_empty() {
-        return;
+        return true;
     }
     let rows: Vec<NewAlert> = alerts.iter().map(new_alert_row).collect();
-    let ids = match store.insert_alerts(&rows) {
-        Ok(ids) => ids,
+    let (ids, saved) = match store.insert_alerts(&rows) {
+        Ok(ids) => (ids, true),
         Err(error) => {
             tracing::error!(%error, count = alerts.len(), "failed to save alerts");
-            vec![0; alerts.len()]
+            (vec![0; alerts.len()], false)
         }
     };
     for (alert, id) in alerts.into_iter().zip(ids) {
@@ -298,6 +320,7 @@ fn save_and_deliver(store: &Store, sinks: &Sinks, alerts: Vec<Alert>) {
             u64::try_from(id).unwrap_or(0),
         ));
     }
+    saved
 }
 
 fn report_dropped(store: &Store, sinks: &Sinks, dropped: &AtomicU64) {
@@ -379,6 +402,15 @@ mod tests {
         publisher.flush();
 
         assert_eq!(store.list_alerts().expect("saved alerts").len(), 3);
+    }
+
+    #[test]
+    fn an_alert_that_is_waited_for_is_saved_when_the_call_returns() {
+        let (_file, store, publisher) = saved_publisher();
+        publisher.publish(alert("earlier"));
+        assert!(publisher.publish_and_wait(alert("awaited")));
+        let saved = store.list_alerts().expect("saved alerts");
+        assert_eq!(saved.len(), 2);
     }
 
     #[test]

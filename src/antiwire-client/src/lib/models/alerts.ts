@@ -5,6 +5,7 @@ const ALERT_TYPE_LABELS: Record<string, () => string> = {
   AI_ALERT: m.alerts_type_ai_alert,
   APP_PATH_CHANGED: m.alerts_type_app_path_changed,
   APP_RULES_NOT_MOVED: m.alerts_type_app_rules_not_moved,
+  APP_SIGNER_CHANGED: m.alerts_type_app_signer_changed,
   DNS_UPSTREAM_SKIPPED: m.alerts_type_dns_upstream_skipped,
   FIREWALL_RULE_DRIFT: m.alerts_type_firewall_rule_drift,
   GEOIP_SYNC: m.alerts_type_geoip_sync,
@@ -38,6 +39,11 @@ export function formatAlertTypeFallback(tag: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+/** Whether `alert` is about a program that is signed by someone else than its application was. */
+export function isSignerAlert(alert: Pick<NotificationEvent, 'tag'>): boolean {
+  return alert.tag === 'APP_SIGNER_CHANGED';
+}
+
 export type AlertCategory = 'threats' | 'activity' | 'system';
 export type AlertTab = 'all' | AlertCategory;
 export const ALERT_TABS: AlertTab[] = ['all', 'threats', 'activity', 'system'];
@@ -45,6 +51,7 @@ export const ALERT_TABS: AlertTab[] = ['all', 'threats', 'activity', 'system'];
 const CATEGORY_BY_TAG: Record<string, AlertCategory> = {
   MALICIOUS_FLOW: 'threats',
   AI_ALERT: 'threats',
+  APP_SIGNER_CHANGED: 'threats',
   THREAT: 'threats',
   BLOCKED: 'threats',
   NEW_APP: 'activity',

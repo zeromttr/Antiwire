@@ -19,8 +19,10 @@ mod lookup_clients;
 #[cfg(test)]
 mod lookup_fakes;
 mod network_mapping;
+mod recorded_signature;
 mod rule_service;
 mod settings_service;
+mod signer_changes;
 mod sync_runner;
 
 /// Whether this operating system has signatures on executables, which histories then hold.
@@ -46,6 +48,9 @@ pub use rule_service::{
     RetargetOutcome, RuleListing, RuleSelector, RuleService, RuleServiceError,
 };
 pub use settings_service::{SettingsError, SettingsService, SettingsServiceParts, SettingsUpdate};
+pub use signer_changes::{
+    SignerChangeReview, SignerChangeService, SignerDecision, SignerDecisionError,
+};
 
 /// Run synchronous store work outside the async runtime.
 async fn blocking<E, T>(

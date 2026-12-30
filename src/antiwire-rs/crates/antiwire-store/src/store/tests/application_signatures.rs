@@ -90,16 +90,21 @@ fn a_signature_that_stays_the_same_is_one_period_across_versions() {
 
 #[test]
 fn every_change_starts_a_period_of_its_own() {
+    // Another spelling of the same path, where case does not count.
+    let v2_again = if cfg!(windows) { "V2" } else { "v2" };
     let history = History::new();
     history.see("v1", &signed("one"), 0);
     assert!(history.see("v2", &signed("two"), 1));
-    assert!(history.see("V2", &unsigned(), 2), "replaced in its place");
+    assert!(
+        history.see(v2_again, &unsigned(), 2),
+        "replaced in its place"
+    );
     assert!(history.see("v2", &signed("two"), 3), "and put back");
     assert_eq!(
         history.periods(),
         [
             ("v2".to_owned(), signed("two"), 3, 3),
-            ("V2".to_owned(), unsigned(), 2, 2),
+            (v2_again.to_owned(), unsigned(), 2, 2),
             ("v2".to_owned(), signed("two"), 1, 1),
             ("v1".to_owned(), signed("one"), 0, 0),
         ]

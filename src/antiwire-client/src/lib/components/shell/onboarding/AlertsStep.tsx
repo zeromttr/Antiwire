@@ -18,6 +18,17 @@ export function AlertsStep({ choices, patch }: StepProps) {
             ariaLabel={m.onboarding_desktop_notifications_aria()}
           />
         </div>
+        <div className="row">
+          <span className="row-copy">
+            <strong>{m.settings_signer_notifications_label()}</strong>
+            <small>{m.settings_signer_notifications_desc()}</small>
+          </span>
+          <Toggle
+            checked={choices.signerChangeNotifications}
+            onCheckedChange={(value) => patch('signerChangeNotifications', value)}
+            ariaLabel={m.settings_signer_notifications_label()}
+          />
+        </div>
       </div>
       <div className="card">
         <div className="row">

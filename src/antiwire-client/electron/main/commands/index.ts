@@ -12,6 +12,7 @@ import { netmapCommands } from './netmap';
 import { recordCommands } from './records';
 import { ruleCommands } from './rules';
 import { settingsCommands } from './settings';
+import { signerChangeCommands } from './signer-changes';
 import { statsCommands } from './stats';
 import { updateCommands } from './updates';
 import { windowCommands } from './window';
@@ -20,6 +21,7 @@ import { windowCommands } from './window';
 export const commandTable: CommandTable = {
   ...aiCommands,
   ...alertCommands,
+  ...signerChangeCommands,
   ...connectionCommands,
   ...fileCommands,
   ...statsCommands,

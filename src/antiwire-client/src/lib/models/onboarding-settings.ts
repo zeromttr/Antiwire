@@ -24,6 +24,7 @@ export interface OnboardingChoices {
   blocklistIds: string[];
   geoIpEnabled: boolean;
   desktopNotifications: boolean;
+  signerChangeNotifications: boolean;
   newConnectionAlerts: boolean;
   newApplicationAlerts: boolean;
   threatAlerts: boolean;
@@ -69,6 +70,7 @@ export function onboardingChoicesFromSettings(
     blocklistIds: selected,
     geoIpEnabled: settings.geoIpEnabled,
     desktopNotifications: settings.notifyEveryConnection,
+    signerChangeNotifications: settings.notifySignerChange,
     newConnectionAlerts: settings.notifyNewConnection,
     newApplicationAlerts: settings.notifyNewApp,
     threatAlerts: settings.notifyThreatDetected,
@@ -96,6 +98,7 @@ export function applyOnboardingChoices(
     hostsBlocklistSelectedLists: serializeBlocklistSelection(blocklistIds),
     geoIpEnabled: choices.geoIpEnabled,
     notifyEveryConnection: choices.desktopNotifications,
+    notifySignerChange: choices.signerChangeNotifications,
     notifyNewConnection: choices.newConnectionAlerts,
     notifyNewApp: choices.newApplicationAlerts,
     notifyThreatDetected: choices.threatAlerts,

@@ -49,6 +49,8 @@ pub struct DaemonSetting {
     pub notify_new_connection: bool,
     pub notify_new_app: bool,
     pub notify_threat_detected: bool,
+    /// Whether an application whose signer changed also raises a desktop notification.
+    pub notify_signer_change: bool,
     pub persist_rules_offline: bool,
     pub geoip_enabled: bool,
     pub log_daemon_connections: bool,
@@ -201,6 +203,7 @@ impl Default for DaemonSetting {
             notify_new_connection: false,
             notify_new_app: true,
             notify_threat_detected: true,
+            notify_signer_change: true,
             persist_rules_offline: false,
             geoip_enabled: false,
             log_daemon_connections: false,

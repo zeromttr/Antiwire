@@ -9,6 +9,7 @@ import type {
 } from '../types';
 import type { CapturedPacketDto, SettingsDto, api } from '../api/daemon';
 import type { ApplicationHistory } from '../models/application-history';
+import type { SignerChange } from '../models/signer-changes';
 
 type NetworkState = Awaited<ReturnType<typeof api.getNetworkMappingState>>;
 
@@ -109,6 +110,34 @@ export function createFixtures(now: number) {
     ...copied,
     sameName: [{ appId: impostor, appPath: copy.appPath, firstSeen: copy.firstSeen }],
   });
+  // The two whose signature is no longer as in the history above.
+  const signerChange = (name: string, ago: number) => {
+    const { applicationPath, signatures } = histories.get(apps.indexOf(name) + 1)!;
+    const [found, previous] = signatures;
+    return {
+      state: 'open',
+      revision: 1,
+      appName: name,
+      appPath: applicationPath,
+      previousStatus: previous.status,
+      previousSigner: previous.signer,
+      previousAcceptedAt: previous.firstSeen,
+      previousAcceptedByUser: false,
+      foundStatus: found.status,
+      foundSigner: found.signer,
+      sha256: found.signer
+        ? ''
+        : 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      certain: true,
+      firstSeen: second - ago,
+      lastSeen: second - 60,
+      allowRulesHere: 0,
+    } as const;
+  };
+  const signerChanges: SignerChange[] = [
+    { id: 2, ...signerChange('Safari', 5 * 60), allowRulesOfOthers: 1 },
+    { id: 1, ...signerChange('Mail', 3 * 3600), allowRulesOfOthers: 0 },
+  ];
   const rules: Rule[] = [
     {
       id: 1,
@@ -145,6 +174,14 @@ export function createFixtures(now: number) {
       severity: 'info',
       timestamp: String(second - 2 * 60),
       tag: 'NEW_APP',
+    },
+    {
+      id: 'preview-signer',
+      title: 'Application Signed by a Different Publisher',
+      body: `'C:\\Preview\\Safari\\app.exe' is signed by Another Publisher Inc. Until now this application was signed by Safari Example Ltd.`,
+      severity: 'bad',
+      timestamp: String(second - 5 * 60),
+      tag: 'APP_SIGNER_CHANGED',
     },
     {
       id: 'preview-3',
@@ -246,6 +283,7 @@ export function createFixtures(now: number) {
     notifyNewConnection: false,
     notifyNewApp: true,
     notifyThreatDetected: true,
+    notifySignerChange: true,
     persistRulesOffline: true,
     privateRelayCompatibility: false,
     windivertEnabled: false,
@@ -350,6 +388,7 @@ export function createFixtures(now: number) {
     rules,
     countryRules,
     alerts,
+    signerChanges,
     settings,
     network,
     activity,

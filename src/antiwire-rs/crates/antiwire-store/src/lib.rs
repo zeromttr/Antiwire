@@ -22,13 +22,14 @@ pub use antiwire_secrets::SecretBytes;
 pub use error::{Result, StoreError};
 pub use models::normalize_update_channel;
 pub use models::{
-    ACTIVITY_BUCKET_SECONDS, ActivityBucket, Alert, Application, ApplicationLogSummary,
-    ApplicationLogSummaryQuery, ApplicationPathHistoryEntry, ApplicationSighting,
-    ApplicationSignature, ConnectionLog, ConnectionLogPage, ConnectionLogQuery, CountryStatistics,
-    DaemonSetting, DnsBypass, DomainDecision, DomainDecisionPage, DomainDecisionQuery,
-    DomainDecisionVerdictFilter, DomainLookup, FirewallRule, NetworkDevice, NetworkDeviceWatch,
-    NetworkScanRange, NewAlert, NewConnectionLog, RecordedSignature, RuleSigner, SignatureStatus,
-    activity_bucket_start, decode_blocklist_names, encode_blocklist_names,
+    ACTIVITY_BUCKET_SECONDS, AcceptedBy, AcceptedSignature, ActivityBucket, Alert, Application,
+    ApplicationLogSummary, ApplicationLogSummaryQuery, ApplicationPathHistoryEntry,
+    ApplicationSighting, ApplicationSignature, ConnectionLog, ConnectionLogPage,
+    ConnectionLogQuery, CountryStatistics, DaemonSetting, DnsBypass, DomainDecision,
+    DomainDecisionPage, DomainDecisionQuery, DomainDecisionVerdictFilter, DomainLookup,
+    FirewallRule, NetworkDevice, NetworkDeviceWatch, NetworkScanRange, NewAlert, NewConnectionLog,
+    NewSignerChange, RecordedSignature, RuleSigner, SignatureStatus, SignerChange,
+    SignerChangeState, activity_bucket_start, decode_blocklist_names, encode_blocklist_names,
 };
 pub use remote_name::{DomainEvidence, RemoteName};
 pub use settings_feed::SettingsFeed;

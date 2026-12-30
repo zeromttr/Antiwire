@@ -11,6 +11,7 @@ mod network_mapping;
 mod notifications;
 mod rules;
 mod settings;
+mod signer_changes;
 mod traffic;
 mod updates;
 
@@ -28,7 +29,8 @@ use antiwire_proto::{
     NetworkDeviceWatch, NetworkMapRequest, NetworkMapResponse, NetworkMappingState,
     NetworkScanRange, NotificationEvent, RefreshAiDecisionRequest, Rule, RulesResponse,
     SeenSubdomainsRequest, SeenSubdomainsResponse, SettingsRequest, SettingsResponse,
-    StartCaptureRequest, StatsResponse, TrafficEvent, UpdateSettingsResponse, UpdateStatus,
+    SignerChangesResponse, SignerDecisionRequest, StartCaptureRequest, StatsResponse, TrafficEvent,
+    UpdateSettingsResponse, UpdateStatus,
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -101,6 +103,8 @@ delegate_rpcs! {
         -> Result<ApplicationLogSummaryResponse>;
     async fn get_application_history(ApplicationHistoryRequest)
         -> Result<ApplicationHistoryResponse>;
+    async fn get_signer_changes(Empty) -> Result<SignerChangesResponse>;
+    async fn decide_signer_change(SignerDecisionRequest) -> Result<ActionResponse>;
     async fn get_country_statistics(Empty) -> Result<CountryStatisticsResponse>;
     async fn get_activity_buckets(ActivityBucketsRequest) -> Result<ActivityBucketsResponse>;
     async fn delete_history(DeleteHistoryRequest) -> Result<DeleteHistoryResponse>;

@@ -28,21 +28,6 @@ export const captureStreamTask = new TaskSlot();
 export const trafficStreamTask = new TaskSlot();
 
 /**
- * Whether every daemon notification also raises a desktop notification
- * (the daemon's `notify_every_connection` setting). Off until the daemon
- * confirms the persisted preference, so it fails closed.
- */
-let desktopNotificationsEnabled = false;
-
-export function setDesktopNotificationsEnabled(enabled: boolean): void {
-  desktopNotificationsEnabled = enabled;
-}
-
-export function desktopNotificationsAreEnabled(): boolean {
-  return desktopNotificationsEnabled;
-}
-
-/**
  * Stops every stream. Each belongs to the connection, and to the page, that started it:
  * left running across a reconnect or a page reload it would keep its call open and send
  * events nobody subscribed to.

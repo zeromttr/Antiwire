@@ -48,7 +48,7 @@ pub(crate) fn application_history_to_proto(
     }
 }
 
-fn signature_status_to_proto(status: SignatureStatus) -> ProtoStatus {
+pub(super) fn signature_status_to_proto(status: SignatureStatus) -> ProtoStatus {
     match status {
         SignatureStatus::Verified => ProtoStatus::Verified,
         SignatureStatus::Expired => ProtoStatus::Expired,

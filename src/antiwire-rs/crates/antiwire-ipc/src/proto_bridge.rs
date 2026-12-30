@@ -11,6 +11,7 @@ mod notifications;
 mod rules;
 mod scalars;
 mod settings;
+mod signer_changes;
 #[cfg(test)]
 mod tests;
 mod timestamps;
@@ -43,5 +44,6 @@ pub(crate) use rules::{
     new_rule_from_proto, rule_selector_from_proto, rule_to_proto,
 };
 pub(crate) use settings::{settings_merge_request, settings_to_proto};
+pub(crate) use signer_changes::{signer_change_to_proto, signer_decision_from_proto};
 pub(crate) use traffic::traffic_event_to_proto;
 pub(crate) use updates::update_status_to_proto;

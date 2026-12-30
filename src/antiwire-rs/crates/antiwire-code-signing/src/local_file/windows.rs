@@ -87,6 +87,10 @@ impl LocalFile {
         (u64::try_from(read).ok()? <= limit).then_some(text)
     }
 
+    pub(super) const fn file(&self) -> &File {
+        &self.0
+    }
+
     /// The open file, for as long as `self` lives.
     pub(crate) fn handle(&self) -> HANDLE {
         HANDLE(self.0.as_raw_handle())

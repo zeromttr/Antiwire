@@ -121,6 +121,7 @@ version = "0.1.3-beta.1"
 dependencies = [
  "antiwire-system-program",
  "data-encoding",
+ "digest-io",
  "junction",
  "libc",
  "roxmltree",

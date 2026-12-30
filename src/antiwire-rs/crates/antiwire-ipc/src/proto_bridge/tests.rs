@@ -346,6 +346,7 @@ fn response_round_trip_leaves_settings_unchanged() {
         notify_new_connection: response.notify_new_connection,
         notify_new_app: response.notify_new_app,
         notify_threat_detected: response.notify_threat_detected,
+        notify_signer_change: Some(response.notify_signer_change),
         persist_rules_offline: response.persist_rules_offline,
         geo_ip_enabled: response.geo_ip_enabled,
         log_daemon_connections: response.log_daemon_connections,

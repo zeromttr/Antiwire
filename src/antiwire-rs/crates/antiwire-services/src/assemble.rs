@@ -19,6 +19,7 @@ use crate::lookup_clients::LookupClients;
 use crate::network_mapping::NetworkMappingWorker;
 use crate::rule_service::RuleService;
 use crate::settings_service::{SettingsService, SettingsServiceParts};
+use crate::signer_changes::SignerChangeService;
 
 /// What the domain services are built from.
 pub struct DomainServicesParts {
@@ -26,8 +27,9 @@ pub struct DomainServicesParts {
     /// Built first, because the flow layer that reports application moves
     /// to it is built before the rest.
     pub rules: Arc<RuleService>,
-    /// Built first for the same reason: the flow layer reports programs to it.
+    /// Built first for the same reason: the flow layer reports programs to it and to the next.
     pub application_history: Arc<ApplicationHistoryService>,
+    pub signer_changes: Arc<SignerChangeService>,
     /// Evaluates rules, blocklists, and AI decisions; DNS answers from it.
     pub engine: Arc<RwLock<RuleEngine>>,
     /// The lookup flows are enriched from; the `GeoIP` service fills it.
@@ -48,6 +50,7 @@ pub struct DomainServices {
     firewall_checks: crate::background::BackgroundTasks,
     pub rules: Arc<RuleService>,
     pub application_history: Arc<ApplicationHistoryService>,
+    pub signer_changes: Arc<SignerChangeService>,
     pub hosts_blocklist: Arc<HostsBlocklistService>,
     pub geo_database: Arc<GeoDatabaseService>,
     pub network_mapping: Arc<NetworkMappingWorker>,
@@ -86,6 +89,7 @@ impl DomainServices {
             context,
             rules,
             application_history,
+            signer_changes,
             engine,
             geo,
             dns_interceptor,
@@ -128,6 +132,7 @@ impl DomainServices {
             firewall_checks: crate::background::BackgroundTasks::new(context.shutdown.clone()),
             rules,
             application_history,
+            signer_changes,
             hosts_blocklist,
             geo_database,
             network_mapping,

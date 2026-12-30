@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 
 use crate::error::Result;
 use crate::models::{ApplicationSignature, RecordedSignature, SignatureStatus, to_unix_nanos};
-use crate::store::{APPLICATION_SIGNATURE_LIMIT, get_unix_nanos};
+use crate::store::{APPLICATION_SIGNATURE_LIMIT, get_stored, get_unix_nanos, same_app_path};
 
 impl crate::store::Store {
     /// Records that the program of `app_id` at `app_path` carried `signature` at `seen_at`,
@@ -28,9 +28,12 @@ impl crate::store::Store {
             // every sighting a change.
             let latest = tx
                 .query_row(
-                    "SELECT id, status, signer_key FROM application_signatures
-                     WHERE app_id = ?1
-                     ORDER BY LOWER(app_path) = LOWER(?2) DESC, id DESC LIMIT 1",
+                    &format!(
+                        "SELECT id, status, signer_key FROM application_signatures
+                         WHERE app_id = ?1
+                         ORDER BY {} DESC, id DESC LIMIT 1",
+                        same_app_path("?2")
+                    ),
                     rusqlite::params![app_id, app_path],
                     |row| Ok((row.get::<_, i64>(0)?, get_signature(row, 1, 2)?)),
                 )
@@ -98,16 +101,8 @@ fn get_signature(
     status: usize,
     signer_key: usize,
 ) -> rusqlite::Result<RecordedSignature> {
-    let stored: String = row.get(status)?;
-    let known = SignatureStatus::from_stored(&stored).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            status,
-            rusqlite::types::Type::Text,
-            format!("no signature status is called {stored:?}").into(),
-        )
-    })?;
     Ok(RecordedSignature {
-        status: known,
+        status: get_stored(row, status, SignatureStatus::from_stored)?,
         signer_key: row.get(signer_key)?,
     })
 }

@@ -133,7 +133,7 @@ impl DnsBlockWorker {
         let app = self.app_resolver.processes().identity_of(&asker.owner);
         let log = NewConnectionLog::blocked_query(
             self.history.reserve_row(),
-            self.app_resolver.get_or_create_app_id(&app),
+            self.app_resolver.app_id_of(&app, Some(&asker.owner)),
             app.path.clone(),
             item.domain.clone(),
             from_unix_ms(item.blocked_at.unix_ms).unwrap_or_else(OffsetDateTime::now_utc),

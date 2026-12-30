@@ -3,18 +3,17 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use antiwire_code_signing::{
-    Comparison, Finding, SignatureVerifier, Signer, Signers, UnknownReason, Verification,
-};
+use antiwire_code_signing::{Finding, SignatureVerifier, UnknownReason, Verification};
 use antiwire_store::{
-    Application, ApplicationPathHistoryEntry, RecordedSignature, SignatureStatus, Store, StoreError,
+    Application, ApplicationPathHistoryEntry, SignatureStatus, Store, StoreError,
 };
-use antiwire_tuning::{CHECKED_PROGRAM_TTL, CHECKED_PROGRAMS_CACHE_CAP};
+use antiwire_tuning::{CHECKED_PROGRAM_TTL, CHECKED_PROGRAMS_CACHE_CAP, PROGRAM_REPORT_INTERVAL};
 use moka::sync::Cache;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::bounded_verifier::BoundedVerifier;
+use crate::recorded_signature::{Conclusion, signer_of};
 
 /// Keeps and reads the history of each application.
 pub struct ApplicationHistoryService {
@@ -23,6 +22,9 @@ pub struct ApplicationHistoryService {
     /// What each program was last found to be, by its path. A check reads the whole program,
     /// so a file that has not changed is not checked again for as long as this is kept.
     checked: Cache<String, Verification>,
+    /// When the use of a program by an application was last recorded, for the programs in
+    /// `checked`.
+    recorded: Cache<(i32, String), OffsetDateTime>,
 }
 
 /// What is on record of one application. Every list has the latest first.
@@ -63,13 +65,16 @@ impl ApplicationHistoryService {
                 .max_capacity(CHECKED_PROGRAMS_CACHE_CAP)
                 .time_to_live(CHECKED_PROGRAM_TTL)
                 .build(),
+            recorded: Cache::new(CHECKED_PROGRAMS_CACHE_CAP),
         }
     }
 
     /// Records that the application `app_id` ran the program at `path` at `seen_at`, and the
-    /// signature that program has now. A signature that cannot be told is not recorded.
+    /// signature that program has now, and returns what was found of it. A signature that cannot
+    /// be told is not recorded.
     ///
-    /// Reads the whole program unless it is the one last checked, so it can take seconds.
+    /// Reads the whole program unless it is the one last checked, so it can take seconds. A
+    /// program that is started again and again is recorded once in a while.
     ///
     /// # Errors
     ///
@@ -79,21 +84,34 @@ impl ApplicationHistoryService {
         app_id: i32,
         path: &str,
         seen_at: OffsetDateTime,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Verification, StoreError> {
+        let file = Path::new(path);
+        let earlier = self
+            .checked
+            .get(path)
+            .filter(|earlier| self.signatures.is_current(file, earlier));
+        let recorded = (app_id, path.to_owned());
+        if let Some(earlier) = &earlier
+            && let Some(at) = self.recorded.get(&recorded)
+            && std::time::Duration::try_from(seen_at - at)
+                .is_ok_and(|since| since < PROGRAM_REPORT_INTERVAL)
+        {
+            return Ok(earlier.clone());
+        }
         self.store
             .record_application_location(app_id, path, seen_at)?;
-        let Some((status, signers)) = conclusion(self.check(path)) else {
-            return Ok(());
-        };
-        let signature = RecordedSignature {
-            status,
-            signer_key: signers.as_ref().map(|signers| signers.first().to_key()),
-        };
-        self.store
-            .record_application_signature(app_id, path, &signature, seen_at, |recorded| {
-                is_same(recorded, &signature, signers.as_ref())
-            })?;
-        Ok(())
+        let verification = earlier.unwrap_or_else(|| self.check(path));
+        if let Some(found) = Conclusion::of(&verification.finding) {
+            self.store.record_application_signature(
+                app_id,
+                path,
+                &found.signature,
+                seen_at,
+                |recorded| found.is(recorded),
+            )?;
+        }
+        self.recorded.insert(recorded, seen_at);
+        Ok(verification)
     }
 
     /// What is on record of `app_id`, or `None` when there is no such application.
@@ -112,11 +130,7 @@ impl ApplicationHistoryService {
             .map(|period| SignaturePeriod {
                 app_path: period.app_path,
                 status: period.signature.status,
-                signer: period
-                    .signature
-                    .signer_key
-                    .and_then(|key| Signer::from_key(&key))
-                    .map(|signer| signer.to_string()),
+                signer: signer_of(&period.signature).map(|signer| signer.to_string()),
                 first_seen: period.first_seen,
                 last_seen: period.last_seen,
             })
@@ -129,14 +143,8 @@ impl ApplicationHistoryService {
         }))
     }
 
-    fn check(&self, path: &str) -> Finding {
-        let file = Path::new(path);
-        if let Some(earlier) = self.checked.get(path)
-            && self.signatures.is_current(file, &earlier)
-        {
-            return earlier.finding;
-        }
-        let check = self.signatures.verify(file);
+    fn check(&self, path: &str) -> Verification {
+        let check = self.signatures.verify(Path::new(path));
         // Any other reason may be gone by the next time.
         let settled = !matches!(
             check.finding,
@@ -147,40 +155,8 @@ impl ApplicationHistoryService {
         } else {
             self.checked.invalidate(path);
         }
-        check.finding
+        check
     }
-}
-
-/// What `finding` says about the signature, and the signers it names. `None` when the check
-/// said nothing.
-fn conclusion(finding: Finding) -> Option<(SignatureStatus, Option<Signers>)> {
-    Some(match finding {
-        Finding::Verified(signers) => (SignatureStatus::Verified, Some(signers)),
-        Finding::Expired(signer) => (SignatureStatus::Expired, Some(signer.into())),
-        Finding::Unsigned => (SignatureStatus::Unsigned, None),
-        Finding::AdHoc => (SignatureStatus::AdHoc, None),
-        Finding::Invalid => (SignatureStatus::Invalid, None),
-        Finding::Untrusted => (SignatureStatus::Untrusted, None),
-        Finding::Distrusted => (SignatureStatus::Distrusted, None),
-        Finding::Unknown(_) | Finding::Unsupported => return None,
-    })
-}
-
-/// Whether `now`, by `signers`, is the signature on record. One that only may be by the same
-/// signer is not.
-fn is_same(
-    recorded: &RecordedSignature,
-    now: &RecordedSignature,
-    signers: Option<&Signers>,
-) -> bool {
-    if recorded == now {
-        return true;
-    }
-    let earlier = recorded.signer_key.as_deref().and_then(Signer::from_key);
-    recorded.status == now.status
-        && earlier
-            .zip(signers)
-            .is_some_and(|(earlier, now)| now.closest_to(&earlier).0 == Comparison::Same)
 }
 
 #[cfg(test)]
@@ -343,6 +319,24 @@ mod tests {
         app.run(V1, 5);
         app.run(V1, 6);
         assert_eq!(reads(), 2);
+    }
+
+    #[test]
+    fn a_program_started_again_and_again_is_recorded_once_in_a_while() {
+        let app = Harness::new();
+        app.signatures.put_signed(V1, "Contoso");
+        let last_seen = |seconds| {
+            app.history
+                .record_use(app.app_id, V1, START + Duration::seconds(seconds))
+                .expect("record");
+            (app.read().locations[0].last_seen - START).whole_seconds()
+        };
+        let interval = i64::try_from(PROGRAM_REPORT_INTERVAL.as_secs()).expect("short");
+        assert_eq!(last_seen(10), 10);
+        assert_eq!(last_seen(20), 10);
+        assert_eq!(last_seen(10 + interval), 10 + interval);
+        app.signatures.put_signed(V1, "Contoso");
+        assert_eq!(last_seen(11 + interval), 11 + interval, "another file");
     }
 
     #[test]

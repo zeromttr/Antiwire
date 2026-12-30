@@ -359,3 +359,94 @@ async fn the_history_of_an_application_has_its_locations_signatures_and_namesake
     let missing = history(copy + 1).await.expect_err("no such application");
     assert_eq!(missing.code(), tonic::Code::NotFound);
 }
+
+#[tokio::test]
+async fn a_change_of_signer_is_listed_and_decided_on_once() {
+    use antiwire_proto::{
+        SignatureStatus as Status, SignerChangeState as State, SignerDecision,
+        SignerDecisionRequest,
+    };
+    use antiwire_store::{AcceptedBy, NewSignerChange, RecordedSignature, SignatureStatus};
+
+    let harness = TestService::new();
+    let start = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
+    let path = r"C:\apps\app.exe";
+    let app_id = harness
+        .store
+        .record_application_sighting(
+            &antiwire_policy::AppIdentity::program(path, "app.exe"),
+            start,
+        )
+        .expect("sighting")
+        .app_id;
+    let signature = |status| RecordedSignature {
+        status,
+        signer_key: None,
+    };
+    harness
+        .store
+        .accept_signature(
+            app_id,
+            0,
+            &signature(SignatureStatus::Verified),
+            true,
+            AcceptedBy::FirstSeen,
+            start,
+        )
+        .expect("accept");
+    harness
+        .store
+        .record_signer_change(
+            &NewSignerChange {
+                app_id,
+                app_path: path.to_owned(),
+                baseline_revision: 1,
+                found: Some(signature(SignatureStatus::Unsigned)),
+                sha256: Some("ab".repeat(32)),
+                certain: true,
+                seen_at: start,
+            },
+            |_| false,
+        )
+        .expect("record");
+
+    let list = async || {
+        let reply = harness.get_signer_changes(Request::new(antiwire_proto::Empty {}));
+        reply.await.expect("list").into_inner().changes
+    };
+    let decide = async |revision, decision: SignerDecision| {
+        let request = SignerDecisionRequest {
+            id: 1,
+            revision,
+            decision: decision.into(),
+            give_allow_rules: false,
+        };
+        let reply = harness.decide_signer_change(Request::new(request));
+        reply.await.expect("decide").into_inner()
+    };
+
+    let change = list().await.remove(0);
+    assert_eq!((change.id, change.revision), (1, 1));
+    assert_eq!(change.app_name, "app.exe");
+    assert_eq!(change.app_path, path);
+    assert_eq!(change.state(), State::Open);
+    assert_eq!(change.previous_status(), Status::Verified);
+    assert_eq!(change.found_status(), Status::Unsigned);
+    assert_eq!(change.previous_accepted_at, 1_800_000_000);
+    assert!(!change.previous_accepted_by_user);
+    assert_eq!(change.sha256, "ab".repeat(32));
+
+    for (revision, decision, reason) in [
+        (1, SignerDecision::Unspecified, "names no decision"),
+        (1, SignerDecision::TrustSigner, "does not fit"),
+        (1, SignerDecision::AcceptUnsigned, "the program is now"),
+        (7, SignerDecision::Acknowledge, "in the meantime"),
+    ] {
+        let reply = decide(revision, decision).await;
+        assert!(!reply.success);
+        assert!(reply.message.contains(reason), "{}", reply.message);
+    }
+    assert!(decide(1, SignerDecision::Acknowledge).await.success);
+    assert_eq!(list().await[0].state(), State::Acknowledged);
+    assert!(!decide(1, SignerDecision::Acknowledge).await.success);
+}

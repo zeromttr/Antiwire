@@ -1,0 +1,21 @@
+.signature {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.signer {
+  overflow-wrap: anywhere;
+  color: var(--t1);
+  font-size: 13px;
+  font-weight: 500;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.note {
+  color: var(--t3);
+  font-size: 12px;
+  line-height: 1.5;
+}

@@ -2,7 +2,7 @@
 
 import { count, list, oneOf, record, text } from '#lib/utils/untyped.ts';
 
-const SIGNATURE_STATUSES = [
+export const SIGNATURE_STATUSES = [
   'verified',
   'expired',
   'unsigned',

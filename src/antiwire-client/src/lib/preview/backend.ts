@@ -605,6 +605,17 @@ export function createPreviewBackend(clock = Date.now) {
       case 'clear_alerts':
         fixtures.alerts = [];
         return true;
+      case 'get_signer_changes':
+        return fixtures.signerChanges;
+      case 'decide_signer_change': {
+        const change = fixtures.signerChanges.find((row) => row.id === args.id);
+        if (!change || change.revision !== args.revision) {
+          return { success: false, message: 'this change was decided on in the meantime' };
+        }
+        change.state = args.decision === 'acknowledge' ? 'acknowledged' : 'accepted';
+        change.revision += 1;
+        return { success: true, message: '' };
+      }
       case 'delete_history': {
         // Mirror the daemon: logs active since the start, buckets from the one
         // holding it, and alerts raised since it.
