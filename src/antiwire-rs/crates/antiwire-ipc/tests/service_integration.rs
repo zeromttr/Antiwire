@@ -360,7 +360,11 @@ async fn the_history_of_an_application_has_its_locations_signatures_and_namesake
     assert_eq!(missing.code(), tonic::Code::NotFound);
 }
 
-const CHANGED_PROGRAM: &str = r"C:\apps\app.exe";
+const CHANGED_PROGRAM: &str = if cfg!(windows) {
+    r"C:\apps\app.exe"
+} else {
+    "/opt/apps/app.exe"
+};
 
 /// A daemon that found the program at [`CHANGED_PROGRAM`], which had a signer, without one.
 struct ChangedProgram(TestService);
@@ -460,7 +464,6 @@ async fn a_change_of_signer_is_listed_and_decided_on_once() {
     assert!(!again.success);
 }
 
-/// Only the Windows firewall can tell programs apart.
 #[tokio::test]
 async fn a_changed_program_can_be_blocked_where_the_firewall_knows_programs() {
     use antiwire_proto::{ProgramBlockState as Block, SignerDecision};
@@ -468,7 +471,7 @@ async fn a_changed_program_can_be_blocked_where_the_firewall_knows_programs() {
     let program = ChangedProgram::new();
     let change = program.change().await;
     assert_eq!(change.block(), Block::Unspecified);
-    assert_eq!(change.can_block, cfg!(windows));
+    assert!(change.can_block);
     for (decision, never_block) in [
         (SignerDecision::NeverBlock, true),
         (SignerDecision::MayBlock, false),
@@ -478,17 +481,31 @@ async fn a_changed_program_can_be_blocked_where_the_firewall_knows_programs() {
     }
 
     let blocked = program.decide(1, SignerDecision::Block).await;
-    assert_eq!(blocked.success, cfg!(windows), "{}", blocked.message);
+    assert!(blocked.success, "{}", blocked.message);
     let change = program.change().await;
-    let expected = if cfg!(windows) {
-        Block::Installed
-    } else {
-        Block::Unspecified
-    };
-    assert_eq!(change.block(), expected);
+    assert_eq!(change.block(), Block::Installed);
     let lifted = program
         .decide(change.revision, SignerDecision::RemoveBlock)
         .await;
     assert!(lifted.success);
     assert_eq!(program.change().await.block(), Block::Unspecified);
+}
+
+#[tokio::test]
+async fn no_program_is_blocked_where_the_firewall_cannot_tell_them_apart() {
+    let program = ChangedProgram::new();
+    let unsupported = async || {
+        let rules = program.0.get_rules(Request::new(antiwire_proto::Empty {}));
+        let rules = rules.await.expect("rules").into_inner();
+        rules.application_rules_unsupported
+    };
+    assert!(!unsupported().await);
+
+    program.0.firewall.take_application_rules_away();
+    assert!(unsupported().await);
+    assert!(!program.change().await.can_block);
+    let blocked = program
+        .decide(1, antiwire_proto::SignerDecision::Block)
+        .await;
+    assert!(!blocked.success);
 }

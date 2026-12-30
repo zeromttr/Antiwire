@@ -49,11 +49,11 @@ run_ebpf() {
     (
         cd packages/netmet-rs/crates/netmetrics-linux/ebpf
         sh ./build.sh
-        ls -l netmetrics.bpf.o dns_filter.bpf.o
+        ls -l netmetrics.bpf.o dns_filter.bpf.o program_block.bpf.o
     )
 }
 
-# Loads both generated eBPF objects and exercises real loopback traffic. Modern kernels need
+# Loads the generated accounting and DNS objects and exercises real loopback traffic. Modern kernels need
 # BPF and PERFMON; older kernels may accept SYS_ADMIN instead. The DNS packet source also needs
 # NET_RAW. Docker's default seccomp profile may deny bpf(2), so the documented invocation lifts
 # that profile for this isolated test container.

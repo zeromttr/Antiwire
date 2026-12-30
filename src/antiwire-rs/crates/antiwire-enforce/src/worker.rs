@@ -8,8 +8,8 @@ use std::time::Duration;
 use antiwire_policy::UserRule;
 
 use crate::filter::{DohBlock, FirewallFilter};
-use crate::firew::FirewFilter;
-use crate::{EnforceError, MANAGER_PREFIX, Result, packet_filter};
+use crate::host_filter::HostFilter;
+use crate::{EnforceError, MANAGER_PREFIX, Result};
 
 const COMMAND_QUEUE_CAPACITY: usize = 256;
 
@@ -45,6 +45,7 @@ enum Command {
     IsEnforcing(SyncSender<Result<bool>>),
     CheckRules(SyncSender<Result<usize>>),
     SupportsIpv6(SyncSender<Result<bool>>),
+    SupportsApplicationRules(SyncSender<Result<bool>>),
     PersistenceRequiresRestart(SyncSender<Result<bool>>),
     TakeDrift(SyncSender<Result<Vec<String>>>),
     Shutdown,
@@ -114,10 +115,7 @@ impl EnforcementClient {
     ///
     /// Returns an error if the worker thread cannot be created.
     pub fn try_new(data_dir: &Path) -> Result<Self> {
-        Self::spawn(FirewFilter::new(
-            MANAGER_PREFIX,
-            packet_filter::on_host(data_dir),
-        ))
+        Self::spawn(HostFilter::on_host(MANAGER_PREFIX, data_dir))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -248,6 +246,12 @@ impl EnforcementClient {
         self.request(Command::SupportsIpv6)
     }
 
+    /// Whether a rule on an application can be enforced here. See
+    /// [`FirewallFilter::supports_application_rules`].
+    pub fn supports_application_rules(&self) -> Result<bool> {
+        self.request(Command::SupportsApplicationRules)
+    }
+
     pub fn persistence_requires_restart(&self) -> Result<bool> {
         self.request(Command::PersistenceRequiresRestart)
     }
@@ -374,6 +378,9 @@ fn handle(filter: &mut impl FirewallFilter, command: Command) -> bool {
         }
         Command::SupportsIpv6(reply) => {
             let _ = reply.send(Ok(filter.supports_ipv6()));
+        }
+        Command::SupportsApplicationRules(reply) => {
+            let _ = reply.send(Ok(filter.supports_application_rules()));
         }
         Command::PersistenceRequiresRestart(reply) => {
             let _ = reply.send(Ok(filter.persistence_requires_restart()));

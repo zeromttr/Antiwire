@@ -56,12 +56,14 @@ export function SettingsGeneralPanel({ set }: Props) {
               checked={settings.notifyEveryConnection}
               onCheckedChange={(v) => set.patch('notifyEveryConnection', v)}
             />
-            <ToggleRow
-              label={m.settings_signer_notifications_label()}
-              description={m.settings_signer_notifications_desc()}
-              checked={settings.notifySignerChange}
-              onCheckedChange={(v) => set.patch('notifySignerChange', v)}
-            />
+            {settings.signaturesSupported && (
+              <ToggleRow
+                label={m.settings_signer_notifications_label()}
+                description={m.settings_signer_notifications_desc()}
+                checked={settings.notifySignerChange}
+                onCheckedChange={(v) => set.patch('notifySignerChange', v)}
+              />
+            )}
           </SettingsGroup>
           <SettingsGroup
             title={m.settings_group_alerts_title()}

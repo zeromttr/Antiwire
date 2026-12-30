@@ -14,6 +14,8 @@ pub mod dns_divert;
 mod dns_hints;
 mod owner_cache;
 mod owners;
+#[cfg(target_os = "linux")]
+pub mod program_block;
 pub mod windivert;
 
 /// The backend crate for the OS this is built for, with its backend as `NativeBackend`.

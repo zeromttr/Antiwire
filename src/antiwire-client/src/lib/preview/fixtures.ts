@@ -292,6 +292,7 @@ export function createFixtures(now: number) {
     windivertEnabled: false,
     dnsBypassBlockingEnabled: false,
     windivertSupported: true,
+    signaturesSupported: true,
     geoIpEnabled: true,
     logDaemonConnections: false,
     powerUserSettingsEnabled: false,

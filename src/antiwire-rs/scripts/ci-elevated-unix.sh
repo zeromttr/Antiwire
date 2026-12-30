@@ -24,6 +24,13 @@ run() {
   cargo test "$@"
 }
 
+# Builds the eBPF objects and has the tests load them.
+build_ebpf() {
+  bash ./scripts/ci-install-ebpf-deps.sh
+  (cd "$EBPF" && sh ./build.sh)
+  export NETMETRICS_BPF_OBJECT="$ROOT/$EBPF/netmetrics.bpf.o"
+}
+
 platform="$(uname -s)"
 if [[ "$platform" == Darwin && "$SUITE" == firew ]]; then
   # firew needs PF enabled and never enables it. The daemon does, so its suite runs without
@@ -44,6 +51,8 @@ fi
 
 case "$SUITE:$platform" in
   daemon:*)
+    # Programs are blocked by one of the objects.
+    [[ "$platform" != Linux ]] || build_ebpf
     run "antiwire-enforce live firewall" -p antiwire-enforce --test live_firewall -- "${FLAGS[@]}"
     run "antiwire-enforce shutdown" -p antiwire-enforce --lib -- firew::shutdown_tests "${FLAGS[@]}"
     run "antiwire-capture live capture" -p antiwire-capture --test live_capture -- "${FLAGS[@]}"
@@ -51,9 +60,7 @@ case "$SUITE:$platform" in
       --features live-tests -- "${FLAGS[@]}"
     ;;
   netmet:Linux)
-    bash ./scripts/ci-install-ebpf-deps.sh
-    (cd "$EBPF" && sh ./build.sh)
-    export NETMETRICS_BPF_OBJECT="$ROOT/$EBPF/netmetrics.bpf.o"
+    build_ebpf
     RECOVERY=elevated_ebpf_that_cannot_start_falls_back_and_takes_over
     run "netmetrics eBPF live" --manifest-path "$NETMET" -p netmetrics --test native_linux \
       --all-features -- --skip "$RECOVERY" "${FLAGS[@]}"
@@ -71,6 +78,8 @@ case "$SUITE:$platform" in
       --features test-support -- "${FLAGS[@]}"
     run "netmetrics native Unix" --manifest-path "$NETMET" -p netmetrics --test native_unix \
       --features test-support -- "${FLAGS[@]}"
+    run "netmetrics program blocking" --manifest-path "$NETMET" -p netmetrics --test program_block \
+      -- "${FLAGS[@]}"
     # The divert is installed with nft, which a runner image does not have to carry.
     test -x /usr/sbin/nft || sudo apt-get install -y --no-install-recommends nftables
     run "netmetrics port 53 divert" --manifest-path "$NETMET" -p netmetrics --test dns_divert \

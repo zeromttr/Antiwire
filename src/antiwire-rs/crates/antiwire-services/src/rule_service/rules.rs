@@ -131,6 +131,7 @@ impl RuleService {
             .partition::<Vec<_>, _>(|rule| rule.target_type == RuleTargetKind::Country);
         Ok(RuleListing {
             enforcement_warning: self.health.lock().warning(),
+            application_rules_supported: self.supports_application_rules()?,
             rules,
             countries: country_summaries(&self.store, &countries)?,
         })

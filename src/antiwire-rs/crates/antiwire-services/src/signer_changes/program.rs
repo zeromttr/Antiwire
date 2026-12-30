@@ -2,12 +2,11 @@
 
 use std::path::Path;
 
-use antiwire_enforce::APPLICATION_RULES_SUPPORTED;
 use antiwire_policy::is_app_path_below;
 
 /// Tells which programs may be blocked. Tests script one.
 pub(super) trait Programs: Send + Sync {
-    /// Whether the program at `path` can be blocked at all.
+    /// Whether `path` is that of a program that can be blocked, where the firewall can.
     fn can_block(&self, path: &str) -> bool;
 
     /// Why the program at `path` is only blocked when the user asks, as the end of a sentence.
@@ -21,10 +20,7 @@ pub(super) struct InstalledPrograms;
 impl Programs for InstalledPrograms {
     fn can_block(&self, path: &str) -> bool {
         // What names no file, such as a service within its host, is not for the firewall to tell.
-        APPLICATION_RULES_SUPPORTED
-            && Path::new(path).is_absolute()
-            && !path.contains("::")
-            && !is_antiwire(path)
+        Path::new(path).is_absolute() && !path.contains("::") && !is_antiwire(path)
     }
 
     #[cfg(windows)]
@@ -234,8 +230,13 @@ mod tests {
     #[test]
     fn only_a_program_that_the_firewall_knows_by_its_path_can_be_blocked() {
         let own = std::env::current_exe().expect("this program");
+        let program = if cfg!(windows) {
+            r"c:\apps\app.exe"
+        } else {
+            "/opt/app/app"
+        };
         for (path, expected) in [
-            (r"c:\apps\app.exe", APPLICATION_RULES_SUPPORTED),
+            (program, true),
             (r"c:\windows\system32\svchost.exe::Dnscache", false),
             ("System", false),
             ("", false),

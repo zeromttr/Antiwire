@@ -8,6 +8,7 @@ antiwire-daemon
 antiwire-app/            the Electron client; its executable is antiwire-app/antiwire
 ebpf/netmetrics.bpf.o
 ebpf/dns_filter.bpf.o
+ebpf/program_block.bpf.o
 antiwire-daemon.service
 antiwire.desktop
 antiwire.png

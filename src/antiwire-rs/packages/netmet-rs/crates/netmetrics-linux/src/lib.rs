@@ -5,6 +5,7 @@
 #![cfg(any(target_os = "linux", test))]
 
 mod load_retry;
+mod program_path;
 
 mod dns_divert;
 #[cfg(target_os = "linux")]
@@ -19,4 +20,7 @@ mod tcp_state;
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::{LinuxBackend, active_socket_count, socket_owner_scan};
+pub use linux::{
+    BlockedTraffic, LinuxBackend, ProgramBlocker, active_socket_count, clear_program_blocks,
+    socket_owner_scan,
+};

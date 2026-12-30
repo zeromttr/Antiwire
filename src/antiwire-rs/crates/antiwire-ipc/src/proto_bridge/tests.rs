@@ -407,6 +407,13 @@ fn settings_response_reports_secrets_without_their_values() {
     assert_eq!(response.siem_auth_token, "");
 }
 
+/// Programs on Linux carry no signature, so the client offers no setting on them there.
+#[test]
+fn settings_on_signers_are_offered_only_where_programs_are_signed() {
+    let response = settings_to_proto(DaemonSetting::default(), None);
+    assert_eq!(response.signatures_supported, !cfg!(target_os = "linux"));
+}
+
 /// The client offers the `WinDivert` setting only where the daemon can use the driver, and
 /// the daemon saves it as allowed only there.
 #[test]

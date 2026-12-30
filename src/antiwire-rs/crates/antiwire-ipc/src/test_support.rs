@@ -36,6 +36,8 @@ pub struct TestService {
     pub alerts: AlertPublisher,
     /// The domain services the RPCs reach, for arranging their state.
     pub services: DomainServices,
+    /// The firewall that installs nothing.
+    pub firewall: FakeFirewall,
     /// Ends the service's streams when cancelled.
     pub shutdown: CancellationToken,
     // Last, so the store's files close before the directory is removed.
@@ -63,6 +65,7 @@ impl TestService {
             store: Arc::clone(&parts.service.store),
             alerts: parts.service.alerts.clone(),
             services: parts.service.services.clone(),
+            firewall: parts.firewall,
             shutdown: parts.service.shutdown.clone(),
             service: ServiceImpl(parts.service),
             _dir: parts.dir,
@@ -78,6 +81,7 @@ impl TestService {
 /// What a [`TestService`] is built from, for a test that serves it.
 pub(crate) struct TestParts {
     pub(crate) service: ServiceParts,
+    firewall: FakeFirewall,
     /// Holds the store's files; drop it after the service.
     pub(crate) dir: tempfile::TempDir,
 }
@@ -93,8 +97,8 @@ impl TestParts {
             Arc::clone(&store),
             Some(siem.clone()),
         );
-        let enforce =
-            EnforcementClient::with_filter(FakeFirewall::default()).expect("firewall worker");
+        let firewall = FakeFirewall::default();
+        let enforce = EnforcementClient::with_filter(firewall.clone()).expect("firewall worker");
         enforce.start().expect("start the firewall worker");
         let engine = Arc::new(RwLock::new(RuleEngine::new()));
         let rules = Arc::new(RuleService::new(
@@ -150,7 +154,11 @@ impl TestParts {
             ),
             shutdown: CancellationToken::new(),
         };
-        Self { service, dir }
+        Self {
+            service,
+            firewall,
+            dir,
+        }
     }
 }
 

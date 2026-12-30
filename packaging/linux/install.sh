@@ -13,7 +13,7 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 for f in antiwire-daemon antiwire-app/antiwire ebpf/netmetrics.bpf.o ebpf/dns_filter.bpf.o \
-  antiwire-daemon.service antiwire.desktop antiwire.png scripts/postinstall.sh; do
+  ebpf/program_block.bpf.o antiwire-daemon.service antiwire.desktop antiwire.png scripts/postinstall.sh; do
   if [ ! -e "$ROOT/$f" ]; then
     echo "error: $f not found next to install.sh" >&2
     exit 1
@@ -37,6 +37,7 @@ cp -R "$ROOT/antiwire-app" /usr/lib/antiwire
 ln -sfn /usr/lib/antiwire/antiwire /usr/bin/antiwire
 install -D -m 0644 "$ROOT/ebpf/netmetrics.bpf.o" /usr/lib/netmetrics/netmetrics.bpf.o
 install -D -m 0644 "$ROOT/ebpf/dns_filter.bpf.o" /usr/lib/netmetrics/dns_filter.bpf.o
+install -D -m 0644 "$ROOT/ebpf/program_block.bpf.o" /usr/lib/netmetrics/program_block.bpf.o
 install -D -m 0644 "$ROOT/antiwire-daemon.service" /usr/lib/systemd/system/antiwire-daemon.service
 install -D -m 0644 "$ROOT/antiwire.desktop" /usr/share/applications/antiwire.desktop
 install -D -m 0644 "$ROOT/antiwire.png" /usr/share/icons/hicolor/128x128/apps/antiwire.png

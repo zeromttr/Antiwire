@@ -10,8 +10,8 @@ use antiwire_policy::UserRule;
 #[cfg(test)]
 use antiwire_policy::{CountrySnapshot, RuleDirection, RuleSnapshot, TargetType, Verdict};
 
-use crate::firew::{self, FirewFilter};
-use crate::{DohBlock, EnforceError, EnforcementClient, FirewallFilter, Result, packet_filter};
+use crate::host_filter::{self, HostFilter};
+use crate::{DohBlock, EnforceError, EnforcementClient, FirewallFilter, Result};
 
 /// A prefix that names the rules of one test. No other test has it, and no daemon: a daemon
 /// removes every rule its prefix names when it stops, and so does a test.
@@ -41,15 +41,12 @@ impl HostFirewall {
     /// The client of a daemon with the data directory `data_dir`, not started yet. See
     /// [`EnforcementClient::try_new`].
     pub fn client(&self, data_dir: &Path) -> Result<EnforcementClient> {
-        EnforcementClient::with_filter(FirewFilter::new(
-            &self.prefix,
-            packet_filter::on_host(data_dir),
-        ))
+        EnforcementClient::with_filter(HostFilter::on_host(&self.prefix, data_dir))
     }
 
     /// Cleans up after a daemon that died. See [`crate::purge_ephemeral_rules`].
     pub fn purge_ephemeral_rules(&self, data_dir: &Path) -> Result<()> {
-        firew::purge_rules(&self.prefix, data_dir, false)
+        host_filter::purge_rules(&self.prefix, data_dir, false)
     }
 }
 
@@ -60,6 +57,13 @@ pub struct FakeFirewall {
     state: Arc<Mutex<FirewallState>>,
 }
 
+/// What the firewall cannot do.
+#[derive(Default)]
+struct Lacks {
+    ipv6: bool,
+    application_rules: bool,
+}
+
 type Script = Box<dyn FnMut() -> Result<()> + Send>;
 
 #[derive(Default)]
@@ -68,7 +72,7 @@ struct FirewallState {
     on_start: Option<Script>,
     on_stop: Option<Script>,
     fail_cleanup: bool,
-    ipv4_only: bool,
+    lacks: Lacks,
     repairs: usize,
     rules: BTreeMap<i32, UserRule>,
     doh: Option<DohBlock>,
@@ -151,7 +155,12 @@ impl FakeFirewall {
     }
 
     pub fn set_ipv4_only(&self, enabled: bool) {
-        self.lock().ipv4_only = enabled;
+        self.lock().lacks.ipv6 = enabled;
+    }
+
+    /// Has it be one that cannot tell programs apart.
+    pub fn take_application_rules_away(&self) {
+        self.lock().lacks.application_rules = true;
     }
 
     /// Fails the next `count` calls whose [event](Self::events) starts with `event`.
@@ -260,7 +269,11 @@ impl FirewallFilter for FakeFirewall {
     }
 
     fn supports_ipv6(&self) -> bool {
-        !self.lock().ipv4_only
+        !self.lock().lacks.ipv6
+    }
+
+    fn supports_application_rules(&self) -> bool {
+        !self.lock().lacks.application_rules
     }
 
     fn check_rules(&mut self) -> Result<usize> {

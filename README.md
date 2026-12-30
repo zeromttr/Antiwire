@@ -39,7 +39,7 @@ Antiwire is at version `0.1.2` and under active development.
 | --- | --- | --- | --- | --- |
 | Windows x64 | ETW (falls back to IP Helper) | Windows Firewall (falls back to WFP) | Yes | WinDivert, once you turn it on. Without it, such queries can be blocked (WFP), also once you turn that on |
 | Windows ARM64 | ETW (falls back to IP Helper) | Windows Firewall (falls back to WFP) | Yes | None. Such queries can be blocked (WFP), once you turn that on |
-| Linux | eBPF (falls back to procfs) | nftables (falls back to iptables) | No | nftables (falls back to iptables) |
+| Linux | eBPF (falls back to procfs) | nftables (falls back to iptables) | eBPF, on Linux 5.11 or later | nftables (falls back to iptables) |
 | macOS | PKTAP | PF | No | PF |
 
 On Windows, naming the app behind each connection works best on Windows 11 24H2 and
@@ -74,9 +74,21 @@ a rule on an IPv6 address is refused there, and the blocks Antiwire builds itsel
 DNS-over-HTTPS resolvers and on countries, leave their IPv6 addresses out and say so in the log.
 
 nftables, iptables and PF match addresses and ports, not the program that opened a
-connection. So on Linux and macOS Antiwire shows what each application does, but cannot block
-one, and the app leaves those controls out. Rules on domains, addresses and countries work on
-every platform.
+connection. So on macOS Antiwire shows what each application does, but cannot block one, and the
+app leaves those controls out. Rules on domains, addresses and countries work on every platform.
+
+On Linux, Antiwire blocks applications with eBPF programs of its own, beside the firewall:
+
+- They need Linux 5.11 or later, built with BTF, and control groups version 2, as current
+  distributions have them. Without those Antiwire cannot block an application, and the app leaves
+  the controls out once the firewall was started.
+- A blocked program cannot connect, and what it already has open goes silent. It still reaches
+  services on the same computer.
+- A program is its executable. A block on an interpreter covers every script it runs, and a script
+  cannot be blocked by itself.
+- Packets that a program builds itself, through a packet socket, are not covered. That takes root
+  or `CAP_NET_RAW`.
+- A socket that systemd opened for a service is covered within a minute of the service's start.
 
 A rule on an address never covers this computer's own loopback range (`127.0.0.0/8` and
 `::1`), so blocking a wide range such as `0.0.0.0/0` does not cut programs off from services
@@ -113,8 +125,8 @@ another signer, without a signature, or with one that is invalid or not trusted,
 you and lists the program under Alerts. There you trust the new signer, acknowledge the program and
 keep expecting the earlier signer, or block it. Programs on Linux carry no signature to check.
 
-Blocking such programs without asking first is off until you turn it on, in Settings under
-"Firewall", and exists on Windows only:
+Blocking one, whether you do it or Antiwire does, is only possible on Windows. Doing it without
+asking first is off until you turn it on, in Settings under "Firewall":
 
 - The block covers every connection of the program at that path, in both directions, even if you
   allowed the application. It stays until you lift it, even if the original program comes back.

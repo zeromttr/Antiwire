@@ -504,6 +504,10 @@ impl FirewallFilter for FirewFilter {
         !self.caps.ipv4_only
     }
 
+    fn supports_application_rules(&self) -> bool {
+        firew_rs::APPLICATION_MATCHERS_SUPPORTED
+    }
+
     fn persistence_requires_restart(&self) -> bool {
         self.rules_end_with_process && self.is_enforcing()
     }

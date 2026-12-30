@@ -44,7 +44,7 @@ export function SettingsFirewallPanel({ set, settings }: Props) {
         />
       </SettingsGroup>
 
-      {applicationRulesSupported && (
+      {settings.signaturesSupported && applicationRulesSupported && (
         <SettingsGroup
           title={m.signer_review_title()}
           description={m.settings_group_signers_desc()}

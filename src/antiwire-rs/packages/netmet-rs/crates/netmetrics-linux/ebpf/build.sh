@@ -29,21 +29,14 @@ if [ -n "$MULTIARCH" ] && [ -d "/usr/include/$MULTIARCH" ]; then
   MULTIARCH_INCLUDE="-I/usr/include/$MULTIARCH"
 fi
 
-# shellcheck disable=SC2086
-"$CLANG" \
-  -g -O2 -target bpf \
-  -D"__TARGET_ARCH_${ARCH}" \
-  -I. \
-  -I/usr/include \
-  $MULTIARCH_INCLUDE \
-  -c netmetrics.bpf.c \
-  -o netmetrics.bpf.o
-
-"$CLANG" \
-  -g -O2 -target bpf \
-  -D"__TARGET_ARCH_${ARCH}" \
-  -I. \
-  -I/usr/include \
-  $MULTIARCH_INCLUDE \
-  -c dns_filter.bpf.c \
-  -o dns_filter.bpf.o
+for object in netmetrics dns_filter program_block; do
+  # shellcheck disable=SC2086
+  "$CLANG" \
+    -g -O2 -target bpf \
+    -D"__TARGET_ARCH_${ARCH}" \
+    -I. \
+    -I/usr/include \
+    $MULTIARCH_INCLUDE \
+    -c "$object.bpf.c" \
+    -o "$object.bpf.o"
+done

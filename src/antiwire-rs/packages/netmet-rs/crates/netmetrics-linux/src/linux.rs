@@ -16,9 +16,11 @@ use std::time::Duration;
 mod ebpf;
 mod process;
 mod procfs;
+mod program_block;
 
 use procfs::ProcfsListing;
 pub use procfs::{active_socket_count, socket_owner_scan};
+pub use program_block::{BlockedTraffic, ProgramBlocker, clear_leftover as clear_program_blocks};
 
 const CAP_SYS_ADMIN: u32 = 21;
 const CAP_BPF: u32 = 39;
@@ -52,7 +54,7 @@ impl Backend for LinuxBackend {
             match dns_sniffer::spawn(
                 sink.clone(),
                 MAX_FLOWS,
-                find_dns_filter_object(configured_object().as_deref()).as_deref(),
+                find_companion_object(DNS_FILTER_OBJECT, configured_object().as_deref()).as_deref(),
             ) {
                 Ok(sniffer) => Some(sniffer),
                 Err(error) => {
@@ -222,25 +224,25 @@ fn find_bpf_object(configured: Option<PathBuf>) -> Option<PathBuf> {
     }
 }
 
-/// Where the DNS socket filter belongs beside the `configured` accounting object: in its
+/// Where the object called `name` belongs beside the `configured` accounting object: in its
 /// directory, when that path names a file. A path that names no file has nothing beside
 /// it: an empty one would mean the working directory and a directory would mean its
 /// parent, and neither is a place the configuration named.
-fn dns_filter_beside(configured: &Path) -> Option<PathBuf> {
+fn companion_beside(configured: &Path, name: &str) -> Option<PathBuf> {
     configured
         .is_file()
         .then_some(configured)
         .and_then(Path::parent)
-        .map(|directory| directory.join(DNS_FILTER_OBJECT))
+        .map(|directory| directory.join(name))
 }
 
-/// The DNS socket filter: the one beside the `configured` accounting object, see
-/// [`dns_filter_beside`], and otherwise the installed one.
-fn find_dns_filter_object(configured: Option<&Path>) -> Option<PathBuf> {
+/// The object called `name` that belongs with the accounting object: the one beside the
+/// `configured` accounting object, see [`companion_beside`], and otherwise the installed one.
+fn find_companion_object(name: &str, configured: Option<&Path>) -> Option<PathBuf> {
     configured
-        .and_then(dns_filter_beside)
+        .and_then(|configured| companion_beside(configured, name))
         .filter(|path| path.is_file())
-        .or_else(|| installed_object(DNS_FILTER_OBJECT))
+        .or_else(|| installed_object(name))
 }
 
 /// The object called `name` where a package or an install script puts it, or beside this
@@ -270,7 +272,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_dns_filter_is_found_beside_a_configured_object_that_is_a_file() {
+    fn a_companion_is_found_beside_a_configured_object_that_is_a_file() {
+        let beside = |configured: &Path| companion_beside(configured, DNS_FILTER_OBJECT);
+        let find = |configured: &Path| find_companion_object(DNS_FILTER_OBJECT, Some(configured));
         let directory = env::temp_dir().join(format!("netmetrics-filter-{}", std::process::id()));
         let nested = directory.join("nested");
         fs::create_dir_all(&nested).expect("create directories");
@@ -279,20 +283,20 @@ mod tests {
         fs::write(&filter, b"filter").expect("write filter");
 
         // The accounting object is not there, as before a test or an upgrade installs it.
-        let place_beside_missing = dns_filter_beside(&object);
-        let beside_missing = find_dns_filter_object(Some(&object));
+        let place_beside_missing = beside(&object);
+        let beside_missing = find(&object);
         let accounting = find_bpf_object(Some(object.clone()));
         // A directory's parent holds a filter.
-        let place_beside_directory = dns_filter_beside(&nested);
-        let beside_directory = find_dns_filter_object(Some(&nested));
+        let place_beside_directory = beside(&nested);
+        let beside_directory = find(&nested);
         fs::write(&object, b"object").expect("write object");
-        let place_beside_file = dns_filter_beside(&object);
-        let beside_file = find_dns_filter_object(Some(&object));
+        let place_beside_file = beside(&object);
+        let beside_file = find(&object);
         fs::remove_dir_all(&directory).expect("remove directory");
 
         // Where the filter is looked for, whether or not one is there.
         assert_eq!(
-            dns_filter_beside(Path::new("")),
+            beside(Path::new("")),
             None,
             "an empty path names no file: the working directory is not beside it"
         );

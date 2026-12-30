@@ -12,19 +12,14 @@
 /// recognisably ours.
 pub(crate) const MANAGER_PREFIX: &str = "antiwire";
 
-/// Whether a rule on an application can be enforced on this system.
-///
-/// Such a rule becomes a firewall rule that matches the program, which only the Windows
-/// firewall backends have. Elsewhere it is refused when it is added, so the API says so
-/// up front and the client offers none.
-pub const APPLICATION_RULES_SUPPORTED: bool = firew_rs::APPLICATION_MATCHERS_SUPPORTED;
-
 mod country;
 mod error;
 mod filter;
 mod firew;
+mod host_filter;
 mod mapping;
 mod packet_filter;
+mod program_rules;
 mod worker;
 
 use std::path::Path;
@@ -46,7 +41,7 @@ pub use worker::{EnforcementClient, RejectedRule};
 ///
 /// Returns an error when the firewall backend cannot be opened or a removal fails.
 pub fn purge_ephemeral_rules(data_dir: &Path) -> Result<()> {
-    firew::purge_rules(MANAGER_PREFIX, data_dir, false)
+    host_filter::purge_rules(MANAGER_PREFIX, data_dir, false)
 }
 
 /// Removes only the firewall rules a dead daemon left that must not outlive
@@ -58,7 +53,7 @@ pub fn purge_ephemeral_rules(data_dir: &Path) -> Result<()> {
 ///
 /// Returns an error when the firewall backend cannot be opened or a removal fails.
 pub fn purge_resolver_dependent_rules(data_dir: &Path) -> Result<()> {
-    firew::purge_rules(MANAGER_PREFIX, data_dir, true)
+    host_filter::purge_rules(MANAGER_PREFIX, data_dir, true)
 }
 
 #[cfg(any(test, feature = "test-support"))]

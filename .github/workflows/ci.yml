@@ -345,6 +345,7 @@ jobs:
           path: |
             src/antiwire-rs/packages/netmet-rs/crates/netmetrics-linux/ebpf/netmetrics.bpf.o
             src/antiwire-rs/packages/netmet-rs/crates/netmetrics-linux/ebpf/dns_filter.bpf.o
+            src/antiwire-rs/packages/netmet-rs/crates/netmetrics-linux/ebpf/program_block.bpf.o
           if-no-files-found: error
 
   bun:

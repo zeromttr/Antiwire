@@ -282,11 +282,13 @@ describe('settings', () => {
       notifyEveryConnection: true,
       aiApiKeySet: true,
       windivertSupported: true,
+      signaturesSupported: true,
       hostsBlocklistLastUpdated: '2026-01-01',
     });
     expect(dto.clearAiApiKey).toBe(false);
     expect(dto.aiApiKeySet).toBe(true);
     expect(dto.windivertSupported).toBe(true);
+    expect(dto.signaturesSupported).toBe(true);
     expect(dto.hostsBlocklistLastUpdated).toBe('2026-01-01');
 
     const parsed = settingsSchema.parse({ ...dto, clearSiemAuthToken: true, extra: 'dropped' });
@@ -295,6 +297,7 @@ describe('settings', () => {
     expect('hostsBlocklistLastUpdated' in request).toBe(false);
     expect('aiApiKeySet' in request).toBe(false);
     expect('windivertSupported' in request).toBe(false);
+    expect('signaturesSupported' in request).toBe(false);
     expect('extra' in request).toBe(false);
   });
 });
