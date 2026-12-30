@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Antiwire Application Filter</string>
+	<key>CFBundleExecutable</key>
+	<string>antiwire-application-filter-extension</string>
+	<!-- The bundle's folder has this name, and the application asks macOS for it by this name:
+	     EXTENSION_IDENTIFIER in antiwire-application-filter. -->
+	<key>CFBundleIdentifier</key>
+	<string>com.antiwire.application-filter.extension</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Antiwire Application Filter</string>
+	<key>CFBundlePackageType</key>
+	<string>SYSX</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@BUILD@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>Antiwire uses this to block the applications you choose from the network.</string>
+	<key>NetworkExtension</key>
+	<dict>
+		<!-- It has to start with an application group of the extension. -->
+		<key>NEMachServiceName</key>
+		<string>@TEAM@.com.antiwire.application-filter.extension</string>
+		<key>NEProviderClasses</key>
+		<dict>
+			<key>com.apple.networkextension.filter-data</key>
+			<string>AntiwireFilterDataProvider</string>
+		</dict>
+	</dict>
+</dict>
+</plist>
