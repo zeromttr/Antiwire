@@ -23,6 +23,7 @@ use antiwire_store::Store;
 use parking_lot::RwLock;
 
 use super::{NewCountryBlock, NewRule, RuleService};
+use crate::program_checks::tests::checks_by;
 
 use antiwire_enforce::test_support::FakeFirewall;
 
@@ -53,11 +54,16 @@ fn harness() -> Harness {
     let domain_rule_changes = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&domain_rule_changes);
     let signatures = Arc::new(ScriptedSignatures::default());
-    let service = RuleService::new(Arc::clone(&store), Arc::clone(&engine), enforce, publisher)
-        .with_signatures(Arc::clone(&signatures) as Arc<dyn SignatureVerifier>)
-        .on_domain_rule_change(move || {
-            counted.fetch_add(1, Ordering::SeqCst);
-        });
+    let service = RuleService::new(
+        Arc::clone(&store),
+        Arc::clone(&engine),
+        enforce,
+        publisher,
+        checks_by(Arc::clone(&signatures) as Arc<dyn SignatureVerifier>),
+    )
+    .on_domain_rule_change(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
     firewall.forget_events();
     Harness {
         _file: file,

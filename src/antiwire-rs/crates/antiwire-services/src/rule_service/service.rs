@@ -2,16 +2,14 @@
 
 use std::sync::Arc;
 
-use antiwire_code_signing::SignatureVerifier;
 use antiwire_enforce::EnforcementClient;
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_policy::{RuleEngine, RuleTargetKind};
 use antiwire_store::{FirewallRule, Store, StoreError};
 use parking_lot::{Mutex, MutexGuard, RwLock};
-use tokio_util::sync::CancellationToken;
 
 use super::error::{Result, RuleServiceError};
-use crate::bounded_verifier::BoundedVerifier;
+use crate::program_checks::ProgramChecks;
 
 /// Owns the user's firewall rules: what is saved, what the policy engine
 /// evaluates, and what the native firewall enforces, kept in agreement. Also
@@ -23,7 +21,7 @@ pub struct RuleService {
     pub(super) alerts: AlertPublisher,
     pub(super) health: Mutex<super::load::Health>,
     /// Tells who signed the program a rule is on.
-    pub(super) signatures: Arc<dyn SignatureVerifier>,
+    pub(super) checks: Arc<ProgramChecks>,
     /// Held for the whole of every change and every listing. A change spans
     /// the store, the engine, and the firewall, each with its own lock;
     /// without this, two changes could interleave between them, and a
@@ -61,6 +59,7 @@ impl RuleService {
         engine: Arc<RwLock<RuleEngine>>,
         enforce: EnforcementClient,
         alerts: AlertPublisher,
+        checks: Arc<ProgramChecks>,
     ) -> Self {
         Self {
             store,
@@ -68,8 +67,7 @@ impl RuleService {
             enforce,
             alerts,
             health: Mutex::default(),
-            // Not cut short at shutdown: a rule whose program was not checked stays behind.
-            signatures: Arc::new(BoundedVerifier::new(CancellationToken::new())),
+            checks,
             gate: Mutex::new(()),
             domain_rule_changed: Box::new(|| {}),
         }
@@ -84,13 +82,6 @@ impl RuleService {
     #[must_use]
     pub fn on_domain_rule_change(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.domain_rule_changed = Box::new(hook);
-        self
-    }
-
-    /// Has `signatures` tell who signed a program, in place of the operating system.
-    #[cfg(test)]
-    pub(crate) fn with_signatures(mut self, signatures: Arc<dyn SignatureVerifier>) -> Self {
-        self.signatures = signatures;
         self
     }
 

@@ -6,7 +6,6 @@
 //! that was refused a rule would vouch for the one after it.
 
 use std::fmt;
-use std::path::Path;
 
 use antiwire_code_signing::{Comparison, Finding, Signer, UnknownReason, Verification};
 use antiwire_policy::{RuleTargetKind, TargetType, Verdict, app_rule_identity, same_app_path};
@@ -20,7 +19,7 @@ use super::service::RuleService;
 ///
 /// Displays as the end of a sentence that begins with the new version.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HeldAllow {
+pub(crate) enum HeldAllow {
     /// The program the rule was given to had no signer on record to compare with.
     NoSignerOnRecord,
     /// The new version is signed by someone else.
@@ -105,10 +104,10 @@ impl RuleService {
     /// Records who has signed the program the allow `rule` is on, and returns that. The rule
     /// is left as it was when it could not be told.
     ///
-    /// Reads the whole program, so it is not to be called with the gate held.
+    /// Can read the whole program, so it is not to be called with the gate held.
     pub(super) fn record_signer(&self, rule: &FirewallRule) -> Result<RuleSigner> {
-        let path = Path::new(&rule.target_value);
-        let check = self.signatures.verify(path);
+        let path = &rule.target_value;
+        let check = self.checks.check(path);
         let _gate = self.hold_gate();
         let signer = signer_to_record(&self.still_valid(path, check));
         if signer != RuleSigner::Unchecked {
@@ -137,11 +136,9 @@ impl RuleService {
 
     /// What `check` found about the program at `path`, unless the program has been replaced
     /// since.
-    pub(super) fn still_valid(&self, path: &Path, check: Verification) -> Finding {
+    pub(super) fn still_valid(&self, path: &str, check: Verification) -> Finding {
         // Only a signer vouches for a program, so only that must not be of an earlier one.
-        if matches!(check.finding, Finding::Verified(_))
-            && !self.signatures.is_current(path, &check)
-        {
+        if matches!(check.finding, Finding::Verified(_)) && !self.checks.is_current(path, &check) {
             Finding::Unknown(UnknownReason::Changed)
         } else {
             check.finding

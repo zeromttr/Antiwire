@@ -8,15 +8,14 @@ use antiwire_dns::DnsInterceptorSlot;
 use antiwire_enforce::EnforcementClient;
 use antiwire_events::{AlertPublisher, CollectorHealth, NotificationHub, TrafficStreamingHub};
 use antiwire_flow::{
-    AppIdResolver, AppRuleRetargeter, DnsBlockRecorder, FlowProcessor, FlowTracker, HistoryWriter,
-    ProgramObserver,
+    AppIdResolver, DnsBlockRecorder, FlowProcessor, FlowTracker, HistoryWriter, ProgramObserver,
 };
 use antiwire_geo::{GeoIpLookup, OuiResolver};
 use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_services::{
-    ApplicationHistoryService, DomainServices, DomainServicesParts, LookupClients, RuleService,
-    ServiceContext, SignerChangeService,
+    ApplicationHistoryService, DomainServices, DomainServicesParts, LookupClients, ProgramChecks,
+    ProgramUseService, RuleService, ServiceContext, SignerChangeService,
 };
 use antiwire_store::{DaemonSetting, SettingsFeed, Store};
 use antiwire_tuning::{DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, UPDATE_CHECK_INTERVAL_HOURS};
@@ -28,8 +27,7 @@ use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::application_recorder::ApplicationRecorder;
-use crate::rule_retarget::RuleRetargeter;
+use crate::program_watch::ProgramWatch;
 
 /// Live handles shared between gRPC, collectors, and schedulers.
 pub(crate) struct DaemonContext {
@@ -54,9 +52,7 @@ pub(crate) struct DaemonContext {
     /// Cancelled once, at shutdown; every background service stops on it.
     pub(crate) shutdown: CancellationToken,
     /// Joined at shutdown.
-    pub(crate) rule_retargeter: Arc<RuleRetargeter>,
-    /// Joined at shutdown.
-    pub(crate) application_recorder: Arc<ApplicationRecorder>,
+    pub(crate) program_watch: Arc<ProgramWatch>,
 }
 
 impl DaemonContext {
@@ -71,56 +67,56 @@ fn rule_service(
     engine: &Arc<RwLock<RuleEngine>>,
     enforce: &EnforcementClient,
     alerts: &AlertPublisher,
+    checks: &Arc<ProgramChecks>,
 ) -> RuleService {
     RuleService::new(
         Arc::clone(store),
         Arc::clone(engine),
         enforce.clone(),
         alerts.clone(),
+        Arc::clone(checks),
     )
     // The system's resolver may hold the answer a changed rule replaces.
     .on_domain_rule_change(antiwire_dns::forget_cached_answers)
 }
 
-/// What becomes of the programs that the flow layer reports.
-struct ApplicationWatch {
+/// The services that follow the programs of each application, and what reports programs to them.
+struct ProgramServices {
+    rules: Arc<RuleService>,
     history: Arc<ApplicationHistoryService>,
     changes: Arc<SignerChangeService>,
-    retargeter: Arc<RuleRetargeter>,
-    recorder: Arc<ApplicationRecorder>,
+    watch: Arc<ProgramWatch>,
 }
 
-impl ApplicationWatch {
+impl ProgramServices {
     fn start(
         store: &Arc<Store>,
-        rules: &Arc<RuleService>,
+        engine: &Arc<RwLock<RuleEngine>>,
+        enforce: &EnforcementClient,
         alerts: &AlertPublisher,
         shutdown: &CancellationToken,
     ) -> Self {
+        let checks = Arc::new(ProgramChecks::new(shutdown.clone()));
+        let rules = Arc::new(rule_service(store, engine, enforce, alerts, &checks));
         let changes = Arc::new(SignerChangeService::new(
             Arc::clone(store),
-            Arc::clone(rules),
+            Arc::clone(&rules),
             alerts.clone(),
-            shutdown.clone(),
+            Arc::clone(&checks),
         ));
-        let history = Arc::new(ApplicationHistoryService::new(
-            Arc::clone(store),
-            shutdown.clone(),
+        let history = Arc::new(ApplicationHistoryService::new(Arc::clone(store), checks));
+        let uses = Arc::new(ProgramUseService::new(
+            Arc::clone(&rules),
+            Arc::clone(&history),
+            Arc::clone(&changes),
+            alerts.clone(),
         ));
+        let watch = ProgramWatch::spawn(&uses, Arc::clone(&rules), Arc::clone(&changes), shutdown);
         Self {
-            retargeter: Arc::new(RuleRetargeter::spawn(
-                Arc::clone(rules),
-                Arc::clone(&changes),
-                alerts.clone(),
-                shutdown.clone(),
-            )),
-            recorder: Arc::new(ApplicationRecorder::spawn(
-                Arc::clone(&history),
-                Arc::clone(&changes),
-                shutdown.clone(),
-            )),
+            rules,
             history,
             changes,
+            watch: Arc::new(watch),
         }
     }
 }
@@ -144,20 +140,18 @@ pub(crate) fn assemble_daemon_context(
         Arc::clone(&store),
         Some(siem.clone()),
     );
-    let rule_service = Arc::new(rule_service(&store, &rule_engine, &enforce, &alerts));
     // Empty until the `GeoIP` service loads the database at start.
     let geo = Arc::new(ArcSwap::from_pointee(GeoIpLookup::new()));
     let shutdown = CancellationToken::new();
-    let ApplicationWatch {
+    let ProgramServices {
+        rules,
         history: application_history,
         changes: signer_changes,
-        retargeter: rule_retargeter,
-        recorder: application_recorder,
-    } = ApplicationWatch::start(&store, &rule_service, &alerts, &shutdown);
+        watch: program_watch,
+    } = ProgramServices::start(&store, &rule_engine, &enforce, &alerts, &shutdown);
     let app_resolver = Arc::new(
         AppIdResolver::new(Arc::clone(&store), alerts.clone(), siem.clone())
-            .with_rule_retargeter(Arc::clone(&rule_retargeter) as Arc<dyn AppRuleRetargeter>)
-            .with_program_observer(Arc::clone(&application_recorder) as Arc<dyn ProgramObserver>),
+            .with_program_observer(Arc::clone(&program_watch) as Arc<dyn ProgramObserver>),
     );
     let collector_health = Arc::new(CollectorHealth::default());
     let history = HistoryWriter::start(
@@ -196,7 +190,7 @@ pub(crate) fn assemble_daemon_context(
             data_paths,
             shutdown: shutdown.clone(),
         },
-        rules: rule_service,
+        rules,
         application_history,
         signer_changes,
         engine: rule_engine,
@@ -226,8 +220,7 @@ pub(crate) fn assemble_daemon_context(
         updates,
         settings: settings_feed,
         shutdown,
-        rule_retargeter,
-        application_recorder,
+        program_watch,
     }))
 }
 

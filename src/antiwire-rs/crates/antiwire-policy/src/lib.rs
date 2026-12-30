@@ -16,7 +16,8 @@ mod rule_engine;
 mod rule_index;
 
 pub use app_identity::{
-    AppIdentity, AppKind, UNKNOWN_APP_NAME, app_rule_identity, is_app_path_below, same_app_path,
+    AppIdentity, AppKind, UNKNOWN_APP_NAME, app_path_key, app_rule_identity, is_app_path_below,
+    same_app_path,
 };
 pub use blocklist::{BlocklistBuilder, PreparedBlocklist};
 pub use blocklist_catalog::{

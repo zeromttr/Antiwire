@@ -6,12 +6,12 @@ mod judge;
 mod program;
 mod review;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use antiwire_code_signing::{Finding, SignatureVerifier, UnknownReason, Verification};
+use antiwire_code_signing::{Finding, UnknownReason, Verification};
 use antiwire_events::AlertPublisher;
 use antiwire_store::{AcceptedBy, NewSignerChange, SignerChange, Store, StoreError};
 use antiwire_tuning::{
@@ -19,9 +19,8 @@ use antiwire_tuning::{
 };
 use moka::sync::Cache;
 use time::OffsetDateTime;
-use tokio_util::sync::CancellationToken;
 
-use crate::bounded_verifier::BoundedVerifier;
+use crate::program_checks::ProgramChecks;
 use crate::recorded_signature::{Conclusion, finding_on_record};
 use crate::rule_service::{ProgramAllows, RuleService};
 use alert::Consequences;
@@ -40,7 +39,7 @@ pub struct SignerChangeService {
     store: Arc<Store>,
     rules: Arc<RuleService>,
     alerts: AlertPublisher,
-    signatures: Arc<dyn SignatureVerifier>,
+    checks: Arc<ProgramChecks>,
     programs: Arc<dyn Programs>,
     /// The programs of an application with a signer that could not be checked, by path.
     unchecked: Cache<String, Unchecked>,
@@ -54,43 +53,36 @@ struct Unchecked {
 }
 
 impl SignerChangeService {
-    /// A check that is being made when `shutdown` is cancelled is given up on.
     #[must_use]
     pub fn new(
         store: Arc<Store>,
         rules: Arc<RuleService>,
         alerts: AlertPublisher,
-        shutdown: CancellationToken,
+        checks: Arc<ProgramChecks>,
     ) -> Self {
-        let signatures = Arc::new(BoundedVerifier::new(shutdown));
-        Self::with_programs(
-            store,
-            rules,
-            alerts,
-            signatures,
-            Arc::new(InstalledPrograms),
-        )
+        Self::with_programs(store, rules, alerts, checks, Arc::new(InstalledPrograms))
     }
 
     fn with_programs(
         store: Arc<Store>,
         rules: Arc<RuleService>,
         alerts: AlertPublisher,
-        signatures: Arc<dyn SignatureVerifier>,
+        checks: Arc<ProgramChecks>,
         programs: Arc<dyn Programs>,
     ) -> Self {
         Self {
             store,
             rules,
             alerts,
-            signatures,
+            checks,
             programs,
             unchecked: Cache::new(CHECKED_PROGRAMS_CACHE_CAP),
         }
     }
 
     /// Takes in that `check` was made of the program at `path`, which the application `app_id`
-    /// ran at `seen_at`. A program that is to be blocked is blocked before the user is told.
+    /// ran at `seen_at`, and returns whether that is a change, which the user is told of here.
+    /// A program that is to be blocked is blocked before that.
     ///
     /// Waits until an alert it gives rise to is saved, so it is not to be called where traffic
     /// is processed.
@@ -98,22 +90,23 @@ impl SignerChangeService {
     /// # Errors
     ///
     /// A store failure. The program is judged again the next time it is seen.
-    pub fn observe(
+    pub(crate) fn observe(
         &self,
         app_id: i32,
         path: &str,
         check: &Verification,
         seen_at: OffsetDateTime,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let accepted = self.store.accepted_signature(app_id)?;
         let baseline_revision = accepted.as_ref().map_or(0, |accepted| accepted.revision);
         let found = Conclusion::of(&check.finding);
         let certain = match judge(accepted.as_ref(), &check.finding) {
-            Judgement::Nothing => return Ok(()),
+            Judgement::Nothing => return Ok(false),
             Judgement::Expected => {
                 self.unchecked.invalidate(path);
                 self.lift_if_vindicated(app_id, path, check)?;
-                return self.store.recover_unchecked_program(app_id, path);
+                self.store.recover_unchecked_program(app_id, path)?;
+                return Ok(false);
             }
             Judgement::Accept => {
                 if let Some(found) = found {
@@ -126,9 +119,9 @@ impl SignerChangeService {
                         seen_at,
                     )?;
                 }
-                return Ok(());
+                return Ok(false);
             }
-            Judgement::Unchecked if !self.stays_unchecked(path, seen_at) => return Ok(()),
+            Judgement::Unchecked if !self.stays_unchecked(path, seen_at) => return Ok(false),
             Judgement::Unchecked => false,
             Judgement::Changed { certain } => certain,
         };
@@ -149,13 +142,13 @@ impl SignerChangeService {
                 None => known.found.is_none(),
             })?;
         let Some(recorded) = recorded else {
-            return Ok(());
+            return Ok(false);
         };
         let blocking = self.block_if_due(&recorded.change, check)?;
         if recorded.is_news || blocking == Blocking::Blocked {
             self.tell(&recorded.change, blocking)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Raises the alerts that an earlier run of the daemon did not get to save.
@@ -168,20 +161,6 @@ impl SignerChangeService {
             .list_unalerted_signer_changes()?
             .iter()
             .try_for_each(|change| self.tell(change, Blocking::Nothing))
-    }
-
-    /// Whether a program of `app_id` that `finding` is about counts as signed otherwise than
-    /// expected, so that the user is told of it here.
-    ///
-    /// # Errors
-    ///
-    /// A store failure.
-    pub fn is_change(&self, app_id: i32, finding: &Finding) -> Result<bool, StoreError> {
-        let accepted = self.store.accepted_signature(app_id)?;
-        Ok(matches!(
-            judge(accepted.as_ref(), finding),
-            Judgement::Changed { .. }
-        ))
     }
 
     /// Notes that the program at `path` could not be checked, and returns whether that has been

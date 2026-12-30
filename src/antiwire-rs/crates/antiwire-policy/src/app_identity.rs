@@ -200,6 +200,17 @@ fn current_platform() -> Platform {
     }
 }
 
+/// The program path `path` in the one spelling that every other for the same path comes down to,
+/// to look it up by. Windows paths are case-insensitive; elsewhere case distinguishes files.
+#[must_use]
+pub fn app_path_key(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_ascii_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
+
 /// Compare exact rule paths with the platform's case convention.
 #[must_use]
 pub fn same_app_path(a: &str, b: &str) -> bool {

@@ -21,8 +21,6 @@ pub use program_block::ProgramBlockState;
 pub use request::{
     CountryRuleSummary, CountrySelector, NewCountryBlock, NewRule, RuleListing, RuleSelector,
 };
-pub use retarget::RetargetOutcome;
 pub use rules::DomainBlock;
 pub use service::RuleService;
-pub use signer::HeldAllow;
-pub(crate) use signer::ProgramAllows;
+pub(crate) use signer::{HeldAllow, ProgramAllows};

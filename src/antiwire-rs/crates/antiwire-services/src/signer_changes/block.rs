@@ -1,7 +1,5 @@
 //! Blocking a program that is certainly not by the signer expected, and lifting that again.
 
-use std::path::Path;
-
 use antiwire_code_signing::Verification;
 use antiwire_events::{Alert, AlertKind, Severity};
 use antiwire_policy::{display_text, same_app_path};
@@ -54,7 +52,7 @@ impl SignerChangeService {
         let path = change.app_path.as_str();
         if !settings.block_signer_change
             || !settings.uses_packet_rules()
-            || !self.signatures.is_current(Path::new(path), check)
+            || !self.checks.is_current(path, check)
         {
             return Ok(Blocking::Nothing);
         }
@@ -98,9 +96,7 @@ impl SignerChangeService {
         }) else {
             return Ok(());
         };
-        if change.sha256.is_none()
-            || change.sha256 != self.signatures.sha256(Path::new(path), check)
-        {
+        if change.sha256.is_none() || change.sha256 != self.checks.sha256(path, check) {
             return Ok(());
         }
         match self.rules.unblock_program(change.id, true) {

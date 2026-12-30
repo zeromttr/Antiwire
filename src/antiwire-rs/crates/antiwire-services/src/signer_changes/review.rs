@@ -1,7 +1,5 @@
 //! What the user sees of a change, and what they decide.
 
-use std::path::Path;
-
 use antiwire_code_signing::{Finding, Verification};
 use antiwire_store::{
     AcceptedBy, AcceptedSignature, SignatureStatus, SignerBlock, SignerChange, SignerChangeState,
@@ -213,7 +211,7 @@ impl SignerChangeService {
     /// Blocks are left in place.
     fn accept(&self, change: &SignerChange) -> Result<Verification, SignerDecisionError> {
         let now = OffsetDateTime::now_utc();
-        let check = self.signatures.verify(Path::new(&change.app_path));
+        let check = self.checks.check_anew(&change.app_path);
         let found = Conclusion::of(&check.finding);
         let Some(found) = found.filter(|found| found.is_of(change, &check)) else {
             // The user is to decide on what is there now.
