@@ -14,22 +14,30 @@ impl Reported {
     }
 
     /// The process that is the `number`th to start, by the one before it, with `line`.
-    fn start(&self, number: u32, executable: &str, line: Option<&str>) -> Owner {
-        let pid = NO_SUCH_PID - number;
+    fn start(&self, number: u32, executable: &str, line: &str) -> Owner {
+        let owner = self.start_unread(number, executable);
+        self.launch(number, line);
+        owner
+    }
+
+    /// As [`Self::start`], before it is known how the process was started.
+    fn start_unread(&self, number: u32, executable: &str) -> Owner {
         let start_ts = netmetrics_core::unix_now_ms() - 10_000 + u64::from(number) * 1_000;
         let name = executable_name(executable);
-        let process = process(pid, executable, &name, start_ts);
+        let process = process(NO_SUCH_PID - number, executable, &name, start_ts);
         let seen = timestamp_of(start_ts);
         self.0.owners().report_start(process.clone(), seen);
-        self.0.owners().report_launch(
-            pid,
-            Launch {
-                parent: pid + 1,
-                command_line: line.map(str::to_owned),
-            },
-            Instant::now(),
-        );
         Owner::from(process)
+    }
+
+    /// Reports that the `number`th process was started with `line`.
+    fn launch(&self, number: u32, line: &str) {
+        let pid = NO_SUCH_PID - number;
+        let launch = Launch {
+            parent: pid + 1,
+            command_line: Some(line.to_owned()),
+        };
+        self.0.owners().report_launch(pid, launch, Instant::now());
     }
 
     fn run_of(&self, owner: &Owner) -> Option<Arc<ScriptRun>> {
@@ -55,17 +63,9 @@ fn a_script_is_named_with_the_processes_that_led_to_it() {
     let reported = Reported::new();
     let (terminal, shell, bun) = (app_path("terminal"), app_path("pwsh"), app_path("bun"));
     let script = script_path("test.mjs");
-    reported.start(1, &terminal, Some("terminal"));
-    reported.start(
-        2,
-        &shell,
-        Some("pwsh -NoLogo -File build.ps1 --token hunter2"),
-    );
-    let owner = reported.start(
-        3,
-        &bun,
-        Some(&format!(r#"bun run "{script}" --key hunter2"#)),
-    );
+    reported.start(1, &terminal, "terminal");
+    reported.start(2, &shell, "pwsh -NoLogo -File build.ps1 --token hunter2");
+    let owner = reported.start(3, &bun, &format!(r#"bun run "{script}" --key hunter2"#));
 
     let run = reported.run_of(&owner).expect("a script");
     assert_eq!(
@@ -91,11 +91,11 @@ fn a_script_is_named_with_the_processes_that_led_to_it() {
 fn a_parent_that_hosts_others_keeps_its_path() {
     let reported = Reported::new();
     let host = app_path("svchost");
-    let service = reported.start(1, &host, Some("svchost -k netsvcs"));
+    let service = reported.start(1, &host, "svchost -k netsvcs");
     let pid = service.pid().expect("a PID");
     let hosted = "Schedule (svchost.exe)";
     reported.0.label(pid, &format!("{host}::Schedule"), hosted);
-    let owner = reported.start(2, &app_path("node"), Some("node a.js"));
+    let owner = reported.start(2, &app_path("node"), "node a.js");
     let run = reported.run_of(&owner).expect("a script");
     let expected = ScriptParent {
         name: hosted.to_owned(),
@@ -110,8 +110,8 @@ fn a_program_built_from_a_script_is_named_by_what_built_it() {
     let reported = Reported::new();
     let script = script_path("main.go");
     let built = app_path("go-build1/exe/main");
-    reported.start(1, &app_path("go"), Some(&format!("go run {script}")));
-    let owner = reported.start(2, &built, Some("main x.go"));
+    reported.start(1, &app_path("go"), &format!("go run {script}"));
+    let owner = reported.start(2, &built, "main x.go");
     let run = reported.run_of(&owner).expect("a script");
     assert_eq!(
         (run.script.runtime.as_str(), run.script.path.as_str()),
@@ -123,8 +123,8 @@ fn a_program_built_from_a_script_is_named_by_what_built_it() {
     let built = app_path("rust-script/binaries/release/fetch_63007e22");
     let script = script_path("fetch.rs");
     let line = format!("rust-script -d time {script} --key hunter2");
-    reported.start(1, &app_path("rust-script"), Some(&line));
-    let owner = reported.start(2, &built, Some("fetch_63007e22 --key hunter2"));
+    reported.start(1, &app_path("rust-script"), &line);
+    let owner = reported.start(2, &built, "fetch_63007e22 --key hunter2");
     let run = reported.run_of(&owner).expect("a script");
     assert_eq!(
         (run.script.runtime.as_str(), run.script.path.as_str()),
@@ -132,8 +132,8 @@ fn a_program_built_from_a_script_is_named_by_what_built_it() {
     );
 
     let alone = Reported::new();
-    alone.start(1, &app_path("explorer"), Some("explorer"));
-    let owner = alone.start(2, &built, Some("main"));
+    alone.start(1, &app_path("explorer"), "explorer");
+    let owner = alone.start(2, &built, "main");
     assert_eq!(
         alone.run_of(&owner),
         None,
@@ -146,8 +146,8 @@ fn a_program_built_from_a_script_is_named_by_what_built_it() {
 fn a_part_of_an_app_is_named_by_what_started_it() {
     let reported = Reported::new();
     let (electron, script) = (app_path("electron"), script_path("main.js"));
-    let part = Some("electron --type=utility --utility-sub-type=network");
-    reported.start(1, &electron, Some(&format!("electron {script} hunter2")));
+    let part = "electron --type=utility --utility-sub-type=network";
+    reported.start(1, &electron, &format!("electron {script} hunter2"));
     let owner = reported.start(2, &electron, part);
     let run = reported.run_of(&owner).expect("a script");
     assert_eq!(run.script.path, script);
@@ -161,7 +161,7 @@ fn a_part_of_an_app_is_named_by_what_started_it() {
 fn only_a_runtime_that_runs_something_has_a_script() {
     let reported = Reported::new();
     let script = |number, program: &str, line| {
-        let owner = reported.start(number, &app_path(program), Some(line));
+        let owner = reported.start(number, &app_path(program), line);
         reported.run_of(&owner).map(|run| run.script.clone())
     };
     assert_eq!(script(1, "app", "app test.mjs"), None);
@@ -175,9 +175,9 @@ fn only_a_runtime_that_runs_something_has_a_script() {
 fn what_cannot_be_read_yet_is_asked_for_again() {
     let reported = Reported::new();
     let node = app_path("node");
-    let owner = reported.start(1, &node, None);
+    let owner = reported.start_unread(1, &node);
     assert_eq!(reported.run_of(&owner), None);
-    let owner = reported.start(1, &node, Some("node late.js"));
+    reported.launch(1, "node late.js");
     assert_eq!(
         reported
             .run_of(&owner)
@@ -187,11 +187,30 @@ fn what_cannot_be_read_yet_is_asked_for_again() {
     );
 }
 
+/// Netmet reports how a process was started after the process itself.
+#[test]
+fn a_built_program_is_asked_for_again_until_its_starter_is_known() {
+    let reported = Reported::new();
+    let script = script_path("late.go");
+    reported.start_unread(1, &app_path("go"));
+    let owner = reported.start_unread(2, &app_path("go-build1/exe/late"));
+    assert_eq!(
+        reported.run_of(&owner),
+        None,
+        "nothing says what started it"
+    );
+    reported.launch(2, "late");
+    assert_eq!(reported.run_of(&owner), None, "nor what that was to run");
+    reported.launch(1, &format!("go run {script}"));
+    let run = reported.run_of(&owner).expect("a script");
+    assert_eq!(run.script.path, script);
+}
+
 #[test]
 fn a_chain_of_processes_ends() {
     let reported = Reported::new();
     let owner = (1..=9)
-        .map(|number| reported.start(number, &app_path("sh"), Some("sh a.sh")))
+        .map(|number| reported.start(number, &app_path("sh"), "sh a.sh"))
         .last()
         .expect("the last");
     let run = reported.run_of(&owner).expect("a script");
