@@ -12,6 +12,7 @@ import { PowerUserWarningDialog } from '#lib/components/settings/dialogs/PowerUs
 import type { SettingsSection } from '#lib/components/settings/form/settings-form';
 import { SettingsAiPanel } from '#lib/components/settings/SettingsAiPanel.tsx';
 import { SettingsDnsPanel } from '#lib/components/settings/SettingsDnsPanel.tsx';
+import { SettingsFirewallPanel } from '#lib/components/settings/SettingsFirewallPanel.tsx';
 import { SettingsForwardingPanel } from '#lib/components/settings/SettingsForwardingPanel.tsx';
 import { SettingsGeneralPanel } from '#lib/components/settings/SettingsGeneralPanel.tsx';
 import { SettingsNetworkPanel } from '#lib/components/settings/SettingsNetworkPanel.tsx';
@@ -38,6 +39,7 @@ const SECTIONS: Record<SettingsSection, { title: () => string; description: () =
     description: m.settings_notifications_intro,
   },
   Activity: { title: m.settings_activity_title, description: m.settings_activity_intro },
+  Firewall: { title: m.nav_firewall, description: m.settings_firewall_intro },
   DNS: { title: m.settings_nav_dns, description: m.settings_dns_intro },
   AI: { title: m.settings_ai_title, description: m.settings_ai_intro },
   'Network Mapping': {
@@ -104,6 +106,8 @@ export default function SettingsPage() {
       case 'Notifications':
       case 'Activity':
         return <SettingsGeneralPanel set={set} />;
+      case 'Firewall':
+        return <SettingsFirewallPanel set={set} settings={settings} />;
       case 'DNS':
         return <SettingsDnsPanel set={set} settings={settings} />;
       case 'AI':

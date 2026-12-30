@@ -76,6 +76,7 @@ const settings: SettingsDto = {
   notifyNewApp: true,
   notifyThreatDetected: true,
   notifySignerChange: true,
+  blockSignerChange: false,
   persistRulesOffline: false,
   privateRelayCompatibility: false,
   windivertEnabled: false,

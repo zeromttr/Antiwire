@@ -12,12 +12,14 @@ mod country_tests;
 #[cfg(test)]
 mod policy_trait_tests;
 #[cfg(test)]
+mod program_block_tests;
+#[cfg(test)]
 mod tests;
 
 use ahash::{AHashMap, AHashSet};
 
 use crate::blocklist::BlocklistEngine;
-use crate::rule::{CountrySnapshot, RuleSnapshot};
+use crate::rule::{CountrySnapshot, ProgramBlock, RuleSnapshot};
 use crate::rule_index::{AppRules, IpRules};
 
 use boot_gate::BlocklistBootGate;
@@ -40,6 +42,8 @@ pub struct RuleEngine {
     /// Application rules that block. Only a block carries over to another
     /// version, so with none the version-family lookup is skipped.
     app_block_rules: usize,
+    program_blocks: AHashMap<i32, ProgramBlock>,
+    blocked_programs: AppRules<u64>,
     dns_rules: DnsIndex,
     ip_rules: IpRules,
     country_ip_rules: IpRules,
@@ -63,6 +67,8 @@ impl RuleEngine {
             app_rules: AHashMap::new(),
             app_rules_normalized: AHashMap::new(),
             app_block_rules: 0,
+            program_blocks: AHashMap::new(),
+            blocked_programs: AHashMap::new(),
             dns_rules: DnsIndex::default(),
             ip_rules: IpRules::new(),
             country_ip_rules: IpRules::new(),
@@ -105,16 +111,18 @@ impl RuleEngine {
         self.app_rules = AHashMap::new();
         self.app_rules_normalized = AHashMap::new();
         self.app_block_rules = 0;
+        self.program_blocks = AHashMap::new();
+        self.blocked_programs = AHashMap::new();
         self.dns_rules = DnsIndex::default();
         self.ip_rules = IpRules::new();
         self.country_ip_rules = IpRules::new();
         self.country_rules = AHashMap::new();
     }
 
-    /// Number of logical rules.
+    /// Number of logical rules the user made.
     ///
     /// A country counts once, not once per network, so the figure matches what
-    /// the user sees in the rules list.
+    /// the user sees in the rules list. A [`ProgramBlock`] is not in that list.
     #[must_use]
     pub fn rule_count(&self) -> usize {
         self.rules_by_id.len() + self.country_rules.len()

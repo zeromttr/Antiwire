@@ -210,6 +210,16 @@ pub fn same_app_path(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether `path` is somewhere below `folder`, with the platform's case convention.
+#[must_use]
+pub fn is_app_path_below(path: &str, folder: &str) -> bool {
+    let is_separator = |c| std::path::is_separator(c);
+    let folder = folder.trim_end_matches(is_separator);
+    path.get(..folder.len())
+        .is_some_and(|start| same_app_path(start, folder))
+        && path[folder.len()..].starts_with(is_separator)
+}
+
 /// Normalizes an executable path by erasing version-shaped segments.
 ///
 /// Components keep their literal spelling so unrelated install roots stay
@@ -670,6 +680,29 @@ fn utf8_char_len(byte: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_holds_what_is_below_it_and_nothing_else() {
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        let path = |parts: &[&str]| parts.join(sep);
+        let folder = path(&["C:", "Apps", "One"]);
+        for (parts, expected) in [
+            (&["C:", "Apps", "One", "app.exe"][..], true),
+            (&["C:", "Apps", "One", "bin", "app.exe"], true),
+            (&["c:", "apps", "one", "app.exe"], cfg!(windows)),
+            (&["C:", "Apps", "One"], false),
+            (&["C:", "Apps", "One Two", "app.exe"], false),
+            (&["C:", "Apps", "app.exe"], false),
+        ] {
+            let program = path(parts);
+            assert_eq!(is_app_path_below(&program, &folder), expected, "{program}");
+            assert_eq!(
+                is_app_path_below(&program, &format!("{folder}{sep}")),
+                expected,
+                "{program}"
+            );
+        }
+    }
 
     #[test]
     fn lookup_keys_match_stored_keys_even_when_buffers_spill() {

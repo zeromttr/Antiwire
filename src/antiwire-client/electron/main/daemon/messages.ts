@@ -270,6 +270,10 @@ export interface SignerChange {
   lastSeen: number;
   allowRulesHere: number;
   allowRulesOfOthers: number;
+  /** `ProgramBlockState` by name; a number when the daemon sends one this proto does not know. */
+  block: string | number;
+  canBlock: boolean;
+  neverBlock: boolean;
 }
 
 export interface SignerDecisionRequest {

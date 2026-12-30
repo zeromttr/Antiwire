@@ -293,6 +293,8 @@ export interface SettingsDto {
   notifyNewApp: boolean;
   notifyThreatDetected: boolean;
   notifySignerChange: boolean;
+  /** Whether a program that is certainly signed by someone else is blocked without asking. */
+  blockSignerChange: boolean;
   persistRulesOffline: boolean;
   /** Experimental, offered on macOS only: the daemon loads no packet filter rules. */
   privateRelayCompatibility: boolean;

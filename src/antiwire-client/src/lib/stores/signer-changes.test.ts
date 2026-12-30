@@ -6,7 +6,8 @@ import { deferred, foundation, installStoreFixture, settle, stub } from './store
 
 installStoreFixture();
 
-const change = (id: number) => ({ id, revision: 1 }) as SignerChange;
+const change = (id: number, block: SignerChange['block'] = 'none') =>
+  ({ id, revision: 1, block }) as SignerChange;
 
 let daemon: ReturnType<typeof foundation>;
 let store: SignerChangesStore;
@@ -61,6 +62,24 @@ test('a decision reads the changes again, and the rules when they were given awa
   await settle();
   expect(decided).toHaveBeenLastCalledWith(change(1), 'trust_signer', true);
   expect(ruleReads).toHaveBeenCalledTimes(before + 1);
+});
+
+test('every block is removed, even after one that cannot be', async () => {
+  let saved = [change(1, 'installed'), change(2), change(3, 'failed'), change(4, 'inactive')];
+  stub('getSignerChanges', async () => saved);
+  await daemon.connect();
+  const decided = stub('decideSignerChange', async ({ id }: Pick<SignerChange, 'id'>) => {
+    if (id === 1) throw new Error('the firewall is busy');
+    saved = saved.filter((item) => item.id !== id);
+  });
+  await expect(store.removeBlocks()).rejects.toThrow('busy');
+  await settle();
+  expect(decided.mock.calls.map(([{ id }, decision]) => [id, decision])).toEqual([
+    [1, 'remove_block'],
+    [3, 'remove_block'],
+    [4, 'remove_block'],
+  ]);
+  expect(ids()).toEqual([1, 2]);
 });
 
 test('a refused decision says why and shows what is there now', async () => {

@@ -1,4 +1,4 @@
-//! Filter conditions and the native buffers they point into.
+//! Filter conditions, their weight, and the native buffers they point into.
 
 use std::ptr;
 
@@ -11,8 +11,9 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE,
     FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0,
     FWP_CONDITION_VALUE0_0, FWP_DATA_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_MATCH_TYPE,
-    FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
-    FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
+    FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8,
+    FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0,
+    FWP_VALUE0_0,
 };
 
 use super::ERROR_SUCCESS;
@@ -200,6 +201,54 @@ pub(super) fn map_filter_action(action: Action) -> FWP_ACTION_TYPE {
     }
 }
 
+/// The highest of the 16 ranges WFP divides the weights of a sublayer into. It
+/// weighs a filter without a range somewhere in the lowest one.
+///
+/// Within a sublayer the first matching filter that permits or blocks decides,
+/// and the heaviest filter comes first.
+/// <https://learn.microsoft.com/windows/win32/fwp/filter-weight-assignment>
+/// <https://learn.microsoft.com/windows/win32/fwp/filter-arbitration>
+const FIRST_WEIGHT_RANGE: u8 = 15;
+
+/// Whether the filters of `rule` go ahead of every other. A block on an
+/// application does, so that it wins over an allow rule that matches the traffic
+/// more closely, as it does in Windows Firewall.
+pub(super) fn goes_first(rule: &Rule) -> bool {
+    rule.action() != Action::Allow && rule.application_path().is_some()
+}
+
+/// The weight a filter of `rule` asks for: ahead of every filter without a
+/// range, or whatever WFP derives from its conditions (`FWP_EMPTY`).
+pub(super) fn weight_of(rule: &Rule) -> FWP_VALUE0 {
+    if goes_first(rule) {
+        FWP_VALUE0 {
+            r#type: FWP_UINT8,
+            Anonymous: FWP_VALUE0_0 {
+                uint8: FIRST_WEIGHT_RANGE,
+            },
+        }
+    } else {
+        FWP_VALUE0::default()
+    }
+}
+
+/// Whether WFP weighs `filter` in the first range. The range number is the
+/// four high-order bits of the 64-bit weight in use.
+///
+/// # Safety
+///
+/// `filter.effectiveWeight` must have a valid tagged union with live nested
+/// allocations.
+unsafe fn is_weighed_first(filter: &FWPM_FILTER0) -> bool {
+    let weight = &filter.effectiveWeight;
+    if weight.r#type != FWP_UINT64 {
+        return false;
+    }
+    // SAFETY: FWP_UINT64 selects the pointer to the live 64-bit weight.
+    unsafe { weight.Anonymous.uint64.as_ref() }
+        .is_some_and(|weight| weight >> 60 == u64::from(FIRST_WEIGHT_RANGE))
+}
+
 /// A filter condition as WFP lists it, reduced to the kinds this backend writes.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ListedCondition {
@@ -219,13 +268,14 @@ pub(super) enum ListedCondition {
     Foreign,
 }
 
-/// What one filter enforces: its layer, its action, and its conditions in a
-/// fixed order. The rule encoded in a filter's name is only a claim; this is
-/// what WFP actually applies.
+/// What one filter enforces: its layer, its action, whether it goes ahead of
+/// the other filters, and its conditions in a fixed order. The rule encoded in
+/// a filter's name is only a claim; this is what WFP actually applies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FilterShape {
     pub(super) layer: windows::core::GUID,
     pub(super) action: FWP_ACTION_TYPE,
+    pub(super) first: bool,
     pub(super) conditions: Vec<ListedCondition>,
 }
 
@@ -233,12 +283,14 @@ impl FilterShape {
     pub(super) fn new(
         layer: windows::core::GUID,
         action: FWP_ACTION_TYPE,
+        first: bool,
         mut conditions: Vec<ListedCondition>,
     ) -> Self {
         conditions.sort();
         Self {
             layer,
             action,
+            first,
             conditions,
         }
     }
@@ -262,7 +314,9 @@ impl FilterShape {
             }
             _ => vec![ListedCondition::Foreign],
         };
-        Self::new(filter.layerKey, filter.action.r#type, conditions)
+        // SAFETY: The weight belongs to the same live page.
+        let first = unsafe { is_weighed_first(filter) };
+        Self::new(filter.layerKey, filter.action.r#type, first, conditions)
     }
 
     /// Drops the bytes of app-id conditions, for when the expected id cannot

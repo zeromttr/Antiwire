@@ -20,6 +20,7 @@ function app(overrides: Partial<FirewallAppRow>): FirewallAppRow {
     bytesSent: 0,
     conns: 0,
     ruleLabel: 'ALLOWED',
+    signerBlocked: false,
     allow: true,
     ...overrides,
   };

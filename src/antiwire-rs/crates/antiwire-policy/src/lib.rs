@@ -15,7 +15,9 @@ mod rule;
 mod rule_engine;
 mod rule_index;
 
-pub use app_identity::{AppIdentity, AppKind, UNKNOWN_APP_NAME, app_rule_identity, same_app_path};
+pub use app_identity::{
+    AppIdentity, AppKind, UNKNOWN_APP_NAME, app_rule_identity, is_app_path_below, same_app_path,
+};
 pub use blocklist::{BlocklistBuilder, PreparedBlocklist};
 pub use blocklist_catalog::{
     SYSTEM_HOSTS_LIST_ID, SyncTarget, blocklist_sync_allow_hosts, is_builtin_list_id,
@@ -27,7 +29,8 @@ pub use hosts::{HostsParser, HostsParserMode};
 pub use normalize::{normalize_rule, parse_ip_net};
 pub use recent::RecentLru;
 pub use rule::{
-    CountrySnapshot, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType, UserRule, Verdict,
+    CountrySnapshot, ProgramBlock, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType,
+    UserRule, Verdict,
 };
 pub use rule_engine::{
     AI_BLOCK_LABEL, DnsPolicyView, DomainBlockSource, DomainDecision, FIREWALL_RULE_LABEL,

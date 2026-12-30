@@ -5,13 +5,24 @@ use antiwire_policy::display_text;
 use antiwire_store::{SignatureStatus, SignerChange};
 
 use crate::recorded_signature::finding_on_record;
-use crate::rule_service::ProgramAllows;
+use crate::rule_service::{ProgramAllows, ProgramBlockState};
 
 /// Most characters of the path that are shown, so that what comes after it is never cut off.
-const MAX_PATH_CHARS: usize = 512;
+pub(super) const MAX_PATH_CHARS: usize = 512;
 
-/// The alert for `change`, about a program that `allows` matter to.
-pub(super) fn alert(change: &SignerChange, allows: ProgramAllows) -> Alert {
+/// What a change means for the traffic of its program.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Consequences {
+    /// The allow rules that matter to the program.
+    pub(super) allows: ProgramAllows,
+    /// The block on the program, if there is one.
+    pub(super) block: Option<ProgramBlockState>,
+    /// Why the program was not blocked although the settings ask for that.
+    pub(super) spared: Option<&'static str>,
+}
+
+/// The alert for `change`.
+pub(super) fn alert(change: &SignerChange, consequences: Consequences) -> Alert {
     let status = change.found.as_ref().map(|found| found.status);
     let title = match status {
         None => "Application Signature Could Not Be Checked",
@@ -48,8 +59,27 @@ pub(super) fn alert(change: &SignerChange, allows: ProgramAllows) -> Alert {
             message.push("It could not be confirmed that this is the same publisher.".to_owned());
         }
     }
-    if allows.here > 0 {
-        message.push("An allow rule on this path stays in place.".to_owned());
+    let Consequences {
+        allows,
+        block,
+        spared,
+    } = consequences;
+    match block {
+        Some(ProgramBlockState::Installed) => {
+            message.push("It is blocked until you lift that.".to_owned());
+        }
+        Some(ProgramBlockState::Failed) => {
+            message.push("It could not be blocked. Antiwire will try again.".to_owned());
+        }
+        Some(ProgramBlockState::Inactive) => message
+            .push("Its block is not in effect while Private Relay compatibility is on.".to_owned()),
+        None if allows.here > 0 => {
+            message.push("An allow rule on this path stays in place.".to_owned());
+        }
+        None => {}
+    }
+    if let Some(reason) = spared {
+        message.push(format!("It was not blocked, because {reason}."));
     }
     if allows.held > 0 {
         message.push("Allow rules given to another version were not moved to it.".to_owned());

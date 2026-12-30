@@ -107,17 +107,6 @@ export function SettingsGeneralPanel({ set }: Props) {
             />
           </SettingsGroup>
           <SettingsGroup
-            title={m.settings_group_rules_title()}
-            description={m.settings_group_rules_desc()}
-          >
-            <ToggleRow
-              label={m.settings_persist_rules_label()}
-              description={m.settings_persist_rules_desc()}
-              checked={settings.persistRulesOffline}
-              onCheckedChange={(v) => set.patch('persistRulesOffline', v)}
-            />
-          </SettingsGroup>
-          <SettingsGroup
             title={m.settings_group_history_title()}
             description={m.settings_group_history_desc()}
           >

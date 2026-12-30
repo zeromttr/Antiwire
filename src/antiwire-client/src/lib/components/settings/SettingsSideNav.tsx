@@ -7,6 +7,7 @@ import {
   RefreshCw,
   Satellite,
   Settings,
+  Shield,
   ShieldCheck,
   Sparkles,
   type LucideIcon,
@@ -26,6 +27,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'General', label: m.settings_appearance_title, icon: Settings },
   { id: 'Notifications', label: m.settings_notifications_title, icon: Bell },
   { id: 'Activity', label: m.settings_activity_title, icon: Database },
+  { id: 'Firewall', label: m.nav_firewall, icon: Shield },
   { id: 'DNS', label: m.settings_nav_dns, icon: ShieldCheck },
   { id: 'AI', label: m.settings_nav_ai, icon: Sparkles },
   { id: 'Network Mapping', label: m.settings_nav_network_mapping, icon: Radar },
@@ -47,7 +49,7 @@ export const SettingsSideNav = memo(function SettingsSideNav({ section, onselect
         const active = section === item.id;
         return (
           <Fragment key={item.id}>
-            {(item.id === 'General' || item.id === 'DNS') && (
+            {(item.id === 'General' || item.id === 'Firewall') && (
               <div className={styles.groupLabel}>
                 {item.id === 'General' ? m.settings_local_group() : m.settings_security_group()}
               </div>

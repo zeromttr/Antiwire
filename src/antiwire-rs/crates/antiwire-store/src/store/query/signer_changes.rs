@@ -1,16 +1,18 @@
 //! The signature each application is expected to carry, and programs that carry another.
 
-use antiwire_policy::same_app_path;
+use std::collections::HashMap;
+
+use antiwire_policy::{RuleDirection, RuleTargetKind, Verdict, same_app_path};
 use rusqlite::OptionalExtension;
 use time::OffsetDateTime;
 
 use crate::error::Result;
 use crate::models::{
-    AcceptedBy, AcceptedSignature, NewSignerChange, RecordedSignature, SignatureStatus,
-    SignerChange, SignerChangeState, to_unix_nanos,
+    AcceptedBy, AcceptedSignature, NewSignerChange, RecordedChange, RecordedSignature,
+    SignatureStatus, SignerBlock, SignerChange, SignerChangeState, format_timestamp, to_unix_nanos,
 };
 use crate::store::{
-    LISTED_DECISION_LIMIT, RESOLVED_SIGNER_CHANGE_LIMIT, get_stored, get_unix_nanos,
+    LISTED_DECISION_LIMIT, RESOLVED_SIGNER_CHANGE_LIMIT, get_stored, get_unix_nanos, row_id_to_i32,
 };
 
 macro_rules! select_changes {
@@ -18,7 +20,7 @@ macro_rules! select_changes {
         concat!(
             "SELECT id, app_id, app_path, baseline_revision, previous_status, previous_signer_key,
                     status, signer_key, sha256, certain, first_seen, last_seen, state, revision,
-                    alerted
+                    block, alerted
              FROM application_signer_changes ",
             $clause
         )
@@ -58,11 +60,14 @@ impl crate::store::Store {
         })
     }
 
-    /// The changes nobody has decided on, and the latest of those that were, the latest first.
+    /// The changes nobody has decided on, those whose program is blocked, and the latest of
+    /// those that were decided on, the latest first.
     pub fn list_signer_changes(&self) -> Result<Vec<SignerChange>> {
         self.db.query_map(
             select_changes!(
-                "WHERE state = 'open' OR id IN (
+                "WHERE state = 'open'
+                 OR id IN (SELECT signer_change_id FROM firewall_rules)
+                 OR id IN (
                      SELECT id FROM application_signer_changes
                      WHERE state IN ('accepted', 'acknowledged')
                      ORDER BY id DESC LIMIT ?1
@@ -135,19 +140,20 @@ impl crate::store::Store {
         Ok(acknowledged > 0)
     }
 
-    /// Records `change`, and returns it when the user has not been told of it.
+    /// Records `change`, and returns what is on record for the program now. That is an earlier
+    /// change when the program was last found the same way, for which `is_same` holds, and
+    /// compared with the same expectation.
     ///
-    /// It is no news when the program was last found the same way, for which `is_same` holds,
-    /// and compared with the same expectation.
-    /// A change that was still open is superseded by it when it is about this program, or
-    /// about another version of the application by the same signer.
+    /// A change that was still open is superseded when it is about this program, or about
+    /// another version of the application by the same signer. A block on this program stays,
+    /// and belongs to the new change.
     ///
     /// Records nothing when another signature has been accepted since the program was compared.
     pub fn record_signer_change(
         &self,
         change: &NewSignerChange,
         is_same: impl Fn(&SignerChange) -> bool,
-    ) -> Result<Option<SignerChange>> {
+    ) -> Result<Option<RecordedChange>> {
         let seen_at = to_unix_nanos(change.seen_at);
         self.db.transaction(|tx| {
             if baseline_of(tx, change.app_id)? != change.baseline_revision {
@@ -155,7 +161,7 @@ impl crate::store::Store {
             }
             let earlier: Vec<(SignerChange, bool)> = tx
                 .prepare_cached(select_changes!("WHERE app_id = ?1 ORDER BY id DESC"))?
-                .query_map([change.app_id], |row| Ok((map_change(row)?, row.get(14)?)))?
+                .query_map([change.app_id], |row| Ok((map_change(row)?, row.get(15)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             let is_here = |known: &SignerChange| same_app_path(&known.app_path, &change.app_path);
             if let Some((known, _)) = earlier.iter().find(|(known, _)| is_here(known))
@@ -169,7 +175,14 @@ impl crate::store::Store {
                      WHERE id = ?1",
                     rusqlite::params![known.id, seen_at],
                 )?;
-                return Ok(None);
+                return Ok(Some(RecordedChange {
+                    change: tx.query_row(
+                        select_changes!("WHERE id = ?1"),
+                        [known.id],
+                        map_change,
+                    )?,
+                    is_news: false,
+                }));
             }
 
             let mut alerted = false;
@@ -184,9 +197,9 @@ impl crate::store::Store {
                 "INSERT INTO application_signer_changes
                      (app_id, app_path, baseline_revision, previous_status, previous_signer_key,
                       status, signer_key, sha256, certain, first_seen, last_seen, state, revision,
-                      alerted)
+                      alerted, block)
                  SELECT a.id, ?2, ?3, s.status, NULLIF(a.signature_fingerprint, ''),
-                        ?4, ?5, ?6, ?7, ?8, ?8, ?9, 1, ?10
+                        ?4, ?5, ?6, ?7, ?8, ?8, ?9, 1, ?10, ?11
                  FROM applications a LEFT JOIN application_signers s ON s.app_id = a.id
                  WHERE a.id = ?1",
                 rusqlite::params![
@@ -203,12 +216,30 @@ impl crate::store::Store {
                     seen_at,
                     SignerChangeState::Open.as_str(),
                     alerted,
+                    change.block_due.then_some(SignerBlock::Due.as_str()),
                 ],
             )?;
             let id = tx.last_insert_rowid();
+            for (known, _) in earlier.iter().filter(|(known, _)| is_here(known)) {
+                let taken_over = tx.execute(
+                    "UPDATE firewall_rules SET signer_change_id = ?2 WHERE signer_change_id = ?1",
+                    [known.id, id],
+                )?;
+                if taken_over > 0 {
+                    tx.execute(
+                        "UPDATE application_signer_changes SET block = ?2 WHERE id = ?1",
+                        rusqlite::params![id, SignerBlock::Lasting.as_str()],
+                    )?;
+                }
+            }
             tx.execute(
                 "DELETE FROM application_signer_changes
-                 WHERE app_id = ?1 AND state <> ?2 AND id NOT IN (
+                 WHERE app_id = ?1 AND state <> ?2
+                 AND NOT EXISTS (
+                     SELECT 1 FROM firewall_rules
+                     WHERE signer_change_id = application_signer_changes.id
+                 )
+                 AND id NOT IN (
                      SELECT id FROM application_signer_changes
                      WHERE app_id = ?1 AND state <> ?2
                      ORDER BY id DESC LIMIT ?3
@@ -219,15 +250,134 @@ impl crate::store::Store {
                     RESOLVED_SIGNER_CHANGE_LIMIT
                 ],
             )?;
-            if alerted {
-                return Ok(None);
-            }
-            Ok(Some(tx.query_row(
-                select_changes!("WHERE id = ?1"),
-                [id],
-                map_change,
-            )?))
+            let change = tx.query_row(select_changes!("WHERE id = ?1"), [id], map_change)?;
+            Ok(Some(RecordedChange {
+                change,
+                is_news: !alerted,
+            }))
         })
+    }
+
+    /// Saves a block on the program of the change `id`, as a rule on `path`, the normalized
+    /// spelling of its path. A rule that blocks that program already is taken over. A lasting
+    /// block is a decision, and the change needs no other.
+    ///
+    /// Returns the id of the rule. `None` when the change is no longer at `revision` or
+    /// answers for its program no more.
+    pub fn save_program_block(
+        &self,
+        id: i64,
+        revision: i64,
+        path: &str,
+        block: SignerBlock,
+        now: OffsetDateTime,
+    ) -> Result<Option<i32>> {
+        self.db.transaction(|tx| {
+            let change = tx
+                .query_row(select_changes!("WHERE id = ?1"), [id], map_change)
+                .optional()?
+                .filter(|change| change.revision == revision && change.state.stands());
+            let Some(change) = change else {
+                return Ok(None);
+            };
+            let kind = RuleTargetKind::ProgramBlock.as_str();
+            let known: Option<i32> = tx
+                .query_row(
+                    "UPDATE firewall_rules SET signer_change_id = ?3
+                     WHERE target_type = ?1 AND target_value = ?2 RETURNING id",
+                    rusqlite::params![kind, path, id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let rule_id = if let Some(known) = known {
+                known
+            } else {
+                tx.execute(
+                    "INSERT INTO firewall_rules
+                         (target_type, target_value, action, direction, created_at,
+                          signer_change_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        kind,
+                        path,
+                        Verdict::Block.as_str(),
+                        RuleDirection::Both.as_str(),
+                        format_timestamp(now),
+                        id,
+                    ],
+                )?;
+                row_id_to_i32(tx.last_insert_rowid())?
+            };
+            let state = match block {
+                SignerBlock::Lasting => SignerChangeState::Acknowledged,
+                SignerBlock::Due | SignerBlock::Automatic | SignerBlock::Removed => change.state,
+            };
+            tx.execute(
+                "UPDATE application_signer_changes SET block = ?2, state = ?3,
+                     revision = revision + 1
+                 WHERE id = ?1",
+                rusqlite::params![id, block.as_str(), state.as_str()],
+            )?;
+            Ok(Some(rule_id))
+        })
+    }
+
+    /// Notes that the block of the change `id` was lifted, by the user or because the program
+    /// turned out to be `as_expected`.
+    pub fn note_program_unblocked(&self, id: i64, as_expected: bool) -> Result<()> {
+        self.db.execute(
+            "UPDATE application_signer_changes
+             SET block = ?2, state = IIF(?3, ?4, state), revision = revision + 1
+             WHERE id = ?1",
+            rusqlite::params![
+                id,
+                SignerBlock::Removed.as_str(),
+                as_expected,
+                SignerChangeState::Recovered.as_str()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The rule that blocks the program of each change, by the id of the change.
+    pub fn list_program_blocks(&self) -> Result<HashMap<i64, i32>> {
+        let rows = self.db.query_map(
+            "SELECT signer_change_id, id FROM firewall_rules WHERE signer_change_id IS NOT NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// The changes of `app_id` whose program is blocked.
+    pub fn list_blocked_changes(&self, app_id: i32) -> Result<Vec<SignerChange>> {
+        self.db.query_map(
+            select_changes!(
+                "WHERE app_id = ?1 AND id IN (SELECT signer_change_id FROM firewall_rules)
+                 ORDER BY id"
+            ),
+            [app_id],
+            map_change,
+        )
+    }
+
+    /// Whether the programs of `app_id` are never to be blocked without asking.
+    pub fn is_never_blocked(&self, app_id: i32) -> Result<bool> {
+        let never = self.db.query_optional(
+            "SELECT never_block FROM applications WHERE id = ?1",
+            [app_id],
+            |row| row.get(0),
+        )?;
+        Ok(never.unwrap_or(false))
+    }
+
+    /// Notes whether the programs of `app_id` are never to be blocked without asking.
+    pub fn set_never_blocked(&self, app_id: i32, never: bool) -> Result<()> {
+        self.db.execute(
+            "UPDATE applications SET never_block = ?2 WHERE id = ?1",
+            rusqlite::params![app_id, never],
+        )?;
+        Ok(())
     }
 
     /// Marks what could not be checked about the program at `app_path` as past, now that it
@@ -355,6 +505,9 @@ row_mapper!(map_change(row) -> SignerChange {
     last_seen: (get_unix_nanos(row, 11)?),
     state: (get_stored(row, 12, SignerChangeState::from_stored)?),
     revision: 13,
+    block: (row.get::<_, Option<String>>(14)?
+        .map(|_| get_stored(row, 14, SignerBlock::from_stored))
+        .transpose()?),
 });
 
 fn get_optional_signature(

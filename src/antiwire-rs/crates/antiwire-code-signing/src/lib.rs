@@ -32,6 +32,14 @@ pub use verifier::{SignatureVerifier, SystemVerifier};
 /// Whether this operating system has signatures on executables to check.
 pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
 
+/// Whether the program at `path` belongs to an app package that is installed on this computer,
+/// from the Microsoft Store or by hand.
+#[cfg(windows)]
+#[must_use]
+pub fn is_in_app_package(path: &std::path::Path) -> bool {
+    package::AppPackage::containing(path).is_some()
+}
+
 /// `path` as Windows is given one, NUL-terminated.
 #[cfg(windows)]
 fn wide(path: &std::path::Path) -> Vec<u16> {

@@ -18,6 +18,7 @@ import {
 } from 'react';
 import { AlertDetail } from '#lib/components/alerts/AlertDetail.tsx';
 import { SignerReviewDialog } from '#lib/components/alerts/SignerReviewDialog.tsx';
+import { SignerReviewNotice } from '#lib/components/alerts/SignerReviewNotice.tsx';
 import { alertIcon, alertTone } from '#lib/components/alerts/alert-visuals.ts';
 import { Button } from '#lib/components/ui/Button.tsx';
 import { EmptyState } from '#lib/components/ui/EmptyState.tsx';
@@ -37,7 +38,6 @@ import { useReactive, useSelector } from '#lib/state/reactive.ts';
 import { alertReads } from '#lib/stores/alert-reads.ts';
 import { alertFeed } from '#lib/stores/alert-feed.ts';
 import { connection } from '#lib/stores/connection.ts';
-import { signerChanges } from '#lib/stores/signer-changes.ts';
 import { toasts } from '#lib/stores/toasts.ts';
 import type { NotificationEvent } from '#lib/types/index.ts';
 import { displayText } from '#lib/utils/index.ts';
@@ -94,10 +94,6 @@ const AlertItem = memo(function AlertItem({ alert, selected, read, now, onSelect
 export default function AlertsPage() {
   const connected = useSelector(connection, (c) => c.connected);
   const alerts = useSelector(alertFeed, (feed) => feed.alerts);
-  const undecided = useSelector(
-    signerChanges,
-    (store) => store.changes.filter((change) => change.state === 'open').length,
-  );
   useReactive(alertReads);
   const [tab, setTab] = useState<AlertTab>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -249,14 +245,7 @@ export default function AlertsPage() {
         </div>
       </header>
 
-      {undecided > 0 && (
-        <div className={styles.notice} role="status">
-          <span>{m.signer_review_notice({ count: undecided })}</span>
-          <Button size="sm" onClick={() => signerChanges.setReviewing(true)}>
-            {m.signer_review_open()}
-          </Button>
-        </div>
-      )}
+      <SignerReviewNotice />
       <SignerReviewDialog />
 
       <div className={styles.tabs} data-motion-stage="1">

@@ -238,6 +238,9 @@ message SettingsRequest {
   // Whether a program signed by someone else also raises a desktop notification. Left as it is
   // when absent.
   optional bool notify_signer_change = 88;
+  // Whether a program that is certainly signed by someone else is blocked without asking. Left
+  // as it is when absent.
+  optional bool block_signer_change = 89;
 }
 
 message SettingsResponse {
@@ -350,6 +353,8 @@ message SettingsResponse {
 
   // Whether a program signed by someone else also raises a desktop notification.
   bool notify_signer_change = 88;
+  // Whether a program that is certainly signed by someone else is blocked without asking.
+  bool block_signer_change = 89;
 }
 
 message Empty {}
@@ -604,6 +609,21 @@ enum SignerChangeState {
   SIGNER_CHANGE_STATE_ACCEPTED = 2;
   // The user knows of the program, and the earlier signature is still the one expected.
   SIGNER_CHANGE_STATE_ACKNOWLEDGED = 3;
+  // Another took its place, or the program is as expected again. Listed while the program is
+  // blocked.
+  SIGNER_CHANGE_STATE_PAST = 4;
+}
+
+// Whether the block on a program is in effect.
+enum ProgramBlockState {
+  // There is none.
+  PROGRAM_BLOCK_STATE_UNSPECIFIED = 0;
+  // The firewall has the rule, which does not say that the firewall is on.
+  PROGRAM_BLOCK_STATE_INSTALLED = 1;
+  // The firewall does not have the rule, which is tried again.
+  PROGRAM_BLOCK_STATE_FAILED = 2;
+  // The settings keep all packet rules out of the firewall.
+  PROGRAM_BLOCK_STATE_INACTIVE = 3;
 }
 
 message SignerChange {
@@ -635,6 +655,12 @@ message SignerChange {
   uint32 allow_rules_here = 16;
   // The application's allow rules that were given to somebody else than the signer found.
   uint32 allow_rules_of_others = 17;
+  // The block on this program.
+  ProgramBlockState block = 18;
+  // Whether BLOCK can be decided.
+  bool can_block = 19;
+  // Whether the application is never to be blocked without asking.
+  bool never_block = 20;
 }
 
 enum SignerDecision {
@@ -643,8 +669,16 @@ enum SignerDecision {
   SIGNER_DECISION_TRUST_SIGNER = 1;
   // Expect no signer any more. Needs a program without one.
   SIGNER_DECISION_ACCEPT_UNSIGNED = 2;
-  // Keep expecting the earlier signature, and say no more about this program.
+  // Keep expecting the earlier signature, and say no more about this program. Lifts its block.
   SIGNER_DECISION_ACKNOWLEDGE = 3;
+  // Block this program until the user says otherwise.
+  SIGNER_DECISION_BLOCK = 4;
+  // Lift the block on this program, whatever became of the change.
+  SIGNER_DECISION_REMOVE_BLOCK = 5;
+  // Never block a program of this application without asking. Blocks that were made stay.
+  SIGNER_DECISION_NEVER_BLOCK = 6;
+  // Take NEVER_BLOCK back.
+  SIGNER_DECISION_MAY_BLOCK = 7;
 }
 
 message SignerDecisionRequest {

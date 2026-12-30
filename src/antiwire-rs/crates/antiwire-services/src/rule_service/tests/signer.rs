@@ -69,6 +69,10 @@ struct ReadsAfter {
 }
 
 impl SignatureVerifier for ReadsAfter {
+    fn sha256(&self, path: &Path, verification: &Verification) -> Option<String> {
+        self.signatures.sha256(path, verification)
+    }
+
     fn verify(&self, path: &Path) -> Verification {
         assert_eq!(self.firewall.rules().len(), 1);
         self.signatures.verify(path)

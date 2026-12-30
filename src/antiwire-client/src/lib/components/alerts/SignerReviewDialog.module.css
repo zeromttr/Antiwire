@@ -39,6 +39,13 @@
   font-size: 12px;
 }
 
+.blocked {
+  margin: 0;
+  color: var(--warn);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
 .cards {
   display: flex;
   flex-direction: column;

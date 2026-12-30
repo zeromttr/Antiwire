@@ -75,11 +75,16 @@ pub fn system_command(name: &str) -> io::Result<Command> {
     Ok(command)
 }
 
-/// Microsoft Learn: `GetSystemDirectoryW` returns the length excluding NUL
-/// on success, or the required capacity including NUL if it does not fit.
+/// The directory Windows keeps its own programs in, such as `C:\Windows\System32`.
+///
+/// # Errors
+///
+/// When Windows does not say, or its path is longer than 259 characters.
+// Microsoft Learn: `GetSystemDirectoryW` returns the length excluding NUL
+// on success, or the required capacity including NUL if it does not fit.
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "Read the trusted system directory from Windows")]
-fn system_directory() -> io::Result<PathBuf> {
+pub fn system_directory() -> io::Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt as _;
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buffer = [0u16; 260];

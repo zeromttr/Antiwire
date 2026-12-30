@@ -360,75 +360,82 @@ async fn the_history_of_an_application_has_its_locations_signatures_and_namesake
     assert_eq!(missing.code(), tonic::Code::NotFound);
 }
 
-#[tokio::test]
-async fn a_change_of_signer_is_listed_and_decided_on_once() {
-    use antiwire_proto::{
-        SignatureStatus as Status, SignerChangeState as State, SignerDecision,
-        SignerDecisionRequest,
-    };
-    use antiwire_store::{AcceptedBy, NewSignerChange, RecordedSignature, SignatureStatus};
+const CHANGED_PROGRAM: &str = r"C:\apps\app.exe";
 
-    let harness = TestService::new();
-    let start = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
-    let path = r"C:\apps\app.exe";
-    let app_id = harness
-        .store
-        .record_application_sighting(
-            &antiwire_policy::AppIdentity::program(path, "app.exe"),
-            start,
-        )
-        .expect("sighting")
-        .app_id;
-    let signature = |status| RecordedSignature {
-        status,
-        signer_key: None,
-    };
-    harness
-        .store
-        .accept_signature(
+/// A daemon that found the program at [`CHANGED_PROGRAM`], which had a signer, without one.
+struct ChangedProgram(TestService);
+
+impl ChangedProgram {
+    fn new() -> Self {
+        use antiwire_store::{AcceptedBy, NewSignerChange, RecordedSignature, SignatureStatus};
+
+        let harness = TestService::new();
+        let start = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
+        let app = antiwire_policy::AppIdentity::program(CHANGED_PROGRAM, "app.exe");
+        let sighting = harness.store.record_application_sighting(&app, start);
+        let app_id = sighting.expect("sighting").app_id;
+        let signature = |status| RecordedSignature {
+            status,
+            signer_key: None,
+        };
+        let expected = signature(SignatureStatus::Verified);
+        harness
+            .store
+            .accept_signature(app_id, 0, &expected, true, AcceptedBy::FirstSeen, start)
+            .expect("accept");
+        let change = NewSignerChange {
             app_id,
-            0,
-            &signature(SignatureStatus::Verified),
-            true,
-            AcceptedBy::FirstSeen,
-            start,
-        )
-        .expect("accept");
-    harness
-        .store
-        .record_signer_change(
-            &NewSignerChange {
-                app_id,
-                app_path: path.to_owned(),
-                baseline_revision: 1,
-                found: Some(signature(SignatureStatus::Unsigned)),
-                sha256: Some("ab".repeat(32)),
-                certain: true,
-                seen_at: start,
-            },
-            |_| false,
-        )
-        .expect("record");
+            app_path: CHANGED_PROGRAM.to_owned(),
+            baseline_revision: 1,
+            found: Some(signature(SignatureStatus::Unsigned)),
+            sha256: Some("ab".repeat(32)),
+            certain: true,
+            block_due: false,
+            seen_at: start,
+        };
+        harness
+            .store
+            .record_signer_change(&change, |_| false)
+            .expect("record");
+        Self(harness)
+    }
 
-    let list = async || {
-        let reply = harness.get_signer_changes(Request::new(antiwire_proto::Empty {}));
-        reply.await.expect("list").into_inner().changes
-    };
-    let decide = async |revision, decision: SignerDecision| {
-        let request = SignerDecisionRequest {
+    /// The only change there is.
+    async fn change(&self) -> antiwire_proto::SignerChange {
+        let reply = self
+            .0
+            .get_signer_changes(Request::new(antiwire_proto::Empty {}));
+        let mut changes = reply.await.expect("list").into_inner().changes;
+        assert_eq!(changes.len(), 1);
+        changes.remove(0)
+    }
+
+    /// Decides on the change as it was at `revision`.
+    async fn decide(
+        &self,
+        revision: i64,
+        decision: antiwire_proto::SignerDecision,
+    ) -> antiwire_proto::ActionResponse {
+        let request = antiwire_proto::SignerDecisionRequest {
             id: 1,
             revision,
             decision: decision.into(),
             give_allow_rules: false,
         };
-        let reply = harness.decide_signer_change(Request::new(request));
+        let reply = self.0.decide_signer_change(Request::new(request));
         reply.await.expect("decide").into_inner()
-    };
+    }
+}
 
-    let change = list().await.remove(0);
+#[tokio::test]
+async fn a_change_of_signer_is_listed_and_decided_on_once() {
+    use antiwire_proto::{SignatureStatus as Status, SignerChangeState as State, SignerDecision};
+
+    let program = ChangedProgram::new();
+    let change = program.change().await;
     assert_eq!((change.id, change.revision), (1, 1));
     assert_eq!(change.app_name, "app.exe");
-    assert_eq!(change.app_path, path);
+    assert_eq!(change.app_path, CHANGED_PROGRAM);
     assert_eq!(change.state(), State::Open);
     assert_eq!(change.previous_status(), Status::Verified);
     assert_eq!(change.found_status(), Status::Unsigned);
@@ -442,11 +449,46 @@ async fn a_change_of_signer_is_listed_and_decided_on_once() {
         (1, SignerDecision::AcceptUnsigned, "the program is now"),
         (7, SignerDecision::Acknowledge, "in the meantime"),
     ] {
-        let reply = decide(revision, decision).await;
+        let reply = program.decide(revision, decision).await;
         assert!(!reply.success);
         assert!(reply.message.contains(reason), "{}", reply.message);
     }
-    assert!(decide(1, SignerDecision::Acknowledge).await.success);
-    assert_eq!(list().await[0].state(), State::Acknowledged);
-    assert!(!decide(1, SignerDecision::Acknowledge).await.success);
+    let decided = program.decide(1, SignerDecision::Acknowledge).await;
+    assert!(decided.success);
+    assert_eq!(program.change().await.state(), State::Acknowledged);
+    let again = program.decide(1, SignerDecision::Acknowledge).await;
+    assert!(!again.success);
+}
+
+/// Only the Windows firewall can tell programs apart.
+#[tokio::test]
+async fn a_changed_program_can_be_blocked_where_the_firewall_knows_programs() {
+    use antiwire_proto::{ProgramBlockState as Block, SignerDecision};
+
+    let program = ChangedProgram::new();
+    let change = program.change().await;
+    assert_eq!(change.block(), Block::Unspecified);
+    assert_eq!(change.can_block, cfg!(windows));
+    for (decision, never_block) in [
+        (SignerDecision::NeverBlock, true),
+        (SignerDecision::MayBlock, false),
+    ] {
+        assert!(program.decide(1, decision).await.success);
+        assert_eq!(program.change().await.never_block, never_block);
+    }
+
+    let blocked = program.decide(1, SignerDecision::Block).await;
+    assert_eq!(blocked.success, cfg!(windows), "{}", blocked.message);
+    let change = program.change().await;
+    let expected = if cfg!(windows) {
+        Block::Installed
+    } else {
+        Block::Unspecified
+    };
+    assert_eq!(change.block(), expected);
+    let lifted = program
+        .decide(change.revision, SignerDecision::RemoveBlock)
+        .await;
+    assert!(lifted.success);
+    assert_eq!(program.change().await.block(), Block::Unspecified);
 }

@@ -90,6 +90,7 @@ function dto(overrides: Partial<SettingsDto> = {}): SettingsDto {
     notifyNewApp: true,
     notifyThreatDetected: true,
     notifySignerChange: true,
+    blockSignerChange: false,
     persistRulesOffline: false,
     privateRelayCompatibility: false,
     windivertEnabled: false,

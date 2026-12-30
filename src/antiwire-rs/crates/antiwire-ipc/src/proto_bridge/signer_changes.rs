@@ -3,10 +3,10 @@
 use super::application_history::signature_status_to_proto;
 use super::timestamps::datetime_to_unix_secs;
 use antiwire_proto::{
-    SignatureStatus as ProtoStatus, SignerChange as ProtoChange, SignerChangeState as ProtoState,
-    SignerDecision as ProtoDecision, SignerDecisionRequest,
+    ProgramBlockState as ProtoBlock, SignatureStatus as ProtoStatus, SignerChange as ProtoChange,
+    SignerChangeState as ProtoState, SignerDecision as ProtoDecision, SignerDecisionRequest,
 };
-use antiwire_services::{SignerChangeReview, SignerDecision};
+use antiwire_services::{ProgramBlockState, SignerChangeReview, SignerDecision};
 use antiwire_store::{AcceptedBy, RecordedSignature, SignerChangeState};
 
 pub(crate) fn signer_change_to_proto(review: SignerChangeReview) -> ProtoChange {
@@ -33,6 +33,9 @@ pub(crate) fn signer_change_to_proto(review: SignerChangeReview) -> ProtoChange 
         last_seen: datetime_to_unix_secs(change.last_seen),
         allow_rules_here: count(review.allows_here),
         allow_rules_of_others: count(review.allows_of_others),
+        block: block_to_proto(review.block).into(),
+        can_block: review.can_block,
+        never_block: review.never_block,
     }
 }
 
@@ -47,6 +50,10 @@ pub(crate) fn signer_decision_from_proto(
         }),
         ProtoDecision::AcceptUnsigned => Some(SignerDecision::AcceptUnsigned),
         ProtoDecision::Acknowledge => Some(SignerDecision::Acknowledge),
+        ProtoDecision::Block => Some(SignerDecision::Block),
+        ProtoDecision::RemoveBlock => Some(SignerDecision::RemoveBlock),
+        ProtoDecision::NeverBlock => Some(SignerDecision::NeverBlock(true)),
+        ProtoDecision::MayBlock => Some(SignerDecision::NeverBlock(false)),
     }
 }
 
@@ -61,8 +68,16 @@ fn state_to_proto(state: SignerChangeState) -> ProtoState {
         SignerChangeState::Open => ProtoState::Open,
         SignerChangeState::Accepted => ProtoState::Accepted,
         SignerChangeState::Acknowledged => ProtoState::Acknowledged,
-        // Neither is listed.
-        SignerChangeState::Recovered | SignerChangeState::Superseded => ProtoState::Unspecified,
+        SignerChangeState::Recovered | SignerChangeState::Superseded => ProtoState::Past,
+    }
+}
+
+fn block_to_proto(block: Option<ProgramBlockState>) -> ProtoBlock {
+    match block {
+        None => ProtoBlock::Unspecified,
+        Some(ProgramBlockState::Installed) => ProtoBlock::Installed,
+        Some(ProgramBlockState::Failed) => ProtoBlock::Failed,
+        Some(ProgramBlockState::Inactive) => ProtoBlock::Inactive,
     }
 }
 

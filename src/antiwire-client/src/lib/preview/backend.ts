@@ -612,7 +612,16 @@ export function createPreviewBackend(clock = Date.now) {
         if (!change || change.revision !== args.revision) {
           return { success: false, message: 'this change was decided on in the meantime' };
         }
-        change.state = args.decision === 'acknowledge' ? 'acknowledged' : 'accepted';
+        const { decision } = args;
+        if (decision === 'never_block' || decision === 'may_block') {
+          change.neverBlock = decision === 'never_block';
+          return { success: true, message: '' };
+        }
+        if (decision !== 'remove_block') {
+          const trusts = decision === 'trust_signer' || decision === 'accept_unsigned';
+          change.state = trusts ? 'accepted' : 'acknowledged';
+        }
+        change.block = decision === 'block' ? 'installed' : 'none';
         change.revision += 1;
         return { success: true, message: '' };
       }

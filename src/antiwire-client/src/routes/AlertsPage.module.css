@@ -37,21 +37,6 @@
 }
 
 /* There are changed signers to decide on, whether or not their alerts are still listed. */
-.notice {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 12px;
-  padding: 8px 10px 8px 14px;
-  border: 1px solid color-mix(in oklab, var(--warn) 30%, transparent);
-  border-radius: 10px;
-  background: color-mix(in oklab, var(--warn) 8%, transparent);
-  color: var(--t1);
-  font-size: 13px;
-}
-
 /* Underline tabs, matching the top bar. */
 .tabs {
   margin: 10px 0 14px;

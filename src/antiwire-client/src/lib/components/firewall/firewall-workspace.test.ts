@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, mock, test } from 'bun:test';
 import type { AppSummary, CountryRule, Rule } from '#lib/types/index.ts';
 import { loadMessages, m } from '#lib/i18n/messages.ts';
+import { normalizeSignerChanges, type SignerChange } from '#lib/models/signer-changes.ts';
 import { FirewallWorkspace, type FirewallApiClient, type FirewallHost } from './firewall-workspace';
 
 function rule(overrides: Partial<Rule> = {}): Rule {
@@ -46,6 +47,7 @@ function workspace(options?: {
   appSummaries?: AppSummary[];
   rulesLoaded?: boolean;
   applicationRulesSupported?: boolean;
+  signerChanges?: SignerChange[];
   client?: Partial<FirewallApiClient>;
 }) {
   const toasts: Array<[string, string, string]> = [];
@@ -66,6 +68,7 @@ function workspace(options?: {
     get applicationRulesSupported() {
       return options?.applicationRulesSupported ?? true;
     },
+    signerChanges: options?.signerChanges ?? [],
     refreshRules: async () => {
       refreshed += 1;
     },
@@ -110,6 +113,20 @@ describe('FirewallWorkspace lists', () => {
 
     fw.setListType('Country');
     expect(fw.listType).toBe('Country');
+  });
+});
+
+describe('FirewallWorkspace.blockedAppCount', () => {
+  test('counts a program that is blocked for its changed signer', () => {
+    const chrome = summary();
+    const { fw } = workspace({
+      appSummaries: [chrome, summary({ applicationPath: 'C:\\Apps\\edge.exe' })],
+      signerChanges: normalizeSignerChanges([
+        { id: 1, appPath: chrome.applicationPath, block: 'installed' },
+      ]),
+    });
+    expect(fw.listCounts.Application).toBe(2);
+    expect(fw.blockedAppCount).toBe(1);
   });
 });
 

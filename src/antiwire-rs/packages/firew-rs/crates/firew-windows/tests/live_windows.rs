@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use firew_core::{
     Action, BulkOperation, BulkOutcome, BulkRead, BulkRequest, Direction, ExecutionAtomicity,
-    PortRange, Protocol, Rule, RuleKey, TransactionMode,
+    PortRange, Protocol, Rule, RuleBuilder, RuleKey, TransactionMode,
 };
 use firew_rs::{Firewall, HealthMonitorConfig, ReconcileStatus, RuleFilter, RuleId};
 use firew_sys::BackendPreference;
@@ -631,7 +631,10 @@ fn live_wfp_filters_of_every_shape_read_back_as_their_rules() {
             .build(),
         Rule::builder("wfp-shape-app", Action::Block, Direction::Outbound)
             .remote_address(host_net("203.0.113.90"))
-            .application_path(this_exe)
+            .application_path(&this_exe)
+            .build(),
+        Rule::builder("wfp-shape-first", Action::Block, Direction::Both)
+            .application_path(&this_exe)
             .build(),
     ]
     .map(|rule| rule.expect("rule"));
@@ -653,6 +656,80 @@ fn live_wfp_filters_of_every_shape_read_back_as_their_rules() {
         "{:?}",
         report.items
     );
+    fw.close().expect("close wfp");
+}
+
+/// WFP, whose filters end with the test, and a server on this computer to connect to.
+fn wfp_and_server(application: &str) -> (Firewall, std::net::TcpListener) {
+    let fw = Firewall::builder()
+        .name_prefix(TEST_PREFIX)
+        .application_name(application)
+        .memory_mode(true)
+        .prefer_backend(BackendPreference::Wfp)
+        .build()
+        .expect("open wfp");
+    let server = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    (fw, server)
+}
+
+fn connect_to(server: &std::net::TcpListener) -> std::io::Result<std::net::TcpStream> {
+    std::net::TcpStream::connect_timeout(&server.local_addr()?, Duration::from_secs(5))
+}
+
+/// A rule on connections to the port of `server` at `remote`.
+fn rule_on_server(
+    key: &str,
+    action: Action,
+    server: &std::net::TcpListener,
+    remote: &str,
+) -> RuleBuilder {
+    let port = server.local_addr().expect("address").port();
+    Rule::builder(key, action, Direction::Outbound)
+        .protocol(Protocol::Tcp)
+        .remote_address(remote.parse::<IpNet>().expect("network"))
+        .remote_port(PortRange::single(port).expect("port"))
+}
+
+/// A block of a whole application against an allow rule for one address and
+/// port of it, which the automatic weights prefer.
+#[test]
+#[ignore = "requires Administrator; WFP engine access"]
+fn live_wfp_block_on_an_application_wins_over_a_closer_allow() {
+    let (mut fw, server) = wfp_and_server("wfp_first_test");
+    let this_exe = std::env::current_exe().expect("current exe");
+    let allow = rule_on_server("wfp-first-allow", Action::Allow, &server, "127.0.0.1/32")
+        .application_path(&this_exe)
+        .build()
+        .expect("allow rule");
+    fw.add_rule(allow).expect("add allow");
+    connect_to(&server).expect("the allow rule lets the test connect");
+
+    let block = Rule::builder("wfp-first-block", Action::Block, Direction::Outbound)
+        .application_path(&this_exe)
+        .build()
+        .expect("block rule");
+    let block = fw.add_rule(block).expect("add block");
+    connect_to(&server).expect_err("the block goes ahead of the allow rule");
+
+    fw.remove_rule(&block).expect("remove block");
+    connect_to(&server).expect("the allow rule applies again");
+    fw.close().expect("close wfp");
+}
+
+/// A block of a range is no such block: an address in it can be allowed.
+#[test]
+#[ignore = "requires Administrator; WFP engine access"]
+fn live_wfp_allow_of_an_address_wins_over_a_block_of_its_range() {
+    let (mut fw, server) = wfp_and_server("wfp_range_test");
+    let block = rule_on_server("wfp-range-block", Action::Block, &server, "127.0.0.0/8");
+    fw.add_rule(block.build().expect("block rule"))
+        .expect("add block");
+    connect_to(&server).expect_err("the range is blocked");
+
+    let allow = rule_on_server("wfp-range-allow", Action::Allow, &server, "127.0.0.1/32");
+    fw.add_rule(allow.build().expect("allow rule"))
+        .expect("add allow");
+    connect_to(&server).expect("the address is allowed");
     fw.close().expect("close wfp");
 }
 

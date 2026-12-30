@@ -46,7 +46,10 @@ tracing = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+antiwire-system-program = { workspace = true }
+sysinfo = { workspace = true }
 windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+windows-registry = "0.101"
 
 [dev-dependencies]
 antiwire-code-signing = { workspace = true, features = ["test-support"] }

@@ -508,6 +508,7 @@ dependencies = [
  "antiwire-policy",
  "antiwire-secrets",
  "antiwire-store",
+ "antiwire-system-program",
  "antiwire-tuning",
  "arc-swap",
  "data-encoding",
@@ -522,6 +523,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -529,6 +531,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "windows 0.62.2",
+ "windows-registry",
 ]
 
 [[package]]

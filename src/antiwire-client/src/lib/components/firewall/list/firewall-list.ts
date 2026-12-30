@@ -1,5 +1,6 @@
 import type { AppSummary, CountryRule, Rule } from '#lib/types/index.ts';
 import { COUNTRY_ENTRIES } from '#lib/models/country-cidrs.ts';
+import type { SignerChange } from '#lib/models/signer-changes.ts';
 import { formatBytes } from '#lib/utils/format.ts';
 import { m } from '#lib/i18n/messages.ts';
 import { applicationFileName } from '#lib/utils/application-path.ts';
@@ -39,7 +40,13 @@ export type FirewallAppRow = {
   conns: number;
   ruleLabel: string;
   allow: boolean;
+  /** Blocked for its changed signer, whatever the rules on it say. */
+  signerBlocked: boolean;
 };
+
+type AppTraffic = Pick<AppSummary, 'bytesReceived' | 'bytesSent' | 'connectionCount'>;
+
+const NO_TRAFFIC: AppTraffic = { bytesReceived: 0, bytesSent: 0, connectionCount: 0 };
 
 export type FirewallColumnDef = {
   key: FirewallSortKey;
@@ -49,7 +56,7 @@ export type FirewallColumnDef = {
 /** Avatar + name/path; underestimate causes stacked overlap in the virtual list. */
 export const APP_ROW_HEIGHT = 60;
 export const RULE_ROW_HEIGHT = 53;
-export const APP_GRID_COLUMNS = 'minmax(0, 2.2fr) 96px minmax(0, 1.6fr) 150px 32px';
+export const APP_GRID_COLUMNS = 'minmax(0, 2.2fr) 96px minmax(0, 1.6fr) 172px 32px';
 export const RULE_GRID_COLUMNS = '2fr 1fr 1fr 1fr 40px';
 
 const NETWORK_TARGET_TYPE = {
@@ -101,16 +108,49 @@ export function resolveAppRuleAction(
 
 /**
  * Every application with its access resolved, busiest first: the ones with recorded
- * traffic, then the ones only a rule names. A rule can be on an application that has not
- * connected yet, or whose history was deleted, and it is still enforced, so its row must
- * stay here to be seen and removed.
+ * traffic, then the ones only a rule or a block for a changed signer names. A rule can be on
+ * an application that has not connected yet, or whose history was deleted, and it is still
+ * enforced, so its row must stay here to be seen and removed.
  */
 export function firewallAppRows(
   summaries: readonly AppSummary[],
   rules: readonly Rule[],
   optimistic: Readonly<Record<string, string>>,
+  signerChanges: readonly SignerChange[],
 ): FirewallAppRow[] {
   const ruleIndex = new Map(indexApplicationRules(rules));
+  // A block that the firewall does not have yet keeps nothing from connecting.
+  const signerBlocks = new Map(
+    signerChanges
+      .filter((change) => change.block === 'installed')
+      .map((change) => [normalizeApplicationTarget(change.appPath), change]),
+  );
+  const unlistedBlocks = new Map(signerBlocks);
+  const appRow = (
+    name: string,
+    path: string,
+    traffic: AppTraffic,
+    targetRules: readonly Rule[],
+  ): FirewallAppRow => {
+    const target = normalizeApplicationTarget(path);
+    unlistedBlocks.delete(target);
+    const key = appSummaryKey(name, path);
+    const signerBlocked = signerBlocks.has(target);
+    const allow = !signerBlocked && appAccess(key, targetRules, optimistic) === 'allow';
+    return {
+      name,
+      path,
+      key,
+      inbound: formatBytes(traffic.bytesReceived),
+      outbound: formatBytes(traffic.bytesSent),
+      bytesReceived: traffic.bytesReceived,
+      bytesSent: traffic.bytesSent,
+      conns: traffic.connectionCount,
+      ruleLabel: allow ? m.firewall_badge_allowed() : m.firewall_badge_blocked(),
+      allow,
+      signerBlocked,
+    };
+  };
   const rows = [...summaries]
     .sort((a, b) => b.totalBytes - a.totalBytes)
     .map((a) => {
@@ -118,47 +158,17 @@ export function firewallAppRows(
       const path = a.applicationPath;
       const targetRules = lookupApplicationRules(ruleIndex, path);
       ruleIndex.delete(normalizeApplicationTarget(path));
-      return appRow(
-        name,
-        path,
-        a.bytesReceived,
-        a.bytesSent,
-        a.connectionCount,
-        targetRules,
-        optimistic,
-      );
+      return appRow(name, path, a, targetRules);
     });
+  const fileName = (path: string) => applicationFileName(path) || m.firewall_unknown_app();
   for (const targetRules of ruleIndex.values()) {
     const path = targetRules[0]?.targetValue ?? '';
-    const name = applicationFileName(path) || m.firewall_unknown_app();
-    rows.push(appRow(name, path, 0, 0, 0, targetRules, optimistic));
+    rows.push(appRow(fileName(path), path, NO_TRAFFIC, targetRules));
+  }
+  for (const { appName, appPath } of unlistedBlocks.values()) {
+    rows.push(appRow(appName || fileName(appPath), appPath, NO_TRAFFIC, []));
   }
   return rows;
-}
-
-function appRow(
-  name: string,
-  path: string,
-  bytesReceived: number,
-  bytesSent: number,
-  conns: number,
-  rules: readonly Rule[],
-  optimistic: Readonly<Record<string, string>>,
-): FirewallAppRow {
-  const key = appSummaryKey(name, path);
-  const allow = appAccess(key, rules, optimistic) === 'allow';
-  return {
-    name,
-    path,
-    key,
-    inbound: formatBytes(bytesReceived),
-    outbound: formatBytes(bytesSent),
-    bytesReceived,
-    bytesSent,
-    conns,
-    ruleLabel: allow ? m.firewall_badge_allowed() : m.firewall_badge_blocked(),
-    allow,
-  };
 }
 
 /** The rows whose name or path contains `query`, and whose access matches `filter`. */

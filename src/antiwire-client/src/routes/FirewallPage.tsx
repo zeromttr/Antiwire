@@ -4,6 +4,7 @@
 
 import { Plus } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { SignerReviewNotice } from '#lib/components/alerts/SignerReviewNotice.tsx';
 import DaemonOffline from '#lib/components/shell/DaemonOffline.tsx';
 import Button from '#lib/components/ui/Button.tsx';
 import UnderlineTabs from '#lib/components/ui/UnderlineTabs.tsx';
@@ -24,6 +25,7 @@ import {
 import { useReactive, useSelector } from '#lib/state/reactive.ts';
 import { connection } from '#lib/stores/connection.ts';
 import { firewallRules } from '#lib/stores/firewall-rules.ts';
+import { signerChanges } from '#lib/stores/signer-changes.ts';
 import { toasts } from '#lib/stores/toasts.ts';
 import { api } from '#lib/api/daemon.ts';
 import { m } from '#lib/i18n/messages.ts';
@@ -64,6 +66,9 @@ const firewallHost: FirewallHost = {
   get applicationRulesSupported() {
     return firewallRules.applicationRulesSupported;
   },
+  get signerChanges() {
+    return signerChanges.changes;
+  },
   refreshRules: firewallRules.refresh,
   toast: toasts.add,
 };
@@ -73,6 +78,7 @@ export default function FirewallPage() {
   useReactive(fw);
   const connected = useSelector(connection, (c) => c.connected);
   const { enforcementWarning } = useReactive(firewallRules);
+  useReactive(signerChanges);
 
   useEffect(() => () => fw.dispose(), [fw]);
 
@@ -96,6 +102,7 @@ export default function FirewallPage() {
   useEffect(() => {
     if (!connected) return;
     firewallRules.refreshQuietly();
+    signerChanges.refreshQuietly();
     void fw.refreshSummaries();
   }, [fw, connected]);
 
@@ -166,6 +173,7 @@ export default function FirewallPage() {
                 {enforcementWarning}
               </p>
             )}
+            <SignerReviewNotice onlyBlocked />
             <div className={styles.tabs} data-motion-stage="1">
               <UnderlineTabs
                 tabs={fw.listTypes.map((type) => ({

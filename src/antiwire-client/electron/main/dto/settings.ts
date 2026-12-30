@@ -75,6 +75,7 @@ export const SETTINGS_FIELDS = {
   notifyNewApp: 'bool',
   notifyThreatDetected: 'bool',
   notifySignerChange: 'bool',
+  blockSignerChange: 'bool',
   persistRulesOffline: 'bool',
   privateRelayCompatibility: 'bool',
   windivertEnabled: 'bool',
