@@ -159,6 +159,9 @@ impl Engine {
             BackendEvent::ProcessStarted { process, seen } => {
                 self.start_process(process, seen, out);
             }
+            BackendEvent::ProcessLaunched { pid, launch, at } => {
+                self.owners.launched(pid, launch, at);
+            }
             BackendEvent::ProcessStopped {
                 pid,
                 stopped,
@@ -628,6 +631,7 @@ fn flow_key(event: &BackendEvent) -> Option<&FlowKey> {
         BackendEvent::LocalEndpointClosed { .. }
         | BackendEvent::UdpClosed(_)
         | BackendEvent::ProcessStarted { .. }
+        | BackendEvent::ProcessLaunched { .. }
         | BackendEvent::ProcessStopped { .. }
         | BackendEvent::DnsQuery(_)
         | BackendEvent::DnsResolved(_)

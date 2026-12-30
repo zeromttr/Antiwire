@@ -1,6 +1,6 @@
 use crate::{EventSink, StopFlag};
 use netmetrics_core::{
-    ByteDelta, ClosedUdpSocket, DegradeReason, DnsAnswer, DnsQueryObservation, FlowKey,
+    ByteDelta, ClosedUdpSocket, DegradeReason, DnsAnswer, DnsQueryObservation, FlowKey, Launch,
     ProcessIdentity, ProcessInfo, Protocol, SocketCookie, Timestamp, UnknownCause,
 };
 use std::error::Error;
@@ -152,6 +152,16 @@ pub enum BackendEvent {
         /// by its clock ([`ProcessTable::started`](netmetrics_core::ProcessTable::started)).
         seen: Timestamp,
     },
+    /// How a process was started, from a source apart from the one that names it, so before or
+    /// after its [`Self::ProcessStarted`]. Enrichment only: it names no process by itself.
+    ProcessLaunched {
+        /// Process identifier.
+        pid: u32,
+        /// How it was started.
+        launch: Launch,
+        /// When that was logged, a moment the process ran at.
+        at: Instant,
+    },
     /// Process lifecycle end.
     ProcessStopped {
         /// Process identifier.
@@ -197,6 +207,7 @@ impl BackendEvent {
             }
             Self::UdpClosed(socket) => socket.local_addr = socket.local_addr.to_canonical(),
             Self::ProcessStarted { .. }
+            | Self::ProcessLaunched { .. }
             | Self::ProcessStopped { .. }
             | Self::DnsQuery(_)
             | Self::DnsResolved(_)

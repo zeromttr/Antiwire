@@ -41,7 +41,7 @@ pub use dns_hints::{DnsHints, HintedName, Opener};
 pub use netmetrics_core::endpoint_owner::TcpConnection;
 pub use netmetrics_core::{
     AttributionStats, ByteDelta, DegradeReason, DnsFlushStats, FlowEvent, FlowKey, FlowMeta,
-    MetricsError, Owner, Ownership, ProcessIdentity, ProcessInfo, Protocol, Timestamp,
+    Launch, MetricsError, Owner, Ownership, ProcessIdentity, ProcessInfo, Protocol, Timestamp,
     UnknownCause, time_between,
 };
 #[cfg(target_os = "macos")]
