@@ -146,10 +146,10 @@ fn given(process: &Started<'_>, runtime: &Runtime) -> Result<Option<Given>, Unre
 }
 
 /// The script that `given` is to `runtime`, started in `directory`. `None` when it has no name.
-fn named<'a>(
+fn named(
     runtime: &str,
     given: Given,
-    directory: impl FnOnce() -> Option<&'a Path>,
+    directory: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<Script> {
     let (kind, name, path) = match given {
         Given::File(file) => {
@@ -176,7 +176,7 @@ fn named<'a>(
 
 /// Where `file` is for a process started in `directory`, or `file` as it stands when that is
 /// not known. Nothing is looked up on the disk: this may be a path another process made up.
-fn located<'a>(file: &str, directory: impl FnOnce() -> Option<&'a Path>) -> String {
+fn located(file: &str, directory: impl FnOnce() -> Option<PathBuf>) -> String {
     if file.contains("://") {
         return without_secrets(file.to_owned());
     }

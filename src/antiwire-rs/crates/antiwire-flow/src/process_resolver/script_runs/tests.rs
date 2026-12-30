@@ -219,7 +219,7 @@ fn a_chain_of_processes_ends() {
 
 #[test]
 fn a_file_is_found_from_the_folder_of_its_process() {
-    let at = |file: &str, directory: Option<&str>| located(file, || directory.map(Path::new));
+    let at = |file: &str, directory: Option<&str>| located(file, || directory.map(PathBuf::from));
     let (folder, up) = if cfg!(windows) {
         (r"C:\work\app", r"C:\work\x.js")
     } else {

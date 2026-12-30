@@ -38,8 +38,9 @@ windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Services",
     "Win32_System_Threading",
-    # Command-line reads for rundll32 hosted-module attribution.
+    # Which process started another, and with what command line.
     "Wdk_System_Threading",
+    "Win32_System_Kernel",
 ] }
 
 [dev-dependencies]
