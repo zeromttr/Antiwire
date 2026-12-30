@@ -67,17 +67,17 @@ pub(super) fn reason_to_hold(rule: &FirewallRule, finding: &Finding) -> Option<H
     let Finding::Verified(now) = finding else {
         return Some(HeldAllow::NotVerified(finding.clone()));
     };
-    match recorded.compare_to(now) {
-        Comparison::Same => None,
-        Comparison::Ambiguous => Some(HeldAllow::DoubtfulSigner(now.clone())),
-        Comparison::Different => Some(HeldAllow::DifferentSigner(now.clone())),
+    match now.closest_to(&recorded) {
+        (Comparison::Same, _) => None,
+        (Comparison::Ambiguous, now) => Some(HeldAllow::DoubtfulSigner(now.clone())),
+        (Comparison::Different, now) => Some(HeldAllow::DifferentSigner(now.clone())),
     }
 }
 
 /// What to record for a program that `finding` is about.
 fn signer_to_record(finding: &Finding) -> RuleSigner {
     match finding {
-        Finding::Verified(signer) => RuleSigner::Known(signer.to_key()),
+        Finding::Verified(signers) => RuleSigner::Known(signers.first().to_key()),
         // Nothing was learned, so it can be tried again.
         Finding::Unknown(_) | Finding::Unsupported => RuleSigner::Unchecked,
         Finding::Unsigned

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::signer::Signer;
+use crate::signer::{Signer, Signers};
 use crate::stamp::FileStamp;
 
 /// What checking the signature of a file found.
@@ -11,8 +11,8 @@ use crate::stamp::FileStamp;
 /// findings that say something about the signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finding {
-    /// The operating system accepted the signature.
-    Verified(Signer),
+    /// The operating system accepted a signature of each of these.
+    Verified(Signers),
     /// The file carries no signature.
     Unsigned,
     /// Signed without an identity, as macOS lets anyone do.
@@ -35,7 +35,7 @@ pub enum Finding {
 impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Verified(signer) => write!(f, "signed by {signer}"),
+            Self::Verified(signers) => write!(f, "signed by {signers}"),
             Self::Unsigned => f.write_str("not signed"),
             Self::AdHoc => f.write_str("signed without naming a publisher"),
             Self::Invalid => {
@@ -65,10 +65,12 @@ pub enum UnknownReason {
     /// The file could not be opened or read.
     Unreadable,
     /// It has no signature of its own and belongs to a package from the Microsoft Store or the
-    /// like, whose own signature is not read.
+    /// like, which brings none that covers it.
     Packaged,
     /// The file changed while it was being checked.
     Changed,
+    /// The operating system took too long to answer.
+    TimedOut,
     /// The operating system did not say whether the signature is good.
     CheckFailed,
 }
@@ -79,8 +81,9 @@ impl fmt::Display for UnknownReason {
             Self::NotLocal => "it is not on a local disk",
             Self::NotDownloaded => "its contents have not been downloaded",
             Self::Unreadable => "it could not be read",
-            Self::Packaged => "it belongs to an app package, whose signature is not read",
+            Self::Packaged => "it belongs to an app package whose signature does not cover it",
             Self::Changed => "it changed while it was being checked",
+            Self::TimedOut => "checking its signature took too long",
             Self::CheckFailed => "its signature could not be checked",
         })
     }
@@ -92,4 +95,15 @@ pub struct Verification {
     pub finding: Finding,
     /// The file as it was when checked. `None` when there was none to describe.
     pub(crate) stamp: Option<FileStamp>,
+}
+
+impl Verification {
+    /// One that was not made, for `reason`.
+    #[must_use]
+    pub const fn unknown(reason: UnknownReason) -> Self {
+        Self {
+            finding: Finding::Unknown(reason),
+            stamp: None,
+        }
+    }
 }

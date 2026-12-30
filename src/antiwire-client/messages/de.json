@@ -1306,7 +1306,7 @@
   "app_history_loading": "Verlauf wird geladen…",
   "app_history_failed": "Der Verlauf konnte nicht geladen werden",
   "app_history_signatures": "Signaturen",
-  "app_history_signatures_unchecked": "Noch nicht geprüft. Antiwire prüft die Signatur eines Programms, wenn das Programm das Netzwerk nutzt. Manche Programme lassen sich nicht prüfen, etwa Apps aus dem Microsoft Store und Dienste, die sich einen Hostprozess teilen.",
+  "app_history_signatures_unchecked": "Noch nicht geprüft. Antiwire prüft die Signatur eines Programms, wenn das Programm das Netzwerk nutzt. Manche Programme lassen sich nicht prüfen, etwa Dienste, die sich einen Hostprozess teilen.",
   "app_history_signatures_unsupported": "Programme auf diesem System tragen keine Signatur, die Antiwire prüfen könnte.",
   "app_history_signer_unreadable": "Der Name des Signierenden konnte nicht gelesen werden",
   "app_history_status_verified": "Verifiziert",

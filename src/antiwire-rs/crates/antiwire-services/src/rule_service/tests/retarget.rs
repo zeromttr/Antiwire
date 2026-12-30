@@ -172,7 +172,7 @@ fn an_allow_is_held_unless_its_signer_is_proven() {
     // install must not have the application's allow rules moved onto it.
     for (found, expected) in [
         (
-            Finding::Verified(doubtful_signer("Contoso")),
+            Finding::Verified(doubtful_signer("Contoso").into()),
             HeldAllow::DoubtfulSigner(doubtful_signer("Contoso")),
         ),
         (Finding::Unsigned, HeldAllow::NotVerified(Finding::Unsigned)),

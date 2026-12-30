@@ -1306,7 +1306,7 @@
   "app_history_loading": "Ladataan historiaa…",
   "app_history_failed": "Historiaa ei voitu ladata",
   "app_history_signatures": "Allekirjoitukset",
-  "app_history_signatures_unchecked": "Ei vielä tarkistettu. Antiwire tarkistaa ohjelman allekirjoituksen, kun ohjelma käyttää verkkoa. Joitakin ohjelmia ei voi tarkistaa, kuten Microsoft Storen sovelluksia ja palveluita, jotka jakavat isäntäprosessin.",
+  "app_history_signatures_unchecked": "Ei vielä tarkistettu. Antiwire tarkistaa ohjelman allekirjoituksen, kun ohjelma käyttää verkkoa. Joitakin ohjelmia ei voi tarkistaa, kuten palveluita, jotka jakavat isäntäprosessin.",
   "app_history_signatures_unsupported": "Tämän järjestelmän ohjelmissa ei ole allekirjoitusta, jonka Antiwire voisi tarkistaa.",
   "app_history_signer_unreadable": "Allekirjoittajan nimeä ei voitu lukea",
   "app_history_status_verified": "Vahvistettu",

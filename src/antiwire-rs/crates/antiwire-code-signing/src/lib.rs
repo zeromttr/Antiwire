@@ -22,13 +22,23 @@ mod authenticode;
 mod catalog;
 #[cfg(target_os = "macos")]
 mod codesign;
+#[cfg(windows)]
+mod package;
 
 pub use finding::{Finding, UnknownReason, Verification};
-pub use signer::{Comparison, Signer};
+pub use signer::{Comparison, Signer, Signers};
 pub use verifier::{SignatureVerifier, SystemVerifier};
 
 /// Whether this operating system has signatures on executables to check.
 pub const SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
+
+/// `path` as Windows is given one, NUL-terminated.
+#[cfg(windows)]
+fn wide(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
 
 /// The size of a structure Windows is told the size of.
 #[cfg(windows)]

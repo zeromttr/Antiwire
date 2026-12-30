@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use antiwire_code_signing::{
-    Comparison, Finding, SignatureVerifier, Signer, SystemVerifier, UnknownReason, Verification,
+    Comparison, Finding, SignatureVerifier, Signer, Signers, UnknownReason, Verification,
 };
 use antiwire_store::{
     Application, ApplicationPathHistoryEntry, RecordedSignature, SignatureStatus, Store, StoreError,
@@ -12,6 +12,9 @@ use antiwire_store::{
 use antiwire_tuning::{CHECKED_PROGRAM_TTL, CHECKED_PROGRAMS_CACHE_CAP};
 use moka::sync::Cache;
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+
+use crate::bounded_verifier::BoundedVerifier;
 
 /// Keeps and reads the history of each application.
 pub struct ApplicationHistoryService {
@@ -46,9 +49,10 @@ pub struct SignaturePeriod {
 }
 
 impl ApplicationHistoryService {
+    /// A check that is being made when `shutdown` is cancelled is given up on.
     #[must_use]
-    pub fn new(store: Arc<Store>) -> Self {
-        Self::with_signatures(store, Arc::new(SystemVerifier))
+    pub fn new(store: Arc<Store>, shutdown: CancellationToken) -> Self {
+        Self::with_signatures(store, Arc::new(BoundedVerifier::new(shutdown)))
     }
 
     fn with_signatures(store: Arc<Store>, signatures: Arc<dyn SignatureVerifier>) -> Self {
@@ -78,16 +82,16 @@ impl ApplicationHistoryService {
     ) -> Result<(), StoreError> {
         self.store
             .record_application_location(app_id, path, seen_at)?;
-        let Some((status, signer)) = conclusion(self.check(path)) else {
+        let Some((status, signers)) = conclusion(self.check(path)) else {
             return Ok(());
         };
         let signature = RecordedSignature {
             status,
-            signer_key: signer.as_ref().map(Signer::to_key),
+            signer_key: signers.as_ref().map(|signers| signers.first().to_key()),
         };
         self.store
             .record_application_signature(app_id, path, &signature, seen_at, |recorded| {
-                is_same(recorded, &signature, signer.as_ref())
+                is_same(recorded, &signature, signers.as_ref())
             })?;
         Ok(())
     }
@@ -147,12 +151,12 @@ impl ApplicationHistoryService {
     }
 }
 
-/// What `finding` says about the signature, and the signer it names. `None` when the check
+/// What `finding` says about the signature, and the signers it names. `None` when the check
 /// said nothing.
-fn conclusion(finding: Finding) -> Option<(SignatureStatus, Option<Signer>)> {
+fn conclusion(finding: Finding) -> Option<(SignatureStatus, Option<Signers>)> {
     Some(match finding {
-        Finding::Verified(signer) => (SignatureStatus::Verified, Some(signer)),
-        Finding::Expired(signer) => (SignatureStatus::Expired, Some(signer)),
+        Finding::Verified(signers) => (SignatureStatus::Verified, Some(signers)),
+        Finding::Expired(signer) => (SignatureStatus::Expired, Some(signer.into())),
         Finding::Unsigned => (SignatureStatus::Unsigned, None),
         Finding::AdHoc => (SignatureStatus::AdHoc, None),
         Finding::Invalid => (SignatureStatus::Invalid, None),
@@ -162,17 +166,21 @@ fn conclusion(finding: Finding) -> Option<(SignatureStatus, Option<Signer>)> {
     })
 }
 
-/// Whether `now`, by `signer`, is the signature on record. One that only may be by the same
+/// Whether `now`, by `signers`, is the signature on record. One that only may be by the same
 /// signer is not.
-fn is_same(recorded: &RecordedSignature, now: &RecordedSignature, signer: Option<&Signer>) -> bool {
+fn is_same(
+    recorded: &RecordedSignature,
+    now: &RecordedSignature,
+    signers: Option<&Signers>,
+) -> bool {
     if recorded == now {
         return true;
     }
     let earlier = recorded.signer_key.as_deref().and_then(Signer::from_key);
     recorded.status == now.status
         && earlier
-            .zip(signer)
-            .is_some_and(|(earlier, now)| earlier.compare_to(now) == Comparison::Same)
+            .zip(signers)
+            .is_some_and(|(earlier, now)| now.closest_to(&earlier).0 == Comparison::Same)
 }
 
 #[cfg(test)]
@@ -272,10 +280,11 @@ mod tests {
     #[test]
     fn a_signer_that_may_be_another_counts_as_a_change() {
         let app = Harness::new();
-        app.signatures.put(V1, Finding::Verified(signer("Contoso")));
+        app.signatures
+            .put(V1, Finding::Verified(signer("Contoso").into()));
         app.run(V1, 0);
         app.signatures
-            .put(V1, Finding::Verified(doubtful_signer("Contoso")));
+            .put(V1, Finding::Verified(doubtful_signer("Contoso").into()));
         app.run(V1, 1);
         app.run(V1, 2);
         assert_eq!(app.periods().len(), 2);

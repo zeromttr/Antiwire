@@ -1306,7 +1306,7 @@
   "app_history_loading": "Indlæser historikken…",
   "app_history_failed": "Historikken kunne ikke indlæses",
   "app_history_signatures": "Signaturer",
-  "app_history_signatures_unchecked": "Ikke kontrolleret endnu. Antiwire kontrollerer et programs signatur, når programmet bruger netværket. Nogle programmer kan ikke kontrolleres, f.eks. apps fra Microsoft Store og tjenester, der deler en værtsproces.",
+  "app_history_signatures_unchecked": "Ikke kontrolleret endnu. Antiwire kontrollerer et programs signatur, når programmet bruger netværket. Nogle programmer kan ikke kontrolleres, f.eks. tjenester, der deler en værtsproces.",
   "app_history_signatures_unsupported": "Programmer på dette system har ingen signatur, som Antiwire kan kontrollere.",
   "app_history_signer_unreadable": "Underskriverens navn kunne ikke læses",
   "app_history_status_verified": "Bekræftet",

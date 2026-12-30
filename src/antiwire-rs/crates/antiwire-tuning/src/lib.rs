@@ -323,6 +323,11 @@ pub const KNOWN_APP_IDS_CACHE_CAP: u64 = 50_000;
 /// is known.
 pub const PROGRAM_REPORT_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
+// ---- BoundedVerifier ----
+/// How long the operating system may take to check one signature. It reads the whole file: a
+/// game of 900 MB took 15 s here, and a slow disk is several times slower.
+pub const SIGNATURE_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+
 // ---- ApplicationHistoryService ----
 /// Programs whose signature is remembered rather than checked again.
 pub const CHECKED_PROGRAMS_CACHE_CAP: u64 = 1024;

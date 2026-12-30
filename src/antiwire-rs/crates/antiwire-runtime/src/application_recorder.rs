@@ -87,7 +87,10 @@ mod tests {
             .record_application_sighting(&AppIdentity::program(path, "program"), long_ago)
             .expect("application")
             .app_id;
-        let history = Arc::new(ApplicationHistoryService::new(Arc::clone(&store)));
+        let history = Arc::new(ApplicationHistoryService::new(
+            Arc::clone(&store),
+            CancellationToken::new(),
+        ));
         let last_seen = || {
             let history = history.of(app_id).expect("read").expect("application");
             history.locations[0].last_seen

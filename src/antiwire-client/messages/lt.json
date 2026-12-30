@@ -1306,7 +1306,7 @@
   "app_history_loading": "Įkeliama istorija…",
   "app_history_failed": "Istorijos įkelti nepavyko",
   "app_history_signatures": "Parašai",
-  "app_history_signatures_unchecked": "Dar nepatikrinta. „Antiwire“ tikrina programos parašą, kai programa naudojasi tinklu. Kai kurių programų patikrinti negalima, pavyzdžiui, „Microsoft Store“ programų ir paslaugų, kurios dalijasi pagrindiniu procesu.",
+  "app_history_signatures_unchecked": "Dar nepatikrinta. „Antiwire“ tikrina programos parašą, kai programa naudojasi tinklu. Kai kurių programų patikrinti negalima, pavyzdžiui, paslaugų, kurios dalijasi pagrindiniu procesu.",
   "app_history_signatures_unsupported": "Šios sistemos programos neturi parašo, kurį „Antiwire“ galėtų patikrinti.",
   "app_history_signer_unreadable": "Pasirašiusiojo vardo perskaityti nepavyko",
   "app_history_status_verified": "Patvirtinta",

@@ -110,7 +110,10 @@ pub(crate) fn assemble_daemon_context(
         alerts.clone(),
         shutdown.clone(),
     ));
-    let application_history = Arc::new(ApplicationHistoryService::new(Arc::clone(&store)));
+    let application_history = Arc::new(ApplicationHistoryService::new(
+        Arc::clone(&store),
+        shutdown.clone(),
+    ));
     let application_recorder = Arc::new(ApplicationRecorder::spawn(
         Arc::clone(&application_history),
         shutdown.clone(),

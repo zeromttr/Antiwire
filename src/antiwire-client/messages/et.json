@@ -1306,7 +1306,7 @@
   "app_history_loading": "Ajaloo laadimine…",
   "app_history_failed": "Ajalugu ei õnnestunud laadida",
   "app_history_signatures": "Allkirjad",
-  "app_history_signatures_unchecked": "Veel kontrollimata. Antiwire kontrollib programmi allkirja siis, kui programm kasutab võrku. Mõnda programmi ei saa kontrollida, näiteks Microsoft Store’i rakendusi ja teenuseid, mis jagavad hostiprotsessi.",
+  "app_history_signatures_unchecked": "Veel kontrollimata. Antiwire kontrollib programmi allkirja siis, kui programm kasutab võrku. Mõnda programmi ei saa kontrollida, näiteks teenuseid, mis jagavad hostiprotsessi.",
   "app_history_signatures_unsupported": "Selle süsteemi programmidel pole allkirja, mida Antiwire saaks kontrollida.",
   "app_history_signer_unreadable": "Allkirjastaja nime ei õnnestunud lugeda",
   "app_history_status_verified": "Kinnitatud",

@@ -29,20 +29,16 @@ impl SignatureVerifier for SystemVerifier {
         use crate::authenticode::check;
         #[cfg(target_os = "macos")]
         use crate::codesign::check;
-        use crate::finding::{Finding, UnknownReason};
+        use crate::finding::UnknownReason;
         use crate::local_file::LocalFile;
 
-        let unknown = |reason| Verification {
-            finding: Finding::Unknown(reason),
-            stamp: None,
-        };
         let file = match LocalFile::open(path) {
             Ok(file) => file,
-            Err(reason) => return unknown(reason),
+            Err(reason) => return Verification::unknown(reason),
         };
         let stamp = match file.stamp() {
             Ok(stamp) => stamp,
-            Err(reason) => return unknown(reason),
+            Err(reason) => return Verification::unknown(reason),
         };
         let verification = Verification {
             finding: check(&file, path),
@@ -51,7 +47,7 @@ impl SignatureVerifier for SystemVerifier {
         if self.is_current(path, &verification) {
             verification
         } else {
-            unknown(UnknownReason::Changed)
+            Verification::unknown(UnknownReason::Changed)
         }
     }
 
@@ -123,9 +119,9 @@ mod tests {
     #[test]
     fn apples_own_programs_are_signed_by_apple() {
         let verification = SystemVerifier.verify(Path::new("/bin/ls"));
-        let Finding::Verified(signer) = verification.finding else {
+        let Finding::Verified(signers) = verification.finding else {
             panic!("ls is {}", verification.finding);
         };
-        assert_eq!(signer.to_string(), "Apple as com.apple.ls");
+        assert_eq!(signers.to_string(), "Apple as com.apple.ls");
     }
 }

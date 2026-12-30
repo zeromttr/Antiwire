@@ -1306,7 +1306,7 @@
   "app_history_loading": "Wczytywanie historii…",
   "app_history_failed": "Nie udało się wczytać historii",
   "app_history_signatures": "Podpisy",
-  "app_history_signatures_unchecked": "Jeszcze nie sprawdzono. Antiwire sprawdza podpis programu, gdy program korzysta z sieci. Niektórych programów nie można sprawdzić, na przykład aplikacji ze sklepu Microsoft Store i usług współdzielących proces hosta.",
+  "app_history_signatures_unchecked": "Jeszcze nie sprawdzono. Antiwire sprawdza podpis programu, gdy program korzysta z sieci. Niektórych programów nie można sprawdzić, na przykład usług współdzielących proces hosta.",
   "app_history_signatures_unsupported": "Programy w tym systemie nie mają podpisu, który Antiwire mógłby sprawdzić.",
   "app_history_signer_unreadable": "Nie udało się odczytać nazwy podpisującego",
   "app_history_status_verified": "Zweryfikowany",

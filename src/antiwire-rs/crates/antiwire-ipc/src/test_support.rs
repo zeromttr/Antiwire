@@ -112,7 +112,10 @@ impl TestParts {
                 shutdown: CancellationToken::new(),
             },
             rules,
-            application_history: Arc::new(ApplicationHistoryService::new(Arc::clone(&store))),
+            application_history: Arc::new(ApplicationHistoryService::new(
+                Arc::clone(&store),
+                CancellationToken::new(),
+            )),
             engine,
             geo: Arc::new(ArcSwap::from_pointee(GeoIpLookup::new())),
             dns_interceptor: Arc::new(antiwire_dns::DnsInterceptorSlot::new()),

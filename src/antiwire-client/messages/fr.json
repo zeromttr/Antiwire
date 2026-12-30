@@ -1306,7 +1306,7 @@
   "app_history_loading": "Chargement de l'historique…",
   "app_history_failed": "Impossible de charger l'historique",
   "app_history_signatures": "Signatures",
-  "app_history_signatures_unchecked": "Pas encore vérifié. Antiwire vérifie la signature d'un programme lorsque celui-ci utilise le réseau. Certains programmes ne peuvent pas être vérifiés, comme les applications du Microsoft Store et les services qui partagent un processus hôte.",
+  "app_history_signatures_unchecked": "Pas encore vérifié. Antiwire vérifie la signature d'un programme lorsque celui-ci utilise le réseau. Certains programmes ne peuvent pas être vérifiés, comme les services qui partagent un processus hôte.",
   "app_history_signatures_unsupported": "Les programmes de ce système ne portent aucune signature qu'Antiwire puisse vérifier.",
   "app_history_signer_unreadable": "Le nom du signataire n'a pas pu être lu",
   "app_history_status_verified": "Vérifiée",

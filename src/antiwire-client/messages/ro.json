@@ -1306,7 +1306,7 @@
   "app_history_loading": "Se încarcă istoricul…",
   "app_history_failed": "Istoricul nu a putut fi încărcat",
   "app_history_signatures": "Semnături",
-  "app_history_signatures_unchecked": "Neverificat încă. Antiwire verifică semnătura unui program atunci când programul folosește rețeaua. Unele programe nu pot fi verificate, cum ar fi aplicațiile din Microsoft Store și serviciile care împart un proces gazdă.",
+  "app_history_signatures_unchecked": "Neverificat încă. Antiwire verifică semnătura unui program atunci când programul folosește rețeaua. Unele programe nu pot fi verificate, cum ar fi serviciile care împart un proces gazdă.",
   "app_history_signatures_unsupported": "Programele din acest sistem nu au o semnătură pe care Antiwire să o poată verifica.",
   "app_history_signer_unreadable": "Numele semnatarului nu a putut fi citit",
   "app_history_status_verified": "Verificată",

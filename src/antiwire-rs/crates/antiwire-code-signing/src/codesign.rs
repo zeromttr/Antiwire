@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::finding::{Finding, UnknownReason};
 use crate::local_file::LocalFile;
-use crate::signer::AppleSigner;
+use crate::signer::{AppleSigner, Signer};
 
 /// Codesign reads the whole program to verify it.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,7 +42,7 @@ fn finding(path: &Path) -> Option<Finding> {
     let requirement = format!("-R={}", requirement(&signer)?);
     let verified = codesign(&["--verify", "--strict", &requirement, "--"], path)?;
     match verified.status.code()? {
-        0 => Some(Finding::Verified(signer.into())),
+        0 => Some(Finding::Verified(Signer::from(signer).into())),
         FAILED => Some(Finding::Invalid),
         REQUIREMENT_NOT_MET => Some(Finding::Untrusted),
         _ => None,

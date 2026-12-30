@@ -1,9 +1,11 @@
 //! Finding the catalog that lists a file.
 //!
 //! Windows signs many programs of its own by listing their hashes in a signed catalog, and
-//! leaves the files themselves unsigned.
+//! leaves the files themselves unsigned. An app package brings such a catalog of its own.
 
 #![allow(unsafe_code)]
+
+use std::path::Path;
 
 use data_encoding::HEXUPPER;
 use windows::Win32::Foundation::{ERROR_BAD_EXE_FORMAT, ERROR_NOT_FOUND, GetLastError};
@@ -16,9 +18,9 @@ use windows::Win32::Security::WinTrust::DRIVER_ACTION_VERIFY;
 use windows::core::w;
 
 use crate::local_file::LocalFile;
-use crate::struct_size;
+use crate::{struct_size, wide};
 
-/// A file's entry in a catalog installed on this computer.
+/// A file's entry in a catalog on this computer.
 ///
 /// That a catalog lists the file is no proof of anything until the catalog is verified.
 pub(crate) struct CatalogEntry<'file> {
@@ -41,21 +43,37 @@ impl<'file> CatalogEntry<'file> {
     /// every Windows this runs on list them by SHA-256.
     pub(crate) fn find(file: &'file LocalFile) -> windows::core::Result<Option<Self>> {
         let administrator = CatalogAdministrator::acquire()?;
-        let hash = match administrator.hash(file) {
-            // An executable too damaged to have a hash is in no catalog.
-            Err(error) if error.code() == ERROR_BAD_EXE_FORMAT.to_hresult() => return Ok(None),
-            hash => hash?,
-        };
-        let Some(catalog) = administrator.catalog_listing(&hash)? else {
+        let Some(hash) = administrator.hash(file)? else {
             return Ok(None);
         };
-        Ok(Some(Self {
+        let catalog = administrator.catalog_listing(&hash)?;
+        Ok(catalog.map(|catalog| Self::new(file, catalog, hash, administrator)))
+    }
+
+    /// The entry `file` has to have in the catalog at `catalog`, which is not looked into.
+    /// `None` for a file that has no hash and so can be in none.
+    pub(crate) fn expected_in(
+        catalog: &Path,
+        file: &'file LocalFile,
+    ) -> windows::core::Result<Option<Self>> {
+        let administrator = CatalogAdministrator::acquire()?;
+        let hash = administrator.hash(file)?;
+        Ok(hash.map(|hash| Self::new(file, wide(catalog), hash, administrator)))
+    }
+
+    fn new(
+        file: &'file LocalFile,
+        catalog: Vec<u16>,
+        hash: Vec<u8>,
+        administrator: CatalogAdministrator,
+    ) -> Self {
+        Self {
             file,
             catalog,
             tag: HEXUPPER.encode(&hash).encode_utf16().chain([0]).collect(),
             hash,
             administrator,
-        }))
+        }
     }
 }
 
@@ -87,10 +105,11 @@ impl CatalogAdministrator {
         self.0
     }
 
-    /// The hash catalogs list `file` by. For a program it leaves out where a signature goes.
+    /// The hash catalogs list `file` by. For a program it leaves out where a signature goes,
+    /// and one too damaged to tell where that is has none.
     ///
     /// <https://learn.microsoft.com/windows/win32/api/mscat/nf-mscat-cryptcatadmincalchashfromfilehandle2>
-    fn hash(&self, file: &LocalFile) -> windows::core::Result<Vec<u8>> {
+    fn hash(&self, file: &LocalFile) -> windows::core::Result<Option<Vec<u8>>> {
         let calculate = |buffer: Option<*mut u8>, size: &mut u32| {
             // SAFETY: both handles are open for the call, and `size` holds the length of the
             // buffer, or the buffer is absent.
@@ -101,9 +120,12 @@ impl CatalogAdministrator {
         let mut size = 0;
         calculate(None, &mut size)?;
         let mut hash = vec![0; usize::try_from(size)?];
-        calculate(Some(hash.as_mut_ptr()), &mut size)?;
+        match calculate(Some(hash.as_mut_ptr()), &mut size) {
+            Err(error) if error.code() == ERROR_BAD_EXE_FORMAT.to_hresult() => return Ok(None),
+            calculated => calculated?,
+        }
         hash.truncate(usize::try_from(size)?);
-        Ok(hash)
+        Ok(Some(hash))
     }
 
     /// The path of the first catalog that lists `hash`, NUL-terminated.

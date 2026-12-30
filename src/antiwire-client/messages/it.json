@@ -1306,7 +1306,7 @@
   "app_history_loading": "Caricamento della cronologia…",
   "app_history_failed": "Impossibile caricare la cronologia",
   "app_history_signatures": "Firme",
-  "app_history_signatures_unchecked": "Non ancora verificata. Antiwire verifica la firma di un programma quando il programma usa la rete. Alcuni programmi non possono essere verificati, come le app di Microsoft Store e i servizi che condividono un processo host.",
+  "app_history_signatures_unchecked": "Non ancora verificata. Antiwire verifica la firma di un programma quando il programma usa la rete. Alcuni programmi non possono essere verificati, come i servizi che condividono un processo host.",
   "app_history_signatures_unsupported": "I programmi di questo sistema non hanno una firma che Antiwire possa verificare.",
   "app_history_signer_unreadable": "Impossibile leggere il nome del firmatario",
   "app_history_status_verified": "Verificata",
