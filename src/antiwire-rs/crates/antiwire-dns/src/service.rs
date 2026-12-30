@@ -622,7 +622,8 @@ pub(crate) mod testing {
         }
     }
 
-    const CLIENT: &str = "127.0.0.1:53000";
+    /// No socket is ever bound to port 0, so nothing is read to find its owner.
+    const CLIENT: &str = "127.0.0.1:0";
 
     /// `wire` as a UDP query from one loopback client.
     pub(crate) fn client_query(wire: &[u8], received_at: Instant) -> Query<'_> {
