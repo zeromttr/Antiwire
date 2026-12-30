@@ -3,7 +3,7 @@
 pf matches addresses and ports, not the program that opened a connection. This filter lets
 Antiwire block applications on macOS. It is **in no release**: macOS runs it only when it is
 signed with an Apple Developer ID, which needs a paid Apple Developer account. Until there is one,
-it is only compiled and linted, and it has never run on a Mac.
+it is only compiled and linted, and it has never run on a Mac. Issue #176 lists what is left to do.
 
 | Part | What it is |
 |---|---|
