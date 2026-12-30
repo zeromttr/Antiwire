@@ -110,7 +110,7 @@ impl<S: FlowStore> FlowTracker<S> {
         let flow = ActiveFlow {
             row: self.store.reserve_row(),
             persisted_app_id: owner.app_id,
-            persisted_script_run: owner.script_run.clone(),
+            persisted_origin: owner.origin.clone(),
             owner,
             bytes_sent: 0,
             bytes_received: 0,
@@ -148,14 +148,14 @@ impl<S: FlowStore> FlowTracker<S> {
         let ResolvedApplication {
             app_id,
             app,
-            script_run,
+            origin,
         } = self.processor.resolve_flow_app(key, owner);
         let owners = self.processor.owners();
         FlowOwner {
             opener: owners.opener(owner, app.executable(), opened),
             app_id,
             app,
-            script_run,
+            origin,
         }
     }
 

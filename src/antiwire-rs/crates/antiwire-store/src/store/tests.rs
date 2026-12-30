@@ -62,7 +62,7 @@ fn test_log(base: OffsetDateTime) -> NewConnectionLog {
     NewConnectionLog {
         id: next_row(),
         updates: 1,
-        script_run: None,
+        origin: None,
         timestamp: base,
         app_id: 1,
         app_path: String::new(),

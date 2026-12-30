@@ -1,7 +1,7 @@
 //! User-requested deletion of recent or all history.
 //!
 //! Covers what a user reads as their activity record: connection logs and the
-//! scripts they name, the dashboard activity buckets built from them, and alerts.
+//! origins they name, the dashboard activity buckets built from them, and alerts.
 //! Rules, settings, applications, AI decisions, network devices and DNS state are
 //! kept, for the reasons given in `retention`: they are policy, or deleting them
 //! would change what the daemon announces or attributes next.
@@ -50,7 +50,7 @@ impl Store {
                 )?
             }
         };
-        self.delete_unnamed_script_runs()?;
+        self.delete_unnamed_origins()?;
         if removed > 0 {
             while self.reclaim_space()? {}
         }

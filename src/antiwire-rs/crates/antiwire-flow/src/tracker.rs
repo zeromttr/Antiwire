@@ -4,7 +4,7 @@ use antiwire_events::CollectorHealth;
 use antiwire_policy::AppIdentity;
 #[cfg(test)]
 use antiwire_store::NewConnectionLog;
-use antiwire_store::{RemoteName, Script, ScriptRun};
+use antiwire_store::{Origin, RemoteName, Script};
 use antiwire_tuning::FLOW_BYTE_SAVE_INTERVAL;
 #[cfg(test)]
 use antiwire_tuning::UNOWNED_FLOW_WRITE_DELAY;
@@ -77,7 +77,7 @@ struct ActiveFlow {
     db_row_created: bool,
     /// The application the row was last filed under, and the script it names.
     persisted_app_id: i32,
-    persisted_script_run: Option<Arc<ScriptRun>>,
+    persisted_origin: Option<Arc<Origin>>,
     /// The name the row was last given.
     persisted_domain: RemoteName,
     /// Cached `GeoIP` result for this flow's remote address so periodic flushes
@@ -114,14 +114,14 @@ struct FlowOwner {
     opener: Opener,
     app_id: i32,
     app: AppIdentity,
-    /// What it runs, when it is the runtime of a script.
-    script_run: Option<Arc<ScriptRun>>,
+    /// What it comes from, as far as more than its program is known.
+    origin: Option<Arc<Origin>>,
 }
 
 impl FlowOwner {
     /// The script it runs, however that was started.
     fn script(&self) -> Option<Script> {
-        Some(self.script_run.as_ref()?.script.clone())
+        self.origin.as_ref()?.script.clone()
     }
 }
 

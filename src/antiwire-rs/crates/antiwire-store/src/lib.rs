@@ -28,10 +28,9 @@ pub use models::{
     ConnectionLogQuery, CountryStatistics, DaemonSetting, DnsBypass, DomainDecision,
     DomainDecisionPage, DomainDecisionQuery, DomainDecisionVerdictFilter, DomainLookup,
     FirewallRule, NetworkDevice, NetworkDeviceWatch, NetworkScanRange, NewAlert, NewConnectionLog,
-    NewSignerChange, RecordedChange, RecordedScriptRun, RecordedSignature, RuleSigner, Script,
-    ScriptKind, ScriptParent, ScriptRun, ScriptSignatures, SignatureStatus, SignerBlock,
-    SignerChange, SignerChangeState, activity_bucket_start, decode_blocklist_names,
-    encode_blocklist_names,
+    NewSignerChange, Origin, OriginParent, OriginSignatures, RecordedChange, RecordedOrigin,
+    RecordedSignature, RuleSigner, Script, ScriptKind, SignatureStatus, SignerBlock, SignerChange,
+    SignerChangeState, activity_bucket_start, decode_blocklist_names, encode_blocklist_names,
 };
 pub use remote_name::{DomainEvidence, RemoteName};
 pub use settings_feed::SettingsFeed;

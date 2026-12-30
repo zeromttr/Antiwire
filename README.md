@@ -23,8 +23,8 @@ Antiwire is at version `0.1.2` and under active development.
 ## Features
 
 - Live traffic, active connections per application, and connection history.
-- The script behind a connection, such as `test.mjs` run through `bun`, with the processes that
-  started it and who signed them.
+- The processes that led to a connection and who signed them, and the script behind it, such as
+  `test.mjs` run through `bun`.
 - Firewall rules for domains, IP addresses, CIDR ranges, and countries, and on Windows for
   applications.
 - DNS filtering with encrypted upstreams (DoH, DoT, DoQ), optional community blocklists, and
@@ -119,13 +119,27 @@ system's DNS settings, and what Private Relay carries, Safari browsing for one, 
 The daemon needs Administrator or root. Without it, it still runs but cannot enforce rules or
 count traffic. When it falls back to a weaker collector, the app shows a degraded state.
 
+## Process chains
+
+A connection always belongs to the program that made it. Its details list the processes that
+started that program, each with its signer on Windows and macOS: an app opened from the desktop on
+Windows shows `explorer.exe` above it. Rules, totals and charts go by the program, never by what
+started it.
+
+- A process that had ended before Antiwire could see it is missing from the chain, with those
+  before it. Windows reports how every process was started, so this is rare there. Linux and macOS
+  are asked about a process while it runs, and hand the children of one that ended to another,
+  such as `systemd` or `launchd`.
+- On Windows, a program can start another under a parent of its choice. Take the chain for a label
+  and no proof.
+- At most eight processes are listed.
+
 ## Scripts
 
 A connection of a program that runs scripts is shown under the script, module, task or package it
-runs. The details of a connection list the processes that led to it, each with its signer on
-Windows and macOS. What `go run`, `nim r`, `crystal run` and, from a single file, `dotnet run`
-build is shown under its source. On Windows, so is what `zig run` builds, and what Cargo and
-`rust-script` build from a single file.
+runs. What `go run`, `nim r`, `crystal run` and, from a single file, `dotnet run` build is shown
+under its source. On Windows, so is what `zig run` builds, and what Cargo and `rust-script` build
+from a single file.
 
 | | Known |
 |---|---|
@@ -138,8 +152,8 @@ build is shown under its source. On Windows, so is what `zig run` builds, and wh
 - The name comes from the command line, which whoever starts a program chooses. Take it for a
   label: a program can name a script that it does not run.
 - Rules apply to the runtime, not to the script. Blocking Bun blocks everything run with it.
-- Antiwire keeps the name and path of a script, and of the programs that led to it. It does not
-  keep the rest of a command line, nor code given on one: that is shown as inline code.
+- Antiwire keeps the name and path of a script and of the programs in a chain. It does not keep
+  the rest of a command line, nor code given on one: that is shown as inline code.
 - On Linux and macOS the command line is read from the running process, so a script that ends
   right after it connects can be missed. There the connection shows the runtime alone.
 - Some scripts run inside a program whose command line does not name them. An extension of Visual

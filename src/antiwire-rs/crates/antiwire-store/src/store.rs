@@ -68,6 +68,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (16, include_str!("../migrations/016_signer_changes.sql")),
     (17, include_str!("../migrations/017_program_blocks.sql")),
     (18, include_str!("../migrations/018_script_runs.sql")),
+    (19, include_str!("../migrations/019_origins.sql")),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.

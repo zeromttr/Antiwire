@@ -318,7 +318,7 @@ pub fn test_log(key: &FlowKey) -> NewConnectionLog {
     NewConnectionLog {
         id: 1,
         updates: 1,
-        script_run: None,
+        origin: None,
         is_close: true,
         timestamp: OffsetDateTime::now_utc(),
         app_id: 1,

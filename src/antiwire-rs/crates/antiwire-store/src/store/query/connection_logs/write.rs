@@ -3,16 +3,17 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rusqlite::ToSql;
 use time::OffsetDateTime;
 
 use super::super::activity::{ActivityDelta, apply_activity_deltas};
-use super::super::script_runs::script_run_id;
+use super::super::origins::origin_id;
 use super::filter::is_blocked_action;
 use crate::error::Result;
-use crate::models::{NewConnectionLog, ScriptRun, activity_bucket_start, to_unix_nanos};
+use crate::models::{NewConnectionLog, Origin, activity_bucket_start, to_unix_nanos};
 use crate::remote_name::RemoteName;
 use crate::store::Store;
 
@@ -63,20 +64,21 @@ impl Store {
                     country_code = CASE WHEN country_code = '' THEN ?10 ELSE country_code END,
                     isp = CASE WHEN isp = '' THEN ?11 ELSE isp END,
                     blocklist_names = CASE WHEN ?12 = '' THEN blocklist_names ELSE ?12 END,
-                    closed_at = ?13, script_run_id = ?14
+                    closed_at = ?13, origin_id = ?14
                  WHERE id = ?1",
             )?;
             let mut insert = tx.prepare_cached(
                 "INSERT INTO connection_logs (
                     id, app_id, app_path, bytes_sent, bytes_received, last_seen, action_taken,
                     dst_domain, dst_domain_inferred, country_code, isp, blocklist_names,
-                    closed_at, script_run_id, timestamp, protocol, src_ip, src_port, dst_ip,
+                    closed_at, origin_id, timestamp, protocol, src_ip, src_port, dst_ip,
                     dst_port
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                     ?17, ?18, ?19, ?20)",
             )?;
             let mut activity = HashMap::<OffsetDateTime, ActivityDelta>::new();
-            let mut scripts = HashMap::<&ScriptRun, i64>::new();
+            // Those of one process are one value, which is far cheaper to tell than its text.
+            let mut origins = HashMap::<*const Origin, i64>::new();
             for log in logs {
                 let delta = activity
                     .entry(activity_bucket_start(log.last_seen))
@@ -91,11 +93,11 @@ impl Store {
                 // its start.
                 let last_seen = to_unix_nanos(log.last_seen).max(start);
                 let closed_at = log.is_close.then_some(last_seen);
-                let script_run_id = match log.script_run.as_deref() {
+                let origin_id = match &log.origin {
                     None => None,
-                    Some(run) => Some(match scripts.entry(run) {
+                    Some(origin) => Some(match origins.entry(Arc::as_ptr(origin)) {
                         Entry::Occupied(entry) => *entry.get(),
-                        Entry::Vacant(entry) => *entry.insert(script_run_id(tx, run)?),
+                        Entry::Vacant(entry) => *entry.insert(origin_id(tx, origin)?),
                     }),
                 };
                 let changing: [&dyn ToSql; 14] = [
@@ -112,7 +114,7 @@ impl Store {
                     &log.isp,
                     &log.blocklist_names,
                     &closed_at,
-                    &script_run_id,
+                    &origin_id,
                 ];
                 if update.execute(changing.as_slice())? > 0 {
                     continue;

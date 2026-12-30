@@ -14,7 +14,7 @@ import RecordsPanelSkeleton from './list/RecordsPanelSkeleton';
 import type { RecordsSortKey } from '#lib/models/records-sort.ts';
 import { recordDomainLabel } from '#lib/models/record-domain.ts';
 import { recordProtocolColorVar } from '#lib/models/protocol-colors.ts';
-import { connectionOrigin } from '#lib/models/scripts.ts';
+import { connectionOrigin } from '#lib/models/origins.ts';
 import { recordProtocolLabel } from '#lib/models/well-known-ports.ts';
 import { m } from '#lib/i18n/messages.ts';
 import type { ConnectionLog } from '#lib/types/index.ts';
@@ -105,7 +105,7 @@ const SocketRow = memo(function SocketRow({
   const protoColor = recordProtocolColorVar(protoLabel);
   const blocklistTip = recordBlocklistTooltip(row);
   const blocked = st.dot === 'var(--bad)';
-  const script = row.scriptRun?.script;
+  const script = row.origin?.script;
   const origin = connectionOrigin(row.applicationName, script);
   // A blocked row differs by shape as well as colour.
   const dot = blocked ? (

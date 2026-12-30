@@ -1442,8 +1442,8 @@ fn the_row_of_a_connection_names_its_script() {
             .logs
             .into_iter()
             .map(|log| {
-                let script = log.script_run.map(|run| run.run.script.path.clone());
-                (log.src_port, script)
+                let script = log.origin.and_then(|it| it.origin.script.clone());
+                (log.src_port, script.map(|script| script.path))
             })
             .collect();
         paths.sort();
@@ -2958,7 +2958,7 @@ fn active_flow() -> ActiveFlow {
             opener: test_support::opening(0, None, Instant::now()).opener,
             app_id: 0,
             app: AppIdentity::unidentified(),
-            script_run: None,
+            origin: None,
         },
         bytes_sent: 100,
         bytes_received: 0,
@@ -2967,7 +2967,7 @@ fn active_flow() -> ActiveFlow {
         byte_saves: ByteSaves::default(),
         db_row_created: false,
         persisted_app_id: 0,
-        persisted_script_run: None,
+        persisted_origin: None,
         persisted_domain: RemoteName::default(),
         geo: None,
         name_lookup: NameLookup::default(),

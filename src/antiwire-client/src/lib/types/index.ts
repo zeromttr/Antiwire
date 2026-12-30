@@ -1,4 +1,4 @@
-import type { ScriptRun } from '#lib/models/scripts.ts';
+import type { Origin } from '#lib/models/origins.ts';
 
 export type NavRoute =
   | 'dashboard'
@@ -150,7 +150,7 @@ export interface ConnectionLog {
   /** Catalog ids / custom list names that produced a hosts-blocklist block. */
   blocklistNames: string[];
   /** What the application was running. Absent when it is no runtime, or that is not known. */
-  scriptRun?: ScriptRun;
+  origin?: Origin;
 }
 
 export interface AppSummary {

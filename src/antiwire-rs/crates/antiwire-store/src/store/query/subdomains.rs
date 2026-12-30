@@ -96,7 +96,7 @@ mod tests {
             blocklist_names: String::new(),
             is_close: false,
             updates: 1,
-            script_run: None,
+            origin: None,
         }
     }
 

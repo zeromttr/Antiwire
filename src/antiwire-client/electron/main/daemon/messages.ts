@@ -56,7 +56,7 @@ export interface ActiveScript {
 /** `ScriptKind` by name; a number when the daemon sends a value this proto does not know. */
 export type ScriptKind = string | number;
 
-export interface ScriptParent {
+export interface OriginParent {
   name: string;
   path: string;
   script: string;
@@ -71,13 +71,14 @@ export interface Script {
   kind: ScriptKind;
 }
 
-export interface ScriptRun {
+export interface Origin {
+  /** Not set when the program ran none, or that is not known. */
   script?: Script | null;
   scriptSignatureStatus: SignatureStatus;
   scriptSigner: string;
   programSignatureStatus: SignatureStatus;
   programSigner: string;
-  parents: ScriptParent[];
+  parents: OriginParent[];
 }
 
 export interface ActiveApplicationsResponse {
@@ -107,8 +108,8 @@ export interface TrafficEvent {
   closedAt: number;
   isActive: boolean;
   appId: number;
-  /** Set only on saved records of a runtime whose script is known. */
-  scriptRun?: ScriptRun | null;
+  /** The place in the page's `origins`, from 1; 0 for none and on realtime events. */
+  origin: number;
 }
 
 export interface CountryStatisticsResponse {
@@ -137,6 +138,8 @@ export interface LogRequest {
 
 export interface LogResponse {
   logs: TrafficEvent[];
+  /** What the connections of `logs` came from, each once. */
+  origins: Origin[];
   totalCount: number;
   blockedCount: number;
 }

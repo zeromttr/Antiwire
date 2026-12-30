@@ -1,29 +1,147 @@
-//! Reads a running Windows process's command line.
+//! Asks Windows about one running process.
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Wdk::System::Threading::{
+    NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
+};
+use windows::Win32::Foundation::{
+    CloseHandle, FILETIME, HANDLE, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING,
+};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::core::PWSTR;
 
-/// Reads a process's full command line via `NtQueryInformationProcess`.
+/// A process that is held open. While it is, no other process is given its PID.
 ///
-/// Only `PROCESS_QUERY_LIMITED_INFORMATION` is needed on modern Windows. Any
-/// failure (exited, protected, or unsupported OS) returns `None`; callers keep
-/// the plain identity, so a failure here can never make attribution worse.
+/// It is opened for `PROCESS_QUERY_LIMITED_INFORMATION`, which is all that what is asked of it
+/// here needs. Each answer is `None` when Windows does not give it, as for a protected process.
+pub(super) struct OpenProcessHandle(HANDLE);
+
+impl OpenProcessHandle {
+    /// The process that has `pid`, or `None` when there is none or it cannot be opened.
+    ///
+    /// <https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess>
+    #[expect(unsafe_code, reason = "FFI call to OpenProcess")]
+    pub(super) fn open(pid: u32) -> Option<Self> {
+        // SAFETY: the call takes no pointer, and any PID may be asked for. What it returns is
+        // closed by `Drop` alone.
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .ok()
+            .filter(|handle| !handle.is_invalid())
+            .map(Self)
+    }
+
+    /// When it was created, in Unix milliseconds.
+    ///
+    /// <https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes>
+    #[expect(unsafe_code, reason = "FFI call to GetProcessTimes")]
+    pub(super) fn created_ms(&self) -> Option<u64> {
+        /// The Unix epoch as a `FILETIME`, which counts 100 ns from 1601.
+        const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+
+        let mut created = FILETIME::default();
+        let [mut exited, mut kernel, mut user] = [FILETIME::default(); 3];
+        // SAFETY: the handle is open with the right the call asks for, and the four outputs are
+        // live values of this frame, which is all it writes to.
+        unsafe {
+            GetProcessTimes(
+                self.0,
+                &raw mut created,
+                &raw mut exited,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        }
+        .ok()?;
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        Some(ticks.checked_sub(UNIX_EPOCH)? / 10_000)
+    }
+
+    /// The path of the executable it runs.
+    ///
+    /// <https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew>
+    #[expect(unsafe_code, reason = "FFI call to QueryFullProcessImageNameW")]
+    pub(super) fn executable(&self) -> Option<String> {
+        // Most paths fit the first. None is longer than the second:
+        // <https://learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation>
+        for capacity in [512, 32_768] {
+            let mut path = vec![0_u16; capacity];
+            let mut length = u32::try_from(capacity).ok()?;
+            // SAFETY: the handle is open with the right the call asks for. `path` is live and
+            // has room for the `length` characters the call is told it may write.
+            let read = unsafe {
+                QueryFullProcessImageNameW(
+                    self.0,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(path.as_mut_ptr()),
+                    &raw mut length,
+                )
+            };
+            if read.is_ok() {
+                // It is now how many were written, without the null that ends them.
+                return String::from_utf16(path.get(..length as usize)?).ok();
+            }
+        }
+        None
+    }
+
+    /// The PID of the process that created it, which another may have by now.
+    ///
+    /// It is `InheritedFromUniqueProcessId` of
+    /// <https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess>,
+    /// which says that later versions of Windows may change the function. They would then fail
+    /// it, and the parent is not known.
+    #[expect(
+        unsafe_code,
+        reason = "FFI call to NtQueryInformationProcess for the parent"
+    )]
+    pub(super) fn parent(&self) -> Option<u32> {
+        let mut basics = PROCESS_BASIC_INFORMATION::default();
+        let size = u32::try_from(size_of::<PROCESS_BASIC_INFORMATION>()).ok()?;
+        // SAFETY: the handle is open with the right the call asks for. `basics` is live, is the
+        // structure this class writes, and is `size` bytes. The returned length may be null.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                self.0,
+                ProcessBasicInformation,
+                (&raw mut basics).cast(),
+                size,
+                std::ptr::null_mut(),
+            )
+        };
+        status
+            .is_ok()
+            .then(|| u32::try_from(basics.InheritedFromUniqueProcessId).ok())?
+    }
+
+    /// The command line it was created with. One that has ended has none any more.
+    pub(super) fn command_line(&self) -> Option<String> {
+        command_line(self.0)
+    }
+}
+
+impl Drop for OpenProcessHandle {
+    #[expect(unsafe_code, reason = "FFI call to CloseHandle")]
+    fn drop(&mut self) {
+        // SAFETY: the handle was opened by `open`, is owned by this value alone, and is not
+        // used again.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Reads the command line of the process `handle` refers to, which is open for
+/// `PROCESS_QUERY_LIMITED_INFORMATION`. Any failure returns `None`.
 #[expect(
     unsafe_code,
     reason = "FFI call to NtQueryInformationProcess for the process command line"
 )]
-pub fn process_command_line(pid: u32) -> Option<String> {
-    use windows::Wdk::System::Threading::{
-        NtQueryInformationProcess, ProcessCommandLineInformation,
-    };
-    use windows::Win32::Foundation::{STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING};
-
+fn command_line(handle: HANDLE) -> Option<String> {
     /// Absolute ceiling for one command-line read; the OS caps command lines
     /// at 32 KiB, so anything beyond this is a corrupt length.
     const MAX_COMMAND_LINE_BYTES: usize = 131_072;
-
-    let handle = open_process(pid)?;
-    let _guard = ProcessHandleGuard(handle);
 
     let mut capacity_bytes = 2048usize;
     for _ in 0..4 {
@@ -33,7 +151,7 @@ pub fn process_command_line(pid: u32) -> Option<String> {
         let capacity_u32 = u32::try_from(buffer.len() * 8).ok()?;
         let mut return_len = 0u32;
         // SAFETY: `buffer` is alive for the call and `return_len` is a valid
-        // out pointer; the handle was opened with query rights above.
+        // out pointer; the handle is open with query rights.
         let status = unsafe {
             NtQueryInformationProcess(
                 handle,
@@ -89,44 +207,53 @@ pub fn process_command_line(pid: u32) -> Option<String> {
     None
 }
 
-#[expect(unsafe_code, reason = "FFI call to OpenProcess")]
-fn open_process(pid: u32) -> Option<HANDLE> {
-    // SAFETY: `OpenProcess` is called with a valid PID and limited query rights.
-    unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-        .ok()
-        .filter(|handle| !handle.is_invalid())
-}
-
-struct ProcessHandleGuard(HANDLE);
-
-impl Drop for ProcessHandleGuard {
-    #[expect(unsafe_code, reason = "FFI call to CloseHandle")]
-    fn drop(&mut self) {
-        // SAFETY: `CloseHandle` is only called on a handle opened by this module.
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A process may always open itself, so this needs no elevation.
     #[test]
-    fn own_process_command_line_is_readable() {
-        // The test process can always open itself with limited-query rights,
-        // so this exercises the real `NtQueryInformationProcess` path without
-        // elevation or live fixtures.
-        let command_line =
-            process_command_line(std::process::id()).expect("own command line resolves");
-        assert_ne!(command_line.trim(), "");
+    fn this_process_says_what_it_is_and_how_it_was_started() {
+        let own = OpenProcessHandle::open(std::process::id()).expect("this process");
+        let executable = std::env::current_exe().expect("its path");
+        assert_eq!(own.executable().as_deref(), executable.to_str());
+        let created = own.created_ms().expect("a time");
+        let now = netmetrics_core::unix_now_ms();
+        assert!(created <= now && now - created < 24 * 60 * 60_000);
+        assert!(own.command_line().is_some_and(|line| !line.is_empty()));
+    }
+
+    /// The path is longer than the first buffer that is tried for it.
+    #[test]
+    fn a_process_names_its_parent_and_a_long_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut folder = dir.path().canonicalize().expect("a path of any length");
+        while folder.as_os_str().len() < 700 {
+            folder.push("x".repeat(100));
+        }
+        std::fs::create_dir_all(&folder).expect("the folder");
+        let program = folder.join("child.exe");
+        let shell = std::env::var_os("ComSpec").expect("a shell");
+        std::fs::copy(shell, &program).expect("a program");
+        let mut child = std::process::Command::new(&program)
+            .args(["/c", "set /p x="])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("started");
+        let opened = OpenProcessHandle::open(child.id()).expect("the child");
+        let (parent, executable) = (opened.parent(), opened.executable());
+        drop(child.stdin.take());
+        child.wait().expect("ended");
+        assert_eq!(parent, Some(std::process::id()));
+        let executable = executable.expect("its path");
+        assert!(executable.ends_with(r"\child.exe"), "{executable}");
+        assert!(executable.len() > 512, "{executable}");
     }
 
     #[test]
-    fn exited_process_command_line_is_none() {
-        // PID 0 can never be opened: the failure must surface as `None`, never
-        // a panic, so callers keep the plain identity.
-        assert_eq!(process_command_line(0), None);
+    fn a_process_that_is_not_there_cannot_be_opened() {
+        assert!(OpenProcessHandle::open(0).is_none());
+        assert!(OpenProcessHandle::open(crate::test_support::NO_SUCH_PID).is_none());
     }
 }

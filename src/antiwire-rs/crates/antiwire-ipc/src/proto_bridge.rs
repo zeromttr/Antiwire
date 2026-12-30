@@ -9,9 +9,9 @@ mod domain_lookup;
 mod logs;
 mod network_mapping;
 mod notifications;
+mod origins;
 mod rules;
 mod scalars;
-mod scripts;
 mod settings;
 mod signer_changes;
 #[cfg(test)]

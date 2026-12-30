@@ -10,8 +10,8 @@ import type {
   SeenSubdomainsResponse,
   TrafficEvent,
 } from '../daemon/messages';
+import { originToDto, type OriginDto } from './origins';
 import { pick } from './pick';
-import { scriptRunToDto, type ScriptRunDto } from './scripts';
 
 export interface ConnectionLogDto {
   id: number;
@@ -36,12 +36,14 @@ export interface ConnectionLogDto {
   lastSeen: number;
   countryCode: string;
   blocklistNames: string[];
-  /** What the application was running, when it is a runtime and that is known. */
-  scriptRun: ScriptRunDto | null;
+  /** What the connection came from, when more than its application is known. */
+  origin: OriginDto | null;
 }
 
-/** The JSON export has the fields in this order. */
-export function logToDto(l: TrafficEvent): ConnectionLogDto {
+/**
+ * `origins` are those of the page that `l` is in. The JSON export has the fields in this order.
+ */
+export function logToDto(l: TrafficEvent, origins: readonly OriginDto[]): ConnectionLogDto {
   return {
     id: l.id,
     closedAt: l.closedAt,
@@ -64,13 +66,14 @@ export function logToDto(l: TrafficEvent): ConnectionLogDto {
     lastSeen: l.lastSeen,
     countryCode: l.countryCode,
     blocklistNames: l.blocklistNames,
-    scriptRun: scriptRunToDto(l.scriptRun),
+    origin: origins[l.origin - 1] ?? null,
   };
 }
 
 export function logsPageToDto(page: LogResponse) {
+  const origins = page.origins.map(originToDto);
   return {
-    logs: page.logs.map(logToDto),
+    logs: page.logs.map((log) => logToDto(log, origins)),
     totalCount: page.totalCount,
     blockedCount: page.blockedCount,
   };
@@ -171,7 +174,7 @@ const CSV_HEADER = [
 export function logsToCsv(logs: readonly ConnectionLogDto[]): string {
   const rows = [CSV_HEADER];
   for (const log of logs) {
-    const script = log.scriptRun?.script;
+    const script = log.origin?.script;
     rows.push([
       neutralizeFormula(log.applicationName),
       neutralizeFormula(log.domain),
@@ -195,9 +198,13 @@ export function logsToCsv(logs: readonly ConnectionLogDto[]): string {
 
 /** `serde_json::to_vec_pretty`: two-space indentation. */
 export function logsToJson(logs: readonly ConnectionLogDto[]): string {
-  // These two are for the details panel only.
+  // The first two are for the details panel only, as is the origin of a program that ran no
+  // script: an export has thousands of rows, and most have one.
   const rows = logs.map(
-    ({ sourcePort: _sourcePort, applicationId: _applicationId, ...exported }) => exported,
+    ({ sourcePort: _sourcePort, applicationId: _applicationId, origin, ...exported }) => ({
+      ...exported,
+      scriptRun: origin?.script ? origin : null,
+    }),
   );
   return JSON.stringify(rows, null, 2);
 }

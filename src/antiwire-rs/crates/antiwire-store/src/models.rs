@@ -7,7 +7,7 @@ mod connection_logs;
 mod domain_decisions;
 mod firewall;
 mod network;
-mod script_runs;
+mod origins;
 mod settings;
 mod signer_changes;
 mod timestamps;
@@ -29,9 +29,7 @@ pub use domain_decisions::{
 };
 pub use firewall::{FirewallRule, RuleSigner};
 pub use network::{NetworkDevice, NetworkDeviceWatch, NetworkScanRange};
-pub use script_runs::{
-    RecordedScriptRun, Script, ScriptKind, ScriptParent, ScriptRun, ScriptSignatures,
-};
+pub use origins::{Origin, OriginParent, OriginSignatures, RecordedOrigin, Script, ScriptKind};
 pub(crate) use settings::normalize_ai_decision_mode;
 pub use settings::{DaemonSetting, DnsBypass, normalize_update_channel};
 pub use signer_changes::{

@@ -6,7 +6,7 @@
 mod live;
 
 use std::cell::OnceCell;
-use std::path::Path;
+use std::path::PathBuf;
 
 use netmetrics::{Launch, Owner, Owners, ProcessInfo};
 
@@ -36,8 +36,16 @@ impl<'a> Started<'a> {
 
     fn running(&self) -> Option<&live::Running> {
         self.running
-            .get_or_init(|| live::read(&self.process))
+            .get_or_init(|| {
+                live::read(self.process.pid)
+                    .filter(|running| live::is_same(&running.process, &self.process))
+            })
             .as_ref()
+    }
+
+    /// Whether how it was started is known at all. It may be reported yet when it is not.
+    pub(super) fn is_known(&self) -> bool {
+        self.reported.is_some() || self.running().is_some()
     }
 
     /// Its command line, where that is one string: on Windows.
@@ -61,8 +69,8 @@ impl<'a> Started<'a> {
     }
 
     /// The folder it is in now, which most programs never leave, while it runs.
-    pub(super) fn directory(&self) -> Option<&Path> {
-        self.running()?.directory.as_deref()
+    pub(super) fn directory(&self) -> Option<PathBuf> {
+        live::directory(&self.process)
     }
 
     /// The process that started it, as far as that is known.
@@ -71,10 +79,16 @@ impl<'a> Started<'a> {
             Some(launch) => launch.parent,
             None => self.running()?.parent?,
         };
-        let process = self
-            .owners
-            .creator(&Owner::from(self.process.clone()), pid)
-            .or_else(|| live::holder(pid, self.process.identity.start_ts))?;
-        Some(Self::new(self.owners, process))
+        if let Some(parent) = self.owners.creator(&Owner::from(self.process.clone()), pid) {
+            return Some(Self::new(self.owners, parent));
+        }
+        // One that is younger has the PID of a parent that has ended.
+        let running = live::read(pid)
+            .filter(|parent| parent.process.identity.start_ts <= self.process.identity.start_ts)?;
+        let parent = Self::new(self.owners, running.process.clone());
+        Some(Self {
+            running: OnceCell::from(Some(running)),
+            ..parent
+        })
     }
 }

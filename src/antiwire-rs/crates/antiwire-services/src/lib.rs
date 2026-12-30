@@ -18,11 +18,11 @@ mod lookup_clients;
 #[cfg(test)]
 mod lookup_fakes;
 mod network_mapping;
+mod origin_signatures;
 mod program_checks;
 mod program_use;
 mod recorded_signature;
 mod rule_service;
-mod script_signatures;
 mod settings_service;
 mod signer_changes;
 mod sync_runner;
@@ -45,6 +45,7 @@ pub use network_mapping::{
     DeviceWatchRequest, NetworkMappingWorker, NetworkMappingWorkerError, NetworkOverview,
     watch_matches_addr,
 };
+pub use origin_signatures::OriginSignatureService;
 pub use program_checks::ProgramChecks;
 pub use program_use::ProgramUseService;
 pub use recorded_signature::signer_name;
@@ -52,7 +53,6 @@ pub use rule_service::{
     CountryRuleSummary, CountrySelector, DomainBlock, NewCountryBlock, NewRule, ProgramBlockState,
     RuleListing, RuleSelector, RuleService, RuleServiceError,
 };
-pub use script_signatures::ScriptSignatureService;
 pub use settings_service::{SettingsError, SettingsService, SettingsServiceParts, SettingsUpdate};
 pub use signer_changes::{
     SignerChangeReview, SignerChangeService, SignerDecision, SignerDecisionError,

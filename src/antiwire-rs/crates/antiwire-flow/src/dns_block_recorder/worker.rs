@@ -135,7 +135,7 @@ impl DnsBlockWorker {
         let ResolvedApplication {
             app_id,
             app,
-            script_run,
+            origin,
         } = self.app_resolver.application_for(identity, &asker.owner);
         let log = NewConnectionLog::blocked_query(
             self.history.reserve_row(),
@@ -144,7 +144,7 @@ impl DnsBlockWorker {
             item.domain.clone(),
             from_unix_ms(item.blocked_at.unix_ms).unwrap_or_else(OffsetDateTime::now_utc),
             antiwire_store::encode_blocklist_names(&item.blocklist_names),
-            script_run,
+            origin,
         );
         // A later lookup inside the dedup window keeps its row, SIEM event and
         // sighting: that window only throttles the user notification.

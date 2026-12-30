@@ -29,7 +29,7 @@ impl Store {
                 SELECT id FROM connection_logs WHERE timestamp < ?1 ORDER BY timestamp LIMIT ?2)",
             connection_cutoff,
         )?;
-        self.delete_unnamed_script_runs()?;
+        self.delete_unnamed_origins()?;
 
         let buckets = self.purge_batch(
             "DELETE FROM activity_buckets WHERE bucket_start IN (

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use time::OffsetDateTime;
 
-use super::{RecordedScriptRun, ScriptRun};
+use super::{Origin, RecordedOrigin};
 use crate::remote_name::RemoteName;
 
 /// Persisted connection / flow log row.
@@ -40,8 +40,8 @@ pub struct ConnectionLog {
     /// Not closed, and opened since the daemon started. An unclosed row of an earlier run
     /// says only that nothing recorded its end.
     pub is_active: bool,
-    /// The script that made the connection, when it was one.
-    pub script_run: Option<Arc<RecordedScriptRun>>,
+    /// What the connection came from, as far as more than its program is known.
+    pub origin: Option<Arc<RecordedOrigin>>,
 }
 
 /// What one write says of a connection: its row, the first time, and what to add to and
@@ -75,8 +75,8 @@ pub struct NewConnectionLog {
     /// Updates to the connection that this one write stands for, which is what its
     /// activity bucket counts. More than one where earlier updates were put off.
     pub updates: u32,
-    /// The script that made the connection, when it was one.
-    pub script_run: Option<Arc<ScriptRun>>,
+    /// What the connection came from, as far as more than its program is known.
+    pub origin: Option<Arc<Origin>>,
 }
 
 impl NewConnectionLog {
@@ -91,7 +91,7 @@ impl NewConnectionLog {
         domain: String,
         at: OffsetDateTime,
         blocklist_names: String,
-        script_run: Option<Arc<ScriptRun>>,
+        origin: Option<Arc<Origin>>,
     ) -> Self {
         Self {
             id,
@@ -113,7 +113,7 @@ impl NewConnectionLog {
             blocklist_names,
             is_close: true,
             updates: 1,
-            script_run,
+            origin,
         }
     }
 
@@ -121,7 +121,11 @@ impl NewConnectionLog {
     /// `app_name` it ran through, or the application alone.
     #[must_use]
     pub fn made_by(&self, app_name: &str) -> String {
-        match self.script_run.as_deref().map(|run| &run.script) {
+        match self
+            .origin
+            .as_deref()
+            .and_then(|origin| origin.script.as_ref())
+        {
             None => app_name.to_owned(),
             Some(script) if script.name.is_empty() => {
                 format!("inline {} code ({app_name})", script.runtime)
@@ -249,18 +253,16 @@ mod tests {
     #[test]
     fn a_connection_is_named_by_its_script_and_what_that_ran_through() {
         let made_by = |script_name: Option<&str>| {
-            let run = script_name.map(|name| {
-                Arc::new(ScriptRun {
-                    program: String::new(),
-                    script: Script {
-                        runtime: "bun".to_owned(),
-                        kind: ScriptKind::File,
-                        name: name.to_owned(),
-                        path: String::new(),
-                    },
-                    parents: Vec::new(),
-                })
-            });
+            let origin = Origin {
+                program: String::new(),
+                script: script_name.map(|name| Script {
+                    runtime: "bun".to_owned(),
+                    kind: ScriptKind::File,
+                    name: name.to_owned(),
+                    path: String::new(),
+                }),
+                parents: Vec::new(),
+            };
             let (path, names) = (String::new(), String::new());
             NewConnectionLog::blocked_query(
                 1,
@@ -269,7 +271,7 @@ mod tests {
                 String::new(),
                 OffsetDateTime::UNIX_EPOCH,
                 names,
-                run,
+                Some(Arc::new(origin)),
             )
             .made_by("bun.exe")
         };

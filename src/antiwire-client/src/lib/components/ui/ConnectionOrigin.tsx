@@ -1,4 +1,4 @@
-import { connectionOrigin, type Script } from '#lib/models/scripts.ts';
+import { connectionOrigin, type Script } from '#lib/models/origins.ts';
 import { displayText } from '#lib/utils/index.ts';
 import styles from './ConnectionOrigin.module.css';
 
