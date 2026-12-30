@@ -22,6 +22,7 @@ mod error;
 pub mod expiring_map;
 mod flow;
 mod ip_packet;
+mod launch;
 mod process;
 mod socket;
 mod tcp_state;
@@ -67,6 +68,7 @@ pub use error::MetricsError;
 pub use flow::{ClosedUdpSocket, FlowTable, UpsertOutcome};
 #[doc(hidden)]
 pub use ip_packet::{IpTransport, locate_transport};
+pub use launch::Launch;
 #[doc(hidden)]
 pub use process::{PROCESS_CLOCK_SKEW, ProcessTable, WINDOWS_SYSTEM_PID, start_keys_agree};
 pub use socket::{EndpointOwner, LocalEndpoint, Ownership, SocketCount, SocketOwnerSnapshot};

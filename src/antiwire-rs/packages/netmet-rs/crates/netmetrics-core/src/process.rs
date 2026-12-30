@@ -1,4 +1,5 @@
-use crate::{ProcessIdentity, ProcessInfo, Timestamp};
+use crate::launch::{HeldLaunch, Launches};
+use crate::{Launch, ProcessIdentity, ProcessInfo, Timestamp};
 use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,9 @@ const RETENTION: Duration = Duration::from_secs(15 * 60);
 /// How far an event may be timed after its process stopped, or before it started: the
 /// clocks of different sources disagree by that much.
 pub const PROCESS_CLOCK_SKEW: Duration = Duration::from_secs(1);
+/// How long after its launch was logged a process may be dated to have started: both are of one
+/// creation, and only the reading of the clocks lies between them.
+const LAUNCH_SKEW: Duration = Duration::from_millis(100);
 /// The generations of one PID the table keeps, the latest first. Windows was measured giving
 /// one PID to a new process every 200 ms, and a question about one of them may come a second
 /// or more after it stopped. This keeps the processes of well over a second at that rate.
@@ -52,6 +56,8 @@ struct Generation {
     /// When the report it was first known from was made.
     seen: Instant,
     stopped: Option<Instant>,
+    /// How it was started, once that is known.
+    launch: Option<HeldLaunch>,
     id: u64,
 }
 
@@ -64,6 +70,16 @@ impl Generation {
             (_, Some(stopped)) if t > stopped => t - stopped,
             _ => Duration::ZERO,
         }
+    }
+
+    /// Whether a launch logged at `at` can be this process's: it had not stopped by then, and
+    /// no other launch is.
+    fn launched_at(&self, at: Instant) -> bool {
+        self.launch.is_none()
+            && self
+                .started
+                .is_none_or(|started| started <= at + LAUNCH_SKEW)
+            && self.stopped.is_none_or(|stopped| at <= stopped)
     }
 
     /// By when it had started, and the process that had the PID before it had stopped.
@@ -196,6 +212,7 @@ fn insert_earlier(order: &mut Order, holders: &mut Holders, pid: u32, mut genera
 pub struct ProcessTable {
     entries: HashMap<u32, Holders>,
     order: Order,
+    launches: Launches,
     next_id: u64,
     max_entries: usize,
 }
@@ -211,6 +228,7 @@ impl ProcessTable {
         Self {
             entries: HashMap::with_capacity(max_entries.min(1024)),
             order: Order::default(),
+            launches: Launches::new(max_entries),
             next_id: 0,
             max_entries,
         }
@@ -224,6 +242,58 @@ impl ProcessTable {
     /// it ran ([`insert_earlier`]), so the time it ran is not given to the later one;
     /// one with no creation time while the latest has one is ignored.
     pub fn started(&mut self, process: ProcessInfo, seen: Timestamp) {
+        let pid = process.pid;
+        self.record_start(process, seen);
+        self.settle_launch(pid);
+    }
+
+    /// Records how the process that had `pid` at `at` was started. The process and its launch
+    /// may be reported by two sources, in either order.
+    pub fn launched(&mut self, pid: u32, launch: Launch, at: Instant) {
+        self.launches.record(pid, launch, at);
+        self.settle_launch(pid);
+    }
+
+    /// Gives the launch waiting for the process of `pid` to that process, if it is held.
+    fn settle_launch(&mut self, pid: u32) {
+        let Some(at) = self.launches.waiting(pid) else {
+            return;
+        };
+        let launched = self.entries.get_mut(&pid).and_then(|holders| {
+            holders
+                .generations
+                .iter_mut()
+                .find(|held| held.launched_at(at))
+        });
+        if let Some(launched) = launched {
+            launched.launch = self.launches.take(pid);
+        }
+    }
+
+    /// How the process of `pid` created at `start_ts`, a known time, was started, when that
+    /// was reported.
+    #[must_use]
+    pub fn launch_of(&self, pid: u32, start_ts: u64) -> Option<Launch> {
+        let launch = self.created_at(pid, start_ts)?.launch.as_ref()?;
+        Some(launch.get())
+    }
+
+    /// The process that had the PID `parent` when the process of `pid` created at `start_ts`
+    /// started, which it can only have been started by if it was there first.
+    #[must_use]
+    pub fn creator_of(&self, pid: u32, start_ts: u64, parent: u32) -> Option<&ProcessIdentity> {
+        let begun = self.created_at(pid, start_ts)?.started?;
+        let holders = self.entries.get(&parent)?;
+        holders
+            .generations
+            .iter()
+            .find(|held| held.started.is_some_and(|started| started <= begun))
+            .filter(|held| held.distance(begun) <= PROCESS_CLOCK_SKEW)
+            .map(|held| &held.identity)
+    }
+
+    /// [`Self::started`], but for the launch.
+    fn record_start(&mut self, process: ProcessInfo, seen: Timestamp) {
         let ProcessInfo { pid, identity } = process;
         let start = identity.start_ts;
         let started = (start != 0).then(|| seen.back_to(start)).flatten();
@@ -277,6 +347,7 @@ impl ProcessTable {
             started,
             seen: seen.at,
             stopped: None,
+            launch: None,
             id,
         };
         if let Some(holders) = self.entries.get_mut(&pid) {
@@ -465,9 +536,10 @@ impl ProcessTable {
             .find(|held| held.identity.start_ts == start_ts)
     }
 
-    /// Removes the processes that stopped longer than the retention before `now`, and returns how
-    /// many it removed.
+    /// Removes the processes that stopped longer than the retention before `now`, and the
+    /// launches that waited too long for theirs. Returns how many processes it removed.
     pub fn sweep(&mut self, now: Instant) -> usize {
+        self.launches.sweep(now);
         let mut removed = 0;
         while let Some(&(leaves, id, pid)) = self.order.stopped.first()
             && leaves < now
@@ -562,6 +634,85 @@ mod tests {
     /// The process something PID 42 did at `t`, with start key `key`, is named for.
     fn named(table: &ProcessTable, key: u64, t: Instant) -> Option<&ProcessIdentity> {
         table.match_start_key(42, key, t).1
+    }
+
+    fn launch(parent: u32, command_line: &str) -> Launch {
+        Launch {
+            parent,
+            command_line: Some(command_line.to_owned()),
+        }
+    }
+
+    /// The process and its launch come from two sources, so either may be first.
+    #[test]
+    fn a_launch_is_of_the_process_it_was_logged_for_in_either_order() {
+        let mut table = ProcessTable::new(8);
+        table.launched(42, launch(7, "bun one.mjs"), at(1_001));
+        assert_eq!(table.launch_of(42, 1_000), None);
+        table.start(process(42, 1_000));
+        assert_eq!(table.launch_of(42, 1_000), Some(launch(7, "bun one.mjs")));
+
+        table.stopped_with_identity(42, moment(2_000), None);
+        table.start(process(42, 2_100));
+        table.launched(42, launch(8, "bun two.mjs"), at(2_101));
+        assert_eq!(table.launch_of(42, 1_000), Some(launch(7, "bun one.mjs")));
+        assert_eq!(table.launch_of(42, 2_100), Some(launch(8, "bun two.mjs")));
+        assert_eq!(table.launch_of(42, 2_101), None, "no such process");
+        assert_eq!(table.launch_of(43, 1_000), None, "no such PID");
+    }
+
+    /// The launch of a PID's next process is not given to the one that had it before, whether
+    /// that one has stopped or its stop was lost.
+    #[test]
+    fn a_launch_is_not_given_to_the_process_before() {
+        for stop_is_lost in [false, true] {
+            let mut table = ProcessTable::new(8);
+            table.start(process(42, 1_000));
+            table.launched(42, launch(7, "bun one.mjs"), at(1_001));
+            if !stop_is_lost {
+                table.stopped_with_identity(42, moment(2_000), None);
+            }
+            table.launched(42, launch(8, "bun two.mjs"), at(2_100));
+            assert_eq!(table.launch_of(42, 1_000), Some(launch(7, "bun one.mjs")));
+            table.start(process(42, 2_100));
+            assert_eq!(table.launch_of(42, 2_100), Some(launch(8, "bun two.mjs")));
+        }
+    }
+
+    /// The launches of the processes that ran when a source started are logged long after they
+    /// began, and a launch whose process is never named is no later one's.
+    #[test]
+    fn a_launch_is_not_given_to_a_process_that_started_after_it() {
+        let mut table = ProcessTable::new(8);
+        table.launched(42, launch(7, "bun one.mjs"), at(60_000));
+        table.start(process(42, 1_000));
+        assert_eq!(table.launch_of(42, 1_000), Some(launch(7, "bun one.mjs")));
+
+        table.launched(43, launch(7, "bun one.mjs"), at(1_000));
+        table.start(process(43, 5_000));
+        assert_eq!(table.launch_of(43, 5_000), None);
+    }
+
+    /// The creator is whoever had the PID when the process started: not the process that has
+    /// it since, nor one that had ended long before.
+    #[test]
+    fn a_creator_had_its_pid_when_the_process_started() {
+        let mut table = ProcessTable::new(8);
+        table.start(process(7, 1_000));
+        table.start(process(42, 5_000));
+        table.stopped_with_identity(7, moment(6_000), None);
+        table.start(process(7, 7_000));
+        let creator = |table: &ProcessTable| table.creator_of(42, 5_000, 7).map(|p| p.start_ts);
+        assert_eq!(creator(&table), Some(1_000));
+
+        let mut table = ProcessTable::new(8);
+        table.start(process(7, 1_000));
+        table.stopped_with_identity(7, moment(2_000), None);
+        table.start(process(42, 5_000));
+        assert_eq!(creator(&table), None, "it had ended");
+        table.start(process(7, 5_500));
+        assert_eq!(creator(&table), None, "it was not there yet");
+        assert_eq!(table.creator_of(42, 5_000, 8), None, "no such PID");
     }
 
     /// A start key matches a start of the PID with that key; against starts of the PID

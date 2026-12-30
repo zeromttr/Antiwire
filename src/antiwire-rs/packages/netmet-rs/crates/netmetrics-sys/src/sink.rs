@@ -43,8 +43,8 @@ enum Refused {
 }
 
 /// Whether `event` is lifecycle, which has room of its own in the queue: anything but byte
-/// counts and DNS. An owner's key is not lifecycle, but it is said once, and a data burst must
-/// not cost it.
+/// counts and DNS. An owner's key and a process's launch are not lifecycle, but they are said
+/// once, and a data burst must not cost them.
 fn is_lifecycle(event: &BackendEvent) -> bool {
     matches!(
         event,
@@ -56,6 +56,7 @@ fn is_lifecycle(event: &BackendEvent) -> bool {
             | BackendEvent::LocalEndpointClosed { .. }
             | BackendEvent::UdpClosed(_)
             | BackendEvent::ProcessStarted { .. }
+            | BackendEvent::ProcessLaunched { .. }
             | BackendEvent::ProcessStopped { .. }
             | BackendEvent::Degraded(_)
             | BackendEvent::Restored { .. }

@@ -4,8 +4,8 @@
 use crate::collector::system_resolver::{asks_for_itself, asks_for_others};
 use crate::dns_hints::Opener;
 use netmetrics_core::{
-    DnsQueries, DnsQueryObservation, Owner, Ownership, ProcessIdentity, ProcessInfo, ProcessTable,
-    Timestamp,
+    DnsQueries, DnsQueryObservation, Launch, Owner, Ownership, ProcessIdentity, ProcessInfo,
+    ProcessTable, Timestamp,
 };
 use netmetrics_sys::{MAX_FLOWS, counting_sleep};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -115,6 +115,26 @@ impl Owners {
         }
     }
 
+    /// How the process `owner` names was started, when the native source reports that: only
+    /// that of Windows does. It is known for as long as the process is, but for its command
+    /// line, which is dropped when those of newer processes need the room.
+    #[must_use]
+    pub fn launch(&self, owner: &Owner) -> Option<Launch> {
+        self.processes().launch_of(owner.pid()?, owner.start_ts()?)
+    }
+
+    /// The process that started the one `owner` names, given its PID, `parent`: the one that
+    /// had that PID then, or `None` when that is not known.
+    #[must_use]
+    pub fn creator(&self, owner: &Owner, parent: u32) -> Option<ProcessInfo> {
+        let processes = self.processes();
+        let creator = processes.creator_of(owner.pid()?, owner.start_ts()?, parent)?;
+        Some(ProcessInfo {
+            pid: parent,
+            identity: creator.clone(),
+        })
+    }
+
     /// The process `owner` names, as the opener of a connection that opened at `opened`, for
     /// [`DnsHints::name`](crate::DnsHints::name) to name the connection. `program` is as for
     /// [`DnsHints::record`](crate::DnsHints::record).
@@ -150,6 +170,11 @@ impl Owners {
     /// Records a process reported at `seen`, a moment it ran at.
     pub(crate) fn started(&self, process: ProcessInfo, seen: Timestamp) {
         self.record().started(process, seen);
+    }
+
+    /// Records how the process that had `pid` at `at` was started.
+    pub(crate) fn launched(&self, pid: u32, launch: Launch, at: Instant) {
+        self.record().launched(pid, launch, at);
     }
 
     /// Records that the process of `pid`, the one `identity` names if given, stopped.
@@ -191,6 +216,11 @@ impl Owners {
     /// Records `process`, reported at `seen`, a moment it ran at.
     pub fn report_start(&self, process: ProcessInfo, seen: Timestamp) {
         self.started(process, seen);
+    }
+
+    /// Records how the process running as `pid` at `at` was started.
+    pub fn report_launch(&self, pid: u32, launch: Launch, at: Instant) {
+        self.launched(pid, launch, at);
     }
 
     /// Records that the process running as `pid` stopped at `stopped`.

@@ -1,5 +1,5 @@
-//! The collector's session: one system logger that records the kernel's network events and,
-//! beside them, those of the providers that say whose they are.
+//! The collector's session: one system logger that records the kernel's network and process
+//! events and, beside them, those of the providers that say whose they are.
 //!
 //! One session puts all of them in the order they were logged (see `etw_trace_properties`). A
 //! process's start is delivered before the connections it makes, a socket's bind before its
@@ -15,7 +15,7 @@ use super::network::{OwnerSources, SeenOwners, decode_network_event};
 use super::session::{EtwError, RunningTrace, report_decode_error_once, start_trace};
 use super::session_clock::SessionClock;
 use super::tcpip_trace::{self, Readers, progress};
-use super::{dns_trace, process_trace};
+use super::{dns_trace, launch_trace, process_trace};
 use crate::device_path::DevicePaths;
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
 use arc_swap::ArcSwap;
@@ -50,8 +50,8 @@ impl SessionOwners {
 
 /// Starts the session named `name`, which drops the events of flows that stay on this host when
 /// `ignore_loopback`, and the thread that flushes it on request. It records the kernel's
-/// network events. The other providers have their callbacks here, and record nothing until they
-/// are enabled.
+/// network events, and how processes were started. The other providers have their callbacks
+/// here, and record nothing until they are enabled.
 ///
 /// The builder consumes the callbacks, so a retry makes a fresh set.
 pub(super) fn start_session(
@@ -94,6 +94,7 @@ pub(super) fn start_session(
                     ))
                     .build(),
                 )
+                .enable(launch_trace::provider(sink, clock))
                 .enable(process_trace::provider(sink, clock, paths))
                 .enable(tcpip_trace::provider(sink, clock, &owners.tcpip))
                 .enable(markers.provider())
