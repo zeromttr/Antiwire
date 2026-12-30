@@ -26,6 +26,7 @@ netmetrics = { workspace = true }
 moka = { workspace = true }
 lru = { workspace = true }
 parking_lot = { workspace = true }
+sysinfo = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
@@ -48,5 +49,4 @@ netmetrics = { workspace = true, features = ["test-support"] }
 netmetrics-core = { workspace = true, features = ["test-support"] }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
-sysinfo = { workspace = true }
 tempfile = { workspace = true }

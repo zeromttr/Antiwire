@@ -1,15 +1,21 @@
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use antiwire_capture::{FlowTuple, Transport};
-use antiwire_events::{ActiveApplicationSample, ActiveConnectionCounter, ActiveConnectionSample};
+use antiwire_events::{
+    ActiveApplicationSample, ActiveConnectionCounter, ActiveConnectionSample, ActiveScriptSample,
+    ActiveTraffic,
+};
+use antiwire_store::Script;
 use netmetrics::Protocol;
 use parking_lot::Mutex;
+use time::OffsetDateTime;
 
 use crate::history::FlowStore;
-use crate::tracker::FlowTracker;
+use crate::tracker::{FlowTotals, FlowTracker};
 
 /// Reports live socket counts by querying the host OS at read time.
 #[derive(Debug, Default, Clone, Copy)]
@@ -28,7 +34,15 @@ impl ActiveConnectionCounter for OsActiveConnectionCounter {
 /// OS socket count plus the flow tracker's view of which applications own them.
 pub struct TrackerActiveConnectionCounter<S: FlowStore> {
     tracker: Arc<FlowTracker<S>>,
-    rates: Mutex<RateSampler>,
+    rates: Mutex<ActiveRates>,
+}
+
+/// The rates of every application with live flows, and of each script those are of.
+#[derive(Debug, Default)]
+struct ActiveRates {
+    applications: RateSampler<String>,
+    /// By the application's key too.
+    scripts: RateSampler<(String, Option<Script>)>,
 }
 
 impl<S: FlowStore> TrackerActiveConnectionCounter<S> {
@@ -36,7 +50,7 @@ impl<S: FlowStore> TrackerActiveConnectionCounter<S> {
     pub fn new(tracker: Arc<FlowTracker<S>>) -> Self {
         Self {
             tracker,
-            rates: Mutex::new(RateSampler::default()),
+            rates: Mutex::default(),
         }
     }
 }
@@ -54,26 +68,42 @@ impl<S: FlowStore + Send + Sync + 'static> ActiveConnectionCounter
 
     fn active_applications(&self) -> Option<Vec<ActiveApplicationSample>> {
         let apps = self.tracker.active_applications();
-        let rates = self.rates.lock().sample(
-            Instant::now(),
-            apps.iter()
-                .map(|app| (app.key.as_str(), app.total_sent, app.total_received)),
+        let now = Instant::now();
+        let mut rates = self.rates.lock();
+        let app_rates = rates.applications.sample(
+            now,
+            apps.iter().map(|app| {
+                let (sent, received) = (app.totals.total_sent, app.totals.total_received);
+                (app.key.clone(), sent, received)
+            }),
         );
+        let script_rates = rates.scripts.sample(
+            now,
+            apps.iter().flat_map(|app| {
+                app.scripts.iter().map(|(script, totals)| {
+                    let key = (app.key.clone(), script.clone());
+                    (key, totals.total_sent, totals.total_received)
+                })
+            }),
+        );
+        drop(rates);
         Some(
             apps.into_iter()
-                .map(|app| {
-                    let (upload_rate, download_rate) =
-                        rates.get(&app.key).copied().unwrap_or((0, 0));
-                    ActiveApplicationSample {
-                        app_name: app.app_name,
-                        app_path: app.app_path,
-                        connection_count: app.connection_count,
-                        download_rate,
-                        upload_rate,
-                        top_destinations: app.top_destinations,
-                        destination_count: app.destination_count,
-                        newest_opened_at: app.newest_opened_at.unix_timestamp(),
-                    }
+                .map(|app| ActiveApplicationSample {
+                    traffic: traffic(app.totals, app_rates.get(&app.key)),
+                    scripts: app
+                        .scripts
+                        .into_iter()
+                        .map(|(script, totals)| {
+                            let key = (app.key.clone(), script);
+                            ActiveScriptSample {
+                                traffic: traffic(totals, script_rates.get(&key)),
+                                script: key.1,
+                            }
+                        })
+                        .collect(),
+                    app_name: app.app_name,
+                    app_path: app.app_path,
                 })
                 .collect(),
         )
@@ -101,34 +131,49 @@ impl<S: FlowStore + Send + Sync + 'static> ActiveConnectionCounter
     }
 }
 
+/// `totals` with their `rate`, which is unknown at first.
+fn traffic(totals: FlowTotals, rate: Option<&(u64, u64)>) -> ActiveTraffic {
+    let (upload_rate, download_rate) = rate.copied().unwrap_or_default();
+    ActiveTraffic {
+        connection_count: totals.connection_count,
+        download_rate,
+        upload_rate,
+        top_destinations: totals.top_destinations,
+        destination_count: totals.destination_count,
+        newest_opened_at: totals
+            .newest_opened_at
+            .map_or(0, OffsetDateTime::unix_timestamp),
+    }
+}
+
 /// Shortest window a rate is measured over. Queries closer together (two
 /// clients polling, say) reuse the last rates instead of dividing a few
 /// milliseconds of traffic into a noisy spike.
 const MIN_RATE_WINDOW: Duration = Duration::from_secs(1);
 
-/// (sent, received) or (upload, download) per application key.
-type ByteTotals = HashMap<String, (u64, u64)>;
+/// (sent, received) or (upload, download) per key.
+type ByteTotals<K> = HashMap<K, (u64, u64)>;
 
-/// Turns running per-application byte totals into bytes-per-second rates by
-/// differencing successive samples.
+/// Turns running byte totals into bytes-per-second rates by differencing
+/// successive samples.
 #[derive(Debug, Default)]
-pub(crate) struct RateSampler {
-    baseline: Option<(Instant, ByteTotals)>,
+struct RateSampler<K> {
+    baseline: Option<(Instant, ByteTotals<K>)>,
     /// (upload, download) bytes per second from the last measured window.
-    rates: ByteTotals,
+    rates: ByteTotals<K>,
 }
 
-impl RateSampler {
+impl<K: Clone + Eq + Hash> RateSampler<K> {
     /// Records `totals` of (key, sent, received) taken at `now` and returns
     /// (upload, download) rates per key. A key seen for the first time has no
     /// rate yet; a total that went down (a flow re-attributed away) reads as 0.
-    pub(crate) fn sample<'a>(
+    fn sample(
         &mut self,
         now: Instant,
-        totals: impl Iterator<Item = (&'a str, u64, u64)>,
-    ) -> HashMap<String, (u64, u64)> {
-        let current: HashMap<String, (u64, u64)> = totals
-            .map(|(key, sent, received)| (key.to_owned(), (sent, received)))
+        totals: impl Iterator<Item = (K, u64, u64)>,
+    ) -> ByteTotals<K> {
+        let current: ByteTotals<K> = totals
+            .map(|(key, sent, received)| (key, (sent, received)))
             .collect();
 
         let Some((then, previous)) = &self.baseline else {

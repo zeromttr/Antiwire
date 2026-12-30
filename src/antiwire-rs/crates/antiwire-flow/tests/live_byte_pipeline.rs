@@ -1,22 +1,52 @@
-//! Elevated diagnostic: does live traffic reach the store as byte deltas?
+//! Elevated: does live traffic reach the store, with its bytes and the script it came from?
 //!
 //! Runs the production path — real collector, real bridge, real `FlowTracker` — and reports
-//! what actually lands in the store, so a byte loss can be pinned to a specific layer.
+//! what actually lands in the store, so a loss can be pinned to a specific layer.
 #![cfg(windows)]
 
 #[path = "../src/test_support/fixtures.rs"]
 mod test_support;
 use antiwire_events::TrafficStreamingHub;
 use antiwire_flow::{AppIdResolver, FlowProcessor, FlowTracker, HistoryWriter, NetmetBridge};
-use antiwire_store::{ConnectionLog, ConnectionLogQuery};
+use antiwire_store::{ConnectionLog, ConnectionLogQuery, Store};
 use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, MAX_LOG_PAGE_SIZE};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[test]
-#[ignore = "requires Windows sudo; starts a real kernel ETW session"]
-fn live_traffic_reaches_the_store_with_byte_deltas() {
-    let (_dir, store) = test_support::fixture();
+/// What the pipeline made of the traffic of a while.
+struct Recorded {
+    _dir: tempfile::TempDir,
+    store: Arc<Store>,
+    processor: Arc<FlowProcessor>,
+    tracker: Arc<FlowTracker<HistoryWriter>>,
+    /// How many events of each kind the tracker was given.
+    events: BTreeMap<&'static str, usize>,
+    /// The bytes sent and received that those told of.
+    bytes: (u64, u64),
+}
+
+impl Recorded {
+    fn logs(&self) -> Vec<ConnectionLog> {
+        self.store
+            .query_connection_logs(&ConnectionLogQuery {
+                limit: MAX_LOG_PAGE_SIZE.unsigned_abs(),
+                ..ConnectionLogQuery::default()
+            })
+            .expect("query logs")
+            .logs
+    }
+}
+
+/// Runs the pipeline until `traffic` returns. One at a time: each has a session of its own.
+fn record(traffic: impl FnOnce()) -> Recorded {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _alone = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(16);
     let (processor, _, history) = test_support::build_processor(
         store.clone(),
@@ -36,8 +66,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
     // Drain the bridge here rather than via `run`, so the events the tracker actually sees
     // can be counted alongside what ends up in the store.
     let runner = Arc::clone(&tracker);
-    let counts: Arc<Mutex<std::collections::BTreeMap<&'static str, usize>>> =
-        Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let counts: Arc<Mutex<BTreeMap<&'static str, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let seen = Arc::clone(&counts);
     let byte_totals = Arc::new(Mutex::new((0_u64, 0_u64)));
     let totals = Arc::clone(&byte_totals);
@@ -70,20 +99,30 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
         }
     });
 
-    std::thread::sleep(Duration::from_secs(15));
+    traffic();
 
     drain_bridge(&mut bridge, &runtime, handle);
     // What the daemon does as it stops: the flows still open and those whose owner is
     // still awaited are written too.
     tracker.save_unsaved();
 
-    let writes = store
-        .query_connection_logs(&ConnectionLogQuery {
-            limit: MAX_LOG_PAGE_SIZE.unsigned_abs(),
-            ..ConnectionLogQuery::default()
-        })
-        .expect("query logs")
-        .logs;
+    let events = counts.lock().unwrap().clone();
+    let bytes = *byte_totals.lock().unwrap();
+    Recorded {
+        _dir: dir,
+        store,
+        processor,
+        tracker,
+        events,
+        bytes,
+    }
+}
+
+#[test]
+#[ignore = "requires Windows sudo; starts a real kernel ETW session"]
+fn live_traffic_reaches_the_store_with_byte_deltas() {
+    let recorded = record(|| std::thread::sleep(Duration::from_secs(15)));
+    let writes = recorded.logs();
     let total_sent: i64 = writes.iter().map(|log| log.bytes_sent).sum();
     let total_received: i64 = writes.iter().map(|log| log.bytes_received).sum();
     let nonzero = writes
@@ -92,10 +131,10 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
         .count();
 
     println!("=== events delivered to tracker ===");
-    for (name, count) in counts.lock().unwrap().iter() {
+    for (name, count) in &recorded.events {
         println!("  {name}: {count}");
     }
-    let observed = *byte_totals.lock().unwrap();
+    let observed = recorded.bytes;
     println!(
         "=== bytes seen by tracker: sent={} received={} ===",
         observed.0, observed.1
@@ -103,13 +142,92 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
     println!("=== store writes: {} ===", writes.len());
     println!("=== rows with bytes: {nonzero} ===");
     println!("=== totals: sent={total_sent} received={total_received} ===");
-    println!("=== tracked flows: {} ===", tracker.tracked_flow_count());
+    println!(
+        "=== tracked flows: {} ===",
+        recorded.tracker.tracked_flow_count()
+    );
     println!(
         "=== system attribution: {:?} ===",
-        processor.system_attribution_stats()
+        recorded.processor.system_attribution_stats()
     );
-    print_app_breakdown(&writes, &store);
+    print_app_breakdown(&writes, &recorded.store);
     print_top_rows(&writes);
+}
+
+/// Each script sends one datagram and ends, so nothing is left to ask by the time its
+/// connection is heard of. The addresses are of a network for documentation (RFC 5737).
+#[test]
+#[ignore = "requires Windows sudo; starts a real kernel ETW session"]
+fn a_script_that_ends_at_once_is_named_with_what_started_it() {
+    let folder = tempfile::tempdir().expect("tempdir");
+    let scripts = [
+        (
+            "powershell",
+            &["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"][..],
+            "test.ps1",
+            "192.0.2.1",
+            "[void][Net.Sockets.UdpClient]::new().Send([byte[]](1), 1, '192.0.2.1', 9)",
+        ),
+        (
+            "bun",
+            &[],
+            "test.mjs",
+            "192.0.2.2",
+            "import dgram from 'node:dgram';
+             const socket = dgram.createSocket('udp4');
+             socket.send('x', 9, '192.0.2.2', () => socket.close());",
+        ),
+        (
+            "python",
+            &["-B"],
+            "test.py",
+            "192.0.2.3",
+            "import socket\n\
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('192.0.2.3', 9))",
+        ),
+    ];
+    let mut ran = Vec::new();
+    let recorded = record(|| {
+        std::thread::sleep(Duration::from_secs(3));
+        for (runtime, options, name, address, code) in scripts {
+            let path = folder.path().join(name);
+            std::fs::write(&path, code).expect("script");
+            let status = Command::new(runtime).args(options).arg(&path).status();
+            if status.is_ok_and(|status| status.success()) {
+                ran.push((runtime, name, address, path));
+            } else {
+                println!("{runtime} is not installed");
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    });
+
+    assert_eq!(ran[0].0, "powershell", "it is a part of Windows");
+    let this = std::env::current_exe().expect("this program");
+    let logs = recorded.logs();
+    for (runtime, name, address, path) in ran {
+        let log = logs
+            .iter()
+            .find(|log| log.dst_ip == address)
+            .unwrap_or_else(|| panic!("no connection of {name}"));
+        let run = &log
+            .script_run
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} is not named"))
+            .run;
+        println!("{name}: {run:?}");
+        let script = &run.script;
+        assert_eq!((&*script.runtime, &*script.name), (runtime, name));
+        assert_eq!(Path::new(&script.path), path);
+        // A launcher can be in between, as that of a Python environment is.
+        assert!(
+            run.parents
+                .iter()
+                .any(|parent| Path::new(&parent.path) == this),
+            "{name} was started by {:?}",
+            run.parents
+        );
+    }
 }
 
 fn drain_bridge(
@@ -164,8 +282,7 @@ fn print_app_breakdown(writes: &[ConnectionLog], store: &antiwire_store::Store) 
                 .collect()
         })
         .unwrap_or_default();
-    let mut by_app: std::collections::BTreeMap<i32, (u64, i64, i64)> =
-        std::collections::BTreeMap::new();
+    let mut by_app: BTreeMap<i32, (u64, i64, i64)> = BTreeMap::new();
     for log in writes {
         let entry = by_app.entry(log.app_id).or_insert((0, 0, 0));
         entry.0 += 1;

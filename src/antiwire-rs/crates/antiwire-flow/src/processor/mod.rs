@@ -410,17 +410,17 @@ impl FlowProcessor {
         if !log.action_taken.eq_ignore_ascii_case("BLOCKED") {
             return;
         }
-        let app_name = sanitize::trimmed(app_name, sanitize::MAX_NAME_CHARS);
+        let caller = sanitize::trimmed(&log.made_by(app_name), sanitize::MAX_NAME_CHARS);
         let domain = sanitize::text(&log.dst_domain.to_string(), sanitize::MAX_NAME_CHARS);
         let message = if domain.is_empty() {
             format!(
-                "Blocked connection to {ip}:{port} from {app_name}.",
+                "Blocked connection to {ip}:{port} from {caller}.",
                 ip = log.dst_ip,
                 port = log.dst_port,
             )
         } else {
             format!(
-                "Blocked connection to {domain} ({ip}:{port}) from {app_name}.",
+                "Blocked connection to {domain} ({ip}:{port}) from {caller}.",
                 ip = log.dst_ip,
                 port = log.dst_port,
             )

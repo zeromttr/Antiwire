@@ -90,6 +90,11 @@ pub(super) fn build_log_where_clause(
                 SELECT id FROM applications
                 WHERE app_name LIKE {pattern} ESCAPE '\\'
                    OR app_path LIKE {pattern} ESCAPE '\\'
+              )
+              OR script_run_id IN (
+                SELECT id FROM script_runs
+                WHERE name LIKE {pattern} ESCAPE '\\'
+                   OR path LIKE {pattern} ESCAPE '\\'
               ))"
         ));
     }

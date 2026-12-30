@@ -11,7 +11,7 @@ use moka::sync::Cache;
 use time::OffsetDateTime;
 
 use crate::program_checks::ProgramChecks;
-use crate::recorded_signature::{Conclusion, signer_of};
+use crate::recorded_signature::{Conclusion, signer_name};
 
 /// Keeps and reads the history of each application.
 pub struct ApplicationHistoryService {
@@ -112,7 +112,7 @@ impl ApplicationHistoryService {
             .map(|period| SignaturePeriod {
                 app_path: period.app_path,
                 status: period.signature.status,
-                signer: signer_of(&period.signature).map(|signer| signer.to_string()),
+                signer: signer_name(&period.signature),
                 first_seen: period.first_seen,
                 last_seen: period.last_seen,
             })

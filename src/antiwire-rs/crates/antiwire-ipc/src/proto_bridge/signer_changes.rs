@@ -57,7 +57,7 @@ pub(crate) fn signer_decision_from_proto(
     }
 }
 
-fn status_to_proto(signature: Option<&RecordedSignature>) -> ProtoStatus {
+pub(super) fn status_to_proto(signature: Option<&RecordedSignature>) -> ProtoStatus {
     signature.map_or(ProtoStatus::Unspecified, |signature| {
         signature_status_to_proto(signature.status)
     })

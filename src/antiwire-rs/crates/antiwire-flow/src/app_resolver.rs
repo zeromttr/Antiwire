@@ -3,7 +3,7 @@ use std::sync::Arc;
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_platform::SiemExporter;
 use antiwire_policy::{AppIdentity, AppKind};
-use antiwire_store::{ApplicationSighting, Store};
+use antiwire_store::{ApplicationSighting, ScriptRun, Store};
 use antiwire_tuning::{KNOWN_APP_IDS_CACHE_CAP, PROGRAM_REPORT_INTERVAL};
 use moka::sync::Cache;
 use netmetrics::Owner;
@@ -13,15 +13,19 @@ use tracing::warn;
 use crate::process_resolver::ProcessIdentities;
 use crate::sanitize;
 
-/// Is told which programs use the network. What follows from that, such as rules that are to
-/// follow an application to its new version, is decided above the flow layer.
+/// Is told which programs use the network, and which scripts they run. What follows from that,
+/// such as rules that are to follow an application to its new version, is decided above the flow
+/// layer.
+///
+/// Each call returns whether that was taken in; when it was not, it is reported again at the
+/// next connection. It is called where traffic is processed, so it must not wait for anything.
 pub trait ProgramObserver: Send + Sync {
     /// The application `app_id` is running the program at `path`, and was updated to it when
-    /// that is `updated_from` another. Returns whether that was taken in; when it was not, the
-    /// program is reported again at its next connection, but the update is not.
-    ///
-    /// Called where traffic is processed, so it must not wait for anything.
+    /// that is `updated_from` another. An update that was not taken in is not reported again.
     fn program_seen(&self, app_id: i32, path: &str, updated_from: Option<&str>) -> bool;
+
+    /// The script of `run` is being run.
+    fn script_seen(&self, run: &Arc<ScriptRun>) -> bool;
 }
 
 /// Resolves executable paths to persisted application ids, creating rows on first sight.
@@ -39,6 +43,8 @@ pub struct AppIdResolver {
     observer: Option<Arc<dyn ProgramObserver>>,
     /// The runs of programs reported to `observer` of late.
     reported: Cache<ProgramRun, ()>,
+    /// Those whose script was.
+    reported_scripts: Cache<ProgramRun, ()>,
     /// The process evidence every resolution through this resolver draws on.
     processes: ProcessIdentities,
 }
@@ -48,11 +54,21 @@ pub(crate) struct ResolvedApplication {
     /// Zero when the store would not take one.
     pub app_id: i32,
     pub app: AppIdentity,
+    /// What it runs, when it is the runtime of a script.
+    pub script_run: Option<Arc<ScriptRun>>,
 }
 
 /// One run of a program: its path, and the PID and start time of its process, as far as they
 /// are known.
 type ProgramRun = (String, Option<u32>, Option<u64>);
+
+fn program_run(path: String, owner: Option<&Owner>) -> ProgramRun {
+    (
+        path,
+        owner.and_then(Owner::pid),
+        owner.and_then(Owner::start_ts),
+    )
+}
 
 /// What tells one application from another here: its kind, and its path or, when it is
 /// known by name only, its name. The name shown for a path is no part of its identity.
@@ -71,6 +87,13 @@ fn build_known_app_cache(max_capacity: u64) -> Cache<ApplicationKey, i32> {
     Cache::builder().max_capacity(max_capacity).build()
 }
 
+fn build_report_cache() -> Cache<ProgramRun, ()> {
+    Cache::builder()
+        .max_capacity(KNOWN_APP_IDS_CACHE_CAP)
+        .time_to_live(PROGRAM_REPORT_INTERVAL)
+        .build()
+}
+
 impl AppIdResolver {
     pub fn new(store: Arc<Store>, alerts: AlertPublisher, siem: SiemExporter) -> Self {
         let resolver = Self {
@@ -79,10 +102,8 @@ impl AppIdResolver {
             siem,
             known: build_known_app_cache(KNOWN_APP_IDS_CACHE_CAP),
             observer: None,
-            reported: Cache::builder()
-                .max_capacity(KNOWN_APP_IDS_CACHE_CAP)
-                .time_to_live(PROGRAM_REPORT_INTERVAL)
-                .build(),
+            reported: build_report_cache(),
+            reported_scripts: build_report_cache(),
             processes: ProcessIdentities::new(),
         };
         resolver.warm_cache();
@@ -108,12 +129,27 @@ impl AppIdResolver {
         &self.processes
     }
 
-    /// `app`, which `owner` is, with its row, created on first sight.
+    /// `app`, which `owner` is, with its row, created on first sight, and the script it runs.
     pub(crate) fn application_for(&self, app: AppIdentity, owner: &Owner) -> ResolvedApplication {
         ResolvedApplication {
             app_id: self.app_id_of(&app, Some(owner)),
+            // Nothing but a program runs one.
+            script_run: (app.kind == AppKind::Program)
+                .then(|| self.script_run_of(owner))
+                .flatten(),
             app,
         }
+    }
+
+    fn script_run_of(&self, owner: &Owner) -> Option<Arc<ScriptRun>> {
+        let run = self.processes.script_run_of(owner)?;
+        if let Some(observer) = &self.observer {
+            let process = program_run(run.program.clone(), Some(owner));
+            if !self.reported_scripts.contains_key(&process) && observer.script_seen(&run) {
+                self.reported_scripts.insert(process, ());
+            }
+        }
+        Some(run)
     }
 
     /// As [`Self::app_id_of`], for an owner that is no longer at hand.
@@ -128,7 +164,7 @@ impl AppIdResolver {
     /// the store and a later name collision cannot repoint an existing row.
     /// Its strings are sanitized here, the single boundary through which
     /// process-chosen strings enter the applications table and its alerts.
-    pub(crate) fn app_id_of(&self, app: &AppIdentity, owner: Option<&Owner>) -> i32 {
+    fn app_id_of(&self, app: &AppIdentity, owner: Option<&Owner>) -> i32 {
         let app = AppIdentity {
             kind: app.kind,
             path: sanitize::trimmed(&app.path, sanitize::MAX_PATH_CHARS),
@@ -136,8 +172,7 @@ impl AppIdResolver {
         };
         let (app_id, updated_from) = self.recorded_app_id(&app);
         if app_id > 0 && app.kind == AppKind::Program {
-            let process = (owner.and_then(Owner::pid), owner.and_then(Owner::start_ts));
-            let run = (app.path, process.0, process.1);
+            let run = program_run(app.path, owner);
             self.report_program(app_id, run, updated_from.as_deref());
         }
         app_id
@@ -281,6 +316,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingObserver {
         told: std::sync::Mutex<Vec<Report>>,
+        told_scripts: std::sync::Mutex<Vec<String>>,
         refusing: std::sync::atomic::AtomicBool,
     }
 
@@ -301,6 +337,14 @@ mod tests {
                 path.to_owned(),
                 updated_from.map(str::to_owned),
             ));
+            !self.refusing.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn script_seen(&self, run: &Arc<ScriptRun>) -> bool {
+            self.told_scripts
+                .lock()
+                .expect("told")
+                .push(run.script.name.clone());
             !self.refusing.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
@@ -361,6 +405,45 @@ mod tests {
         assert_eq!(runs(42, 1_000), 1, "another process");
         assert_eq!(runs(41, 2_000), 1, "a later process with the same PID");
         assert_eq!(runs(41, 1_000), 0, "one already reported");
+    }
+
+    /// A script whose command line comes after the first connection of its process, or that is
+    /// refused at first, is still reported, and once.
+    #[test]
+    fn a_script_is_reported_once_it_is_known() {
+        let dir = tempdir().expect("tempdir");
+        let (_, _, resolver) = fixture(dir.path());
+        let observer = Arc::new(RecordingObserver::default());
+        let resolver =
+            resolver.with_program_observer(Arc::clone(&observer) as Arc<dyn ProgramObserver>);
+        let (pid, node) = (test_support::NO_SUCH_PID, test_support::app_path("node"));
+        let start_ts = netmetrics_core::unix_now_ms();
+        let owner = test_support::program(pid, &node, "node.exe", start_ts);
+        let connects = || {
+            resolver.application_for(AppIdentity::program(&node, "node.exe"), &owner);
+            std::mem::take(&mut *observer.told_scripts.lock().expect("told"))
+        };
+        resolver
+            .processes()
+            .started(pid, &node, "node.exe", start_ts);
+        assert_eq!(connects(), [] as [&str; 0]);
+
+        let launch = netmetrics::Launch {
+            parent: 0,
+            command_line: Some("node late.js".to_owned()),
+        };
+        let owners = resolver.processes().owners();
+        owners.report_launch(pid, launch, std::time::Instant::now());
+        let refuse = |refusing| {
+            observer
+                .refusing
+                .store(refusing, std::sync::atomic::Ordering::Relaxed);
+        };
+        refuse(true);
+        assert_eq!(connects(), ["late.js"]);
+        refuse(false);
+        assert_eq!(connects(), ["late.js"]);
+        assert_eq!(connects(), [] as [&str; 0]);
     }
 
     #[test]

@@ -4,15 +4,15 @@
 //! `module.dll,EntryPoint` gets its own identity rather than one shared
 //! `rundll32.exe` row.
 
+use crate::process_resolver::command_line::split;
+use crate::process_resolver::launch::Started;
 use crate::process_resolver::path::{executable_name, path_ends_with_ignore_ascii_case};
-use crate::process_resolver::windows::process_command_line;
 use crate::sanitize;
 
-/// Labels the instance with this PID by the module its command line calls, or
-/// `None` when the command line cannot be read (exited, protected) or carries
-/// no DLL call.
-pub(super) fn hosted_module(pid: u32) -> Option<String> {
-    process_command_line(pid).as_deref().and_then(module_label)
+/// Labels an instance by the module its command line calls, or `None` when the
+/// command line is not known or carries no DLL call.
+pub(super) fn hosted_module(instance: &Started<'_>) -> Option<String> {
+    instance.command_line().and_then(module_label)
 }
 
 /// Maximum characters in a hosted-module label. A longer command line
@@ -31,7 +31,7 @@ const LABEL_MAX_CHARS: usize = 128;
 /// characters illegal in Windows file names are rejected: such a command line
 /// keeps the plain `rundll32.exe` identity instead of forging a confusing one.
 fn module_label(command_line: &str) -> Option<String> {
-    let mut tokens = split_command_line(command_line);
+    let mut tokens = split(command_line);
     if tokens.len() < 2 {
         return None;
     }
@@ -100,42 +100,6 @@ fn label_usable(label: &str) -> bool {
         && label.chars().count() <= LABEL_MAX_CHARS
         && !sanitize::has_control_chars(label)
         && !label.contains([':', '/', '\\', '"', '<', '>', '|', '?', '*'])
-}
-
-/// Splits a Windows command line into tokens, honouring double quotes.
-///
-/// This is a deliberately small subset of `CommandLineToArgvW`: quotes toggle
-/// grouping and are stripped, while backslashes are kept verbatim rather than
-/// implementing the backslash-quote escaping rules. A command line exotic
-/// enough to need those rules simply fails to parse downstream and keeps the
-/// plain identity, which is always safe.
-fn split_command_line(command_line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut has_content = false;
-    let mut in_quotes = false;
-    for character in command_line.chars() {
-        match character {
-            '"' => {
-                in_quotes = !in_quotes;
-                has_content = true;
-            }
-            character if character.is_whitespace() && !in_quotes => {
-                if has_content {
-                    tokens.push(std::mem::take(&mut current));
-                    has_content = false;
-                }
-            }
-            _ => {
-                current.push(character);
-                has_content = true;
-            }
-        }
-    }
-    if has_content {
-        tokens.push(current);
-    }
-    tokens
 }
 
 #[cfg(test)]

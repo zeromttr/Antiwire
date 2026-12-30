@@ -95,6 +95,7 @@ fn a_records_own_path_wins_over_the_applications_current_path() {
         blocklist_names: String::new(),
         closed_at: None,
         is_active: false,
+        script_run: None,
     };
     let app = Application {
         id: 7,

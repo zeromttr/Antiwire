@@ -30,6 +30,7 @@ mod firewall;
 mod history;
 mod network;
 mod retention;
+mod script_runs;
 mod settings;
 mod signer_changes;
 mod subdomains;

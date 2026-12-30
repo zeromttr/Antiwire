@@ -1,5 +1,6 @@
 //! Converts between store models and protobuf IPC types.
 
+mod active_applications;
 mod activity;
 mod ai_decisions;
 mod application_history;
@@ -10,6 +11,7 @@ mod network_mapping;
 mod notifications;
 mod rules;
 mod scalars;
+mod scripts;
 mod settings;
 mod signer_changes;
 #[cfg(test)]
@@ -18,6 +20,7 @@ mod timestamps;
 mod traffic;
 mod updates;
 
+pub(crate) use active_applications::active_applications_to_proto;
 pub(crate) use activity::{
     activity_bucket_to_proto, activity_bucket_window, history_deletion_start,
 };

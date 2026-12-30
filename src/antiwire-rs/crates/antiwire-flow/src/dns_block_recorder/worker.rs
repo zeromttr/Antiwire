@@ -18,6 +18,7 @@ use super::{
     BLOCK_QUEUE_CAPACITY, DnsBlockKey, DnsBlockWorker, PendingBlock, RecentLru,
     is_daemon_executable,
 };
+use crate::app_resolver::ResolvedApplication;
 use crate::history::{FlowStore, RowChange};
 use crate::timestamps::{from_unix_ms, unix_secs};
 
@@ -130,28 +131,40 @@ impl DnsBlockWorker {
         if recent.repeats_recorded(&key, item.blocked_at.at) {
             return;
         }
-        let app = self.app_resolver.processes().identity_of(&asker.owner);
+        let identity = self.app_resolver.processes().identity_of(&asker.owner);
+        let ResolvedApplication {
+            app_id,
+            app,
+            script_run,
+        } = self.app_resolver.application_for(identity, &asker.owner);
         let log = NewConnectionLog::blocked_query(
             self.history.reserve_row(),
-            self.app_resolver.app_id_of(&app, Some(&asker.owner)),
+            app_id,
             app.path.clone(),
             item.domain.clone(),
             from_unix_ms(item.blocked_at.unix_ms).unwrap_or_else(OffsetDateTime::now_utc),
             antiwire_store::encode_blocklist_names(&item.blocklist_names),
+            script_run,
         );
         // A later lookup inside the dedup window keeps its row, SIEM event and
         // sighting: that window only throttles the user notification.
         if recent.should_admit(key, Instant::now(), DNS_BLOCK_DEDUP_WINDOW) {
-            self.notify(item, asker, &app, log.timestamp);
+            self.notify(item, asker, &app, &log);
         }
         self.siem.queue_connection_event(&log, &app.name, &app.path);
         self.sightings.note(&item.domain, log.timestamp, &app);
         self.history.save(vec![RowChange::new(log, &app)]);
     }
 
-    /// Tells the user of the block of `item`, asked for by `asker`, which is `app`, if that is
-    /// wanted.
-    fn notify(&self, item: &PendingBlock, asker: &Asker, app: &AppIdentity, at: OffsetDateTime) {
+    /// Tells the user of the block of `item`, asked for by `asker`, which is `app`, and whose row
+    /// is `log`, if that is wanted.
+    fn notify(
+        &self,
+        item: &PendingBlock,
+        asker: &Asker,
+        app: &AppIdentity,
+        log: &NewConnectionLog,
+    ) {
         // The daemon's own lookups are recorded either way; `log_daemon_connections`
         // only decides whether they notify the user. Suppressing the row itself let a
         // process that adopted the daemon's file name erase its blocked-DNS history.
@@ -167,7 +180,7 @@ impl DnsBlockWorker {
                 "an ambiguous caller".to_owned()
             }
             Owner::Unknown(_) => "an unknown application".to_owned(),
-            _ => format!("'{}'", app.name),
+            _ => format!("'{}'", log.made_by(&app.name)),
         };
         let via = asker
             .via
@@ -190,7 +203,7 @@ impl DnsBlockWorker {
                     item.domain
                 ),
             )
-            .at(unix_secs(at)),
+            .at(unix_secs(log.timestamp)),
         );
     }
 }
