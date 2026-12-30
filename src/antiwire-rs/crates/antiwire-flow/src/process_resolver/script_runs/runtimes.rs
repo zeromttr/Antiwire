@@ -4,10 +4,13 @@
 //! given the code itself, and which take a value that would otherwise be mistaken for the
 //! script. No argument but the script is kept, since any other may be a secret.
 
+mod automation;
 mod built;
 mod compiled;
+mod erlang;
 mod interpreters;
 mod javascript;
+mod jvm;
 mod powershell;
 mod script_hosts;
 
@@ -69,6 +72,7 @@ const RUNTIMES: &[(&[&str], Runtime)] = &[
         runtime("php", interpreters::php),
     ),
     (&["lua", "luajit"], runtime("lua", interpreters::lua)),
+    (&["java", "javaw"], runtime("java", jvm::java)),
     (&["dotnet"], runtime("dotnet", compiled::dotnet)),
     (&["csi"], runtime("csi", compiled::csharp_or_fsharp)),
     (
@@ -93,6 +97,10 @@ const RUNTIMES: &[(&[&str], Runtime)] = &[
     (
         &["runghc", "runhaskell"],
         runtime("haskell", compiled::runghc),
+    ),
+    (
+        &["beam.smp", "erl", "werl"],
+        runtime("erlang", erlang::erlang),
     ),
     (
         &["powershell"],
@@ -120,6 +128,12 @@ const RUNTIMES: &[(&[&str], Runtime)] = &[
     (&["cscript"], runtime("cscript", script_hosts::script_host)),
     (&["mshta"], runtime("mshta", script_hosts::mshta)),
     (&["regsvr32"], runtime("regsvr32", script_hosts::regsvr32)),
+    (
+        // By the text it is built for, as in `AutoHotkeyU64`, and the one of its own tools.
+        &["autohotkey", "autohotkeya", "autohotkeyu", "autohotkeyux"],
+        runtime("autohotkey", automation::autohotkey),
+    ),
+    (&["autoit"], runtime("autoit", automation::autoit)),
     (&["r", "rterm", "rscript"], runtime("r", interpreters::r)),
     (&["julia"], runtime("julia", interpreters::julia)),
     (&["tclsh", "wish"], runtime("tcl", interpreters::tcl)),
