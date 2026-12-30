@@ -28,7 +28,7 @@ Antiwire is at version `0.1.2` and under active development.
 - DNS filtering with encrypted upstreams (DoH, DoT, DoQ), optional community blocklists, and
   optional blocking of newly registered domains.
 - On Windows and macOS, a notification when an application is no longer signed by whoever signed
-  it before.
+  it before, and on Windows, if you turn it on, a block on such a program until you decide.
 - GeoIP lookup, local network mapping, activity analytics, and on-demand packet capture.
 - Optional SIEM forwarding (Wazuh, syslog, HTTP webhook).
 - Everything is stored locally, with sensitive settings encrypted.
@@ -110,14 +110,32 @@ count traffic. When it falls back to a weaker collector, the app shows a degrade
 On Windows and macOS, Antiwire checks who signed each program that uses the network, and remembers
 the signer it first saw for the application. When a program of that application turns up with
 another signer, without a signature, or with one that is invalid or not trusted, Antiwire notifies
-you and lists the program under Alerts. There you trust the new signer, or acknowledge the program
-and keep expecting the earlier signer. Programs on Linux carry no signature to check.
+you and lists the program under Alerts. There you trust the new signer, acknowledge the program and
+keep expecting the earlier signer, or block it. Programs on Linux carry no signature to check.
+
+Blocking such programs without asking first is off until you turn it on, in Settings under
+"Activity & storage", and exists on Windows only:
+
+- The block covers every connection of the program at that path, in both directions, even if you
+  allowed the application. It stays until you lift it, even if the original program comes back.
+  Antiwire lifts it by itself only if Windows did not trust the program's certificate at first and
+  then finds the same file to be by the expected signer after all.
+- Only certain findings lead to a block. A program that could not be checked, or whose signer may
+  be the same as before, is only reported.
+- Parts of Windows, Store apps, programs that run as a service, and applications you exempt are
+  only reported too. You can still block them yourself, except Antiwire's own programs.
+- A company that changes its name looks like another signer, so its next update is blocked until
+  you trust it.
+- The block is a firewall rule. It has no effect while Windows Firewall is turned off, and a
+  connection that is already open may last until it closes.
 
 What this does not catch:
 
 - A program that was replaced before Antiwire first saw it: its signer is the one Antiwire expects.
 - A malicious program by the same signer, a library or script that a good program loads, and code
   injected into a running program.
+- Traffic that a program sends through another one. A block on an interpreter, in turn, covers
+  everything run with it.
 - A certificate that was revoked, unless the system already knows. The check fetches nothing.
 - An attacker who has Administrator or root.
 
