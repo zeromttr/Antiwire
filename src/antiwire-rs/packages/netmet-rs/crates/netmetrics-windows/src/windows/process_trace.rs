@@ -221,6 +221,7 @@ fn started_process(
             },
         },
         seen,
+        launch: None,
     })
 }
 
@@ -248,6 +249,7 @@ mod tests {
                 },
             },
             seen: moment(start_ts),
+            launch: None,
         }
     }
 
@@ -397,7 +399,7 @@ mod tests {
                 let event = receiver
                     .recv_timeout(Duration::from_secs(5))
                     .expect("the session delivers each start");
-                let BackendEvent::ProcessStarted { process, seen } = event else {
+                let BackendEvent::ProcessStarted { process, seen, .. } = event else {
                     continue;
                 };
                 let Some((_, before, after)) =
@@ -432,7 +434,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut captured = None;
         while Instant::now() < deadline {
-            if let Ok(BackendEvent::ProcessStarted { process, seen }) =
+            if let Ok(BackendEvent::ProcessStarted { process, seen, .. }) =
                 receiver.recv_timeout(Duration::from_millis(100))
                 && process.pid == child_pid
             {
@@ -475,7 +477,9 @@ mod tests {
         let (mut started, mut stopped) = (None, None);
         while Instant::now() < deadline && (started.is_none() || stopped.is_none()) {
             match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(BackendEvent::ProcessStarted { process, seen }) if process.pid == child_pid => {
+                Ok(BackendEvent::ProcessStarted { process, seen, .. })
+                    if process.pid == child_pid =>
+                {
                     started = Some((process, seen));
                 }
                 Ok(BackendEvent::ProcessStopped {
@@ -518,7 +522,7 @@ mod tests {
         // that reused the PID by it.
         let long_after = stop.at + Duration::from_secs(60);
         let mut current = ProcessTable::new(4);
-        current.started(started.clone(), seen);
+        current.started(started.clone(), None, seen);
         current.stopped_with_identity(child_pid, stop, Some(identity.clone()));
         assert_eq!(current.at(child_pid, long_after), None);
         let mut reused = ProcessTable::new(4);
@@ -528,7 +532,7 @@ mod tests {
             unix_ms: stop.unix_ms + 1,
         };
         later.identity.start_ts = next.unix_ms;
-        reused.started(later, next);
+        reused.started(later, None, next);
         reused.stopped_with_identity(child_pid, stop, Some(identity));
         assert!(reused.at(child_pid, long_after).is_some(), "still running");
     }

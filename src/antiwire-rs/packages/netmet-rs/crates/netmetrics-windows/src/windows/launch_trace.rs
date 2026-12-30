@@ -97,7 +97,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !done(table) && Instant::now() < deadline {
             match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(BackendEvent::ProcessStarted { process, seen }) => table.started(process, seen),
+                Ok(BackendEvent::ProcessStarted {
+                    process,
+                    seen,
+                    launch,
+                }) => table.started(process, launch.map(|launch| *launch), seen),
                 Ok(BackendEvent::ProcessStopped {
                     pid,
                     stopped,

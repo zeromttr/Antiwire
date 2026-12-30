@@ -1189,6 +1189,7 @@ fn a_flow_delivered_long_after_its_process_stopped_is_named_for_it() {
 fn started(pid: u32, identity: ProcessIdentity) -> BackendEvent {
     BackendEvent::ProcessStarted {
         seen: moment(identity.start_ts),
+        launch: None,
         process: ProcessInfo { pid, identity },
     }
 }

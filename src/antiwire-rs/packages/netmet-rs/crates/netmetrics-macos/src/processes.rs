@@ -194,6 +194,7 @@ impl<S: ProcessSource> Processes<S> {
                 identity: identity.clone(),
             },
             seen: timestamp,
+            launch: None,
         });
         if watch == Watch::Gone {
             // It exited between being described and being watched.
@@ -241,6 +242,7 @@ impl<S: ProcessSource> Processes<S> {
                     identity: identity.clone(),
                 },
                 seen: timestamp,
+                launch: None,
             });
             identity
         };

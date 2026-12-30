@@ -36,7 +36,7 @@ fn sourced(step: i64, mut event: BackendEvent) -> BackendEvent {
         BackendEvent::Opened { timestamp, .. } | BackendEvent::Bytes { timestamp, .. } => {
             set(timestamp);
         }
-        BackendEvent::ProcessStarted { process, seen } => {
+        BackendEvent::ProcessStarted { process, seen, .. } => {
             set(seen);
             set_identity(step, &mut process.identity);
         }
@@ -79,6 +79,7 @@ fn found(pid: u32, identity: ProcessIdentity, seen: u64) -> BackendEvent {
     BackendEvent::ProcessStarted {
         process: ProcessInfo { pid, identity },
         seen: moment(seen),
+        launch: None,
     }
 }
 

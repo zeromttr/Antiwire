@@ -151,6 +151,8 @@ pub enum BackendEvent {
         /// table orders the processes of a PID by it, and places the process's creation time
         /// by its clock ([`ProcessTable::started`](netmetrics_core::ProcessTable::started)).
         seen: Timestamp,
+        /// How it was started, when this source knows.
+        launch: Option<Box<Launch>>,
     },
     /// How a process was started, from a source apart from the one that names it, so before or
     /// after its [`Self::ProcessStarted`]. Enrichment only: it names no process by itself.

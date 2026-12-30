@@ -21,7 +21,9 @@ pub struct Launch {
     /// may have the PID.
     pub parent: u32,
     /// The command line it was created with, or `None` when that is not known, or no longer.
-    /// Whoever creates a process chooses it, so it is a claim and no evidence.
+    /// Elsewhere than on Windows it is the arguments of the program, each followed by a NUL
+    /// character, as `/proc/<pid>/cmdline` has them. Whoever creates a process chooses it, so it
+    /// is a claim and no evidence.
     pub command_line: Option<String>,
 }
 
@@ -71,18 +73,23 @@ impl Launches {
 
     /// Records the launch of the process that had `pid` at `at`.
     pub(crate) fn record(&mut self, pid: u32, launch: Launch, at: Instant) {
-        let command_line = launch
-            .command_line
-            .filter(|line| !line.is_empty())
-            .map(|line| self.hold(line));
-        let held = HeldLaunch {
-            parent: launch.parent,
-            command_line,
-        };
+        let held = self.hold(launch);
         self.waiting.insert(pid, (at, held), at + WAIT);
     }
 
-    fn hold(&mut self, mut line: String) -> Weak<String> {
+    /// Holds `launch`, with its command line among those of all.
+    pub(crate) fn hold(&mut self, launch: Launch) -> HeldLaunch {
+        let command_line = launch
+            .command_line
+            .filter(|line| !line.is_empty())
+            .map(|line| self.hold_line(line));
+        HeldLaunch {
+            parent: launch.parent,
+            command_line,
+        }
+    }
+
+    fn hold_line(&mut self, mut line: String) -> Weak<String> {
         line.shrink_to_fit();
         self.bytes += line.len() + LINE_OVERHEAD;
         let line = Arc::new(line);

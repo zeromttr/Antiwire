@@ -115,8 +115,8 @@ impl Owners {
         }
     }
 
-    /// How the process `owner` names was started, when the native source reports that: only
-    /// that of Windows does. It is known for as long as the process is, but for its command
+    /// How the process `owner` names was started, when the native source reports that: that of
+    /// Windows does, and eBPF for a program that ran after it was attached. It is known for as long as the process is, but for its command
     /// line, which is dropped when those of newer processes need the room.
     #[must_use]
     pub fn launch(&self, owner: &Owner) -> Option<Launch> {
@@ -167,9 +167,10 @@ impl Owners {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records a process reported at `seen`, a moment it ran at.
-    pub(crate) fn started(&self, process: ProcessInfo, seen: Timestamp) {
-        self.record().started(process, seen);
+    /// Records a process reported at `seen`, a moment it ran at, and how it was started when
+    /// that is known.
+    pub(crate) fn started(&self, process: ProcessInfo, launch: Option<Launch>, seen: Timestamp) {
+        self.record().started(process, launch, seen);
     }
 
     /// Records how the process that had `pid` at `at` was started.
@@ -215,7 +216,7 @@ impl Owners {
 impl Owners {
     /// Records `process`, reported at `seen`, a moment it ran at.
     pub fn report_start(&self, process: ProcessInfo, seen: Timestamp) {
-        self.started(process, seen);
+        self.started(process, None, seen);
     }
 
     /// Records how the process running as `pid` at `at` was started.
@@ -278,9 +279,9 @@ mod tests {
     fn a_pid_is_named_for_the_process_that_had_it_then() {
         let owners = Owners::new();
         let (first, second) = (process(42, "/bin/a", 10_000), process(42, "/bin/b", 30_000));
-        owners.started(first.clone(), moment(10_000));
+        owners.started(first.clone(), None, moment(10_000));
         owners.stopped(42, moment(20_000), None);
-        owners.started(second.clone(), moment(30_000));
+        owners.started(second.clone(), None, moment(30_000));
         let owner = |pid, ms| owners.at(Ownership::Resolved(pid), at(ms));
         assert_eq!(owner(42, 15_000), Owner::Process(first));
         assert_eq!(owner(42, 35_000), Owner::Process(second));
@@ -313,7 +314,7 @@ mod tests {
             at: at(20_000),
             unix_ms: 21_000,
         };
-        owners.started(running, moment(10_000));
+        owners.started(running, None, moment(10_000));
         assert_eq!(owners.start_of(&owner, seen), Some(at(10_000)));
         assert_eq!(Owners::new().start_of(&owner, seen), Some(at(9_000)));
         for unknown in [
@@ -347,7 +348,7 @@ mod tests {
         let app = process(42, "/usr/bin/curl", 10_000);
         let resolver = process(53, &a_system_resolver(), 10_000);
         for running in [&app, &resolver] {
-            owners.started(running.clone(), moment(10_000));
+            owners.started(running.clone(), None, moment(10_000));
         }
         let asked = || owners.asker("Example.test.", Ownership::Resolved(53), at(15_000));
         let sent = Asker {
@@ -382,7 +383,7 @@ mod tests {
             process(42, "/usr/bin/curl", 10_000),
             process(43, "/bin/b", 1),
         );
-        owners.started(other.clone(), moment(1));
+        owners.started(other.clone(), None, moment(1));
         owners.queried(query(43, None));
         let asked = || owners.asker("example.test", Ownership::Resolved(42), at(15_000));
         let settled = |owner: ProcessInfo, settled| Asker {
@@ -391,7 +392,7 @@ mod tests {
             settled,
         };
         assert_eq!(asked(), settled(other, false));
-        owners.started(app.clone(), moment(10_000));
+        owners.started(app.clone(), None, moment(10_000));
         assert_eq!(asked(), settled(app, true));
     }
 
@@ -401,7 +402,7 @@ mod tests {
     fn a_system_resolver_s_own_query_names_no_asker_on_linux() {
         let owners = Owners::new();
         let resolver = process(53, &a_system_resolver(), 10_000);
-        owners.started(resolver.clone(), moment(10_000));
+        owners.started(resolver.clone(), None, moment(10_000));
         owners.queried(query(53, None));
         let resolver = Owner::from(resolver);
         let expected = if cfg!(target_os = "linux") {
@@ -426,7 +427,7 @@ mod tests {
     fn clones_share_what_they_know() {
         let owners = Owners::new();
         let clone = owners.clone();
-        owners.started(process(42, "/bin/a", 10_000), moment(10_000));
+        owners.started(process(42, "/bin/a", 10_000), None, moment(10_000));
         let known = |owners: &Owners| owners.at(Ownership::Resolved(42), at(15_000));
         assert_ne!(known(&clone), unheard_of(42));
         assert_eq!(known(&Owners::new()), unheard_of(42));
