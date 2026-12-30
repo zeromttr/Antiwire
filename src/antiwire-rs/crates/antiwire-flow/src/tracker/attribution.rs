@@ -1,6 +1,6 @@
 //! How tracked flows are counted by their owner.
 
-use antiwire_policy::{AppIdentity, AppKind};
+use antiwire_policy::{AppIdentity, AppKind, app_path_key};
 
 /// The kind of owner a closed connection ended with, as an index into the
 /// tracker's closed-owner counts: a program, the system, a process known by
@@ -15,17 +15,7 @@ pub(super) fn closed_owner_kind(kind: AppKind) -> usize {
     }
 }
 
-/// The key the program at `path` is counted by.
-pub(super) fn path_key(path: &str) -> String {
-    // Windows paths are case-insensitive; elsewhere case distinguishes files.
-    if cfg!(windows) {
-        path.to_ascii_lowercase()
-    } else {
-        path.to_owned()
-    }
-}
-
-/// [`path_key`] of the program `app` is; `None` for any other kind of owner.
+/// The key the program `app` is counted by; `None` for any other kind of owner.
 pub(super) fn program_key(app: &AppIdentity) -> Option<String> {
-    app.executable().map(path_key)
+    app.executable().map(app_path_key)
 }

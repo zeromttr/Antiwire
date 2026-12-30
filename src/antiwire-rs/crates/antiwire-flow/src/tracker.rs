@@ -27,7 +27,7 @@ mod lifecycle;
 mod persistence;
 #[cfg(test)]
 mod test_hooks;
-use attribution::{path_key, program_key};
+use attribution::program_key;
 
 #[cfg(test)]
 #[path = "tracker/attribution_tests.rs"]
@@ -453,7 +453,7 @@ impl<S: FlowStore> FlowTracker<S> {
     /// Keys of the live flows owned by the program at `app_path`.
     #[must_use]
     pub fn application_flows(&self, app_path: &str) -> Vec<FlowKey> {
-        let wanted = path_key(app_path);
+        let wanted = antiwire_policy::app_path_key(app_path);
         let active = self.active.lock();
         active
             .iter()
