@@ -110,6 +110,14 @@ impl Backend for MacosBackend {
             }));
         }
         let mut processes = Processes::new(kernel_processes, MAX_FLOWS);
+        // For as long as this runs, and dropped on this thread, as `es_delete_client` requires.
+        #[cfg(feature = "endpoint-security")]
+        let _launches = crate::launch_trace::watch(sink.clone()).map_err(|detail| {
+            sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
+                source: "macos-endpoint-security".to_owned(),
+                detail,
+            }));
+        });
         let Some(interface) = env::var_os("NETMETRICS_PKTAP_INTERFACE") else {
             if config.dns_hints {
                 sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
