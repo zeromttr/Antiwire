@@ -109,6 +109,7 @@ impl Harness {
 
     /// The alerts so far, the oldest first.
     fn alerts(&self) -> Vec<Alert> {
+        self.changes.alerts.flush();
         let mut alerts = self.changes.store.list_alerts().expect("alerts");
         alerts.sort_by_key(|alert| alert.id);
         alerts
