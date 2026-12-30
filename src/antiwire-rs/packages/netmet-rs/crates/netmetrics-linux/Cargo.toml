@@ -11,7 +11,7 @@ repository.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 netmetrics-core.workspace = true
 netmetrics-sys.workspace = true
-aya = "0.13.1"
+aya = "0.14.0"
 libc = "0.2"
 # `all` has `SockRef::set_mark`, the safe call for `SO_MARK`.
 socket2 = { version = "0.6", features = ["all"] }

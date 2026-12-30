@@ -64,8 +64,8 @@ pub(super) fn start(object: &Path, sink: &EventSink) -> Result<Probes, StartFail
     let mut loader = EbpfLoader::new();
     if let Some((device, inode)) = &namespace {
         loader
-            .set_global("LOADER_PIDNS_DEV", device, true)
-            .set_global("LOADER_PIDNS_INO", inode, true);
+            .override_global("LOADER_PIDNS_DEV", device, true)
+            .override_global("LOADER_PIDNS_INO", inode, true);
     }
     let mut programs = loader.load_file(object).map_err(|error| StartFailure {
         passes: passes(&error),
