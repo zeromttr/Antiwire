@@ -241,10 +241,25 @@ impl ProcessTable {
     /// later one named first by another source), is placed among the PID's processes by when
     /// it ran ([`insert_earlier`]), so the time it ran is not given to the later one;
     /// one with no creation time while the latest has one is ignored.
-    pub fn started(&mut self, process: ProcessInfo, seen: Timestamp) {
-        let pid = process.pid;
+    ///
+    /// `launch` is how it was started, when the source of the start knows that. It takes the
+    /// place of one known before: an exec gives a process another command line.
+    pub fn started(&mut self, process: ProcessInfo, launch: Option<Launch>, seen: Timestamp) {
+        let (pid, start_ts) = (process.pid, process.identity.start_ts);
         self.record_start(process, seen);
-        self.settle_launch(pid);
+        let Some(launch) = launch else {
+            self.settle_launch(pid);
+            return;
+        };
+        let started = self.entries.get_mut(&pid).and_then(|holders| {
+            holders
+                .generations
+                .iter_mut()
+                .find(|held| held.identity.start_ts == start_ts)
+        });
+        if let Some(started) = started {
+            started.launch = Some(self.launches.hold(launch));
+        }
     }
 
     /// Records how the process that had `pid` at `at` was started. The process and its launch
@@ -279,7 +294,8 @@ impl ProcessTable {
     }
 
     /// The process that had the PID `parent` when the process of `pid` created at `start_ts`
-    /// started, which it can only have been started by if it was there first.
+    /// started, which it can only have been started by if it was there first. Linux dates a
+    /// start to a hundredth of a second, so one with the same date can have been.
     #[must_use]
     pub fn creator_of(&self, pid: u32, start_ts: u64, parent: u32) -> Option<&ProcessIdentity> {
         let begun = self.created_at(pid, start_ts)?.started?;
@@ -287,7 +303,10 @@ impl ProcessTable {
         holders
             .generations
             .iter()
-            .find(|held| held.started.is_some_and(|started| started <= begun))
+            .find(|held| {
+                held.identity.start_ts == start_ts
+                    || held.started.is_some_and(|started| started <= begun)
+            })
             .filter(|held| held.distance(begun) <= PROCESS_CLOCK_SKEW)
             .map(|held| &held.identity)
     }
@@ -397,7 +416,7 @@ impl ProcessTable {
             let Some(identity) = usable.take() else {
                 return;
             };
-            self.started(ProcessInfo { pid, identity }, stop);
+            self.started(ProcessInfo { pid, identity }, None, stop);
         }
         let stopped = |holders: &Holders| {
             holders.generations.iter().position(|held| {
@@ -429,7 +448,7 @@ impl ProcessTable {
                 .all(|held| held.identity.start_ts != named)
             && let Some(identity) = usable
         {
-            self.started(ProcessInfo { pid, identity }, stop);
+            self.started(ProcessInfo { pid, identity }, None, stop);
             index = self.entries.get(&pid).and_then(stopped);
         }
         // Otherwise the stop is of an earlier process the table does not hold: the latest
@@ -583,7 +602,7 @@ impl ProcessTable {
     /// Records the start of `process` as reported when it started.
     pub(crate) fn start(&mut self, process: ProcessInfo) {
         let seen = crate::test_support::moment(process.identity.start_ts);
-        self.started(process, seen);
+        self.started(process, None, seen);
     }
 }
 
@@ -693,6 +712,25 @@ mod tests {
         assert_eq!(table.launch_of(43, 5_000), None);
     }
 
+    /// A source that reports the start with how it came about says so for that process, again
+    /// when it runs another program.
+    #[test]
+    fn a_start_with_its_launch_replaces_the_one_known_before() {
+        let mut table = ProcessTable::new(8);
+        let started = process(42, 1_000);
+        table.started(
+            started.clone(),
+            Some(launch(7, "sh\0a.sh\0")),
+            moment(1_001),
+        );
+        table.start(process(42, 2_000));
+        assert_eq!(table.launch_of(42, 1_000), Some(launch(7, "sh\0a.sh\0")));
+        assert_eq!(table.launch_of(42, 2_000), None, "another process");
+
+        table.started(started, Some(launch(7, "curl\0")), moment(1_500));
+        assert_eq!(table.launch_of(42, 1_000), Some(launch(7, "curl\0")));
+    }
+
     /// The creator is whoever had the PID when the process started: not the process that has
     /// it since, nor one that had ended long before.
     #[test]
@@ -712,6 +750,14 @@ mod tests {
         assert_eq!(creator(&table), None, "it had ended");
         table.start(process(7, 5_500));
         assert_eq!(creator(&table), None, "it was not there yet");
+
+        // Two reports place one date a little apart on the monotonic clock.
+        let mut table = ProcessTable::new(8);
+        table.start(process(42, 5_000));
+        let mut later = moment(6_000);
+        later.at += Duration::from_micros(900);
+        table.started(process(7, 5_000), None, later);
+        assert_eq!(creator(&table), Some(5_000), "both have one date");
         assert_eq!(table.creator_of(42, 5_000, 8), None, "no such PID");
     }
 
@@ -993,9 +1039,9 @@ mod tests {
         let mut in_order = ProcessTable::new(4);
         in_order.start(first.clone());
         in_order.stopped_with_identity(7, first_stop, None);
-        in_order.started(second.clone(), second_seen);
+        in_order.started(second.clone(), None, second_seen);
         let mut first_last = ProcessTable::new(4);
-        first_last.started(second.clone(), second_seen);
+        first_last.started(second.clone(), None, second_seen);
         first_last.stopped_with_identity(7, first_stop, Some(first.identity.clone()));
         for table in [in_order, first_last] {
             let named = |ms| table.at(7, at(2 * HOUR + ms));

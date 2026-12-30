@@ -78,9 +78,18 @@ and attached.
   start time and name of the thread group. The exec record also names the program's file
   (its mount namespace, `s_dev` and inode, from `mm->exe_file`) and the path exec was
   given for it (`bprm->interp`), with which the loader names a process from a path it
-  read once for that file. Without kernel BTF the loader attaches `trace_process_exec`
+  read once for that file. It ends with the program's arguments, all of them or none, from
+  the new program's stack (`mm->arg_start`), and with the process that led to it, from
+  `CREATORS`. Without kernel BTF the loader attaches `trace_process_exec`
   (the `sched/sched_process_exec` tracepoint) instead, whose records carry no path. The
   exit record is emitted once per process, when its last thread exits
+- `trace_process_fork` (`tp_btf/sched_process_fork`), which notes in LRU map `CREATORS` the
+  process whose program led to each new one: the one that forked it, or where that one ran
+  no program of its own (`PF_FORKNOEXEC`), the one that led to that. By the time a program
+  runs, the process that forked its process is often gone, and the kernel names another as
+  its parent. A process without an entry is said to come from its parent at exec. Outside
+  the initial PID namespace the map stays empty and exec records name no creator, since the
+  kernel numbers other tasks there in another way than the loader
 - read-only globals `LOADER_PIDNS_DEV` and `LOADER_PIDNS_INO`, the device and inode of the
   loader's `/proc/self/ns/pid`. The loader sets them only when it runs outside the initial
   PID namespace, as in a container or WSL. Every record then carries the PID that namespace
@@ -115,7 +124,7 @@ completely only when no byte capability or an essential object/ring resource is 
 
 Every ring record starts with the `NMT1` magic, a version and a kind, and is decoded by
 `netmetrics_sys::WireRecord`: a flow record (`WireFlowRecord`, 76 bytes) or a process
-record (`WireProcessRecord`, 324 bytes), both at version 5. A flow record ends with the
+record (`WireProcessRecord`, 1,364 bytes for an exec and 44 for an exit), all at version 6. A flow record ends with the
 socket cookie, a flags byte and three reserved bytes. Keeping the kernel program as a separately
 built CO-RE artifact avoids binding the userspace crate to one kernel's
 `vmlinux.h`. If loading or privilege checks fail, the backend emits explicit

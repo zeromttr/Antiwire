@@ -117,6 +117,11 @@ pub(super) fn attach_probes(bpf: &mut Ebpf, sink: &EventSink) -> CapabilityMatri
         attach_single_kprobe(bpf, "trace_inet_csk_accept", &["inet_csk_accept"]),
     );
     report_capability(sink, "process-exec", attach_exec(bpf, btf.as_ref()));
+    let fork = btf.as_ref().map_err(|error| loader_error(error.clone()));
+    let fork = fork.and_then(|btf| {
+        attach_btf_tracepoint(bpf, "trace_process_fork", "sched_process_fork", btf)
+    });
+    report_capability(sink, "process-fork", fork.map(|()| Unattached::new()));
     let process_exit = report_capability(
         sink,
         "process-exit",
@@ -146,13 +151,8 @@ fn attach_cookie_assignment(bpf: &mut Ebpf, sink: &EventSink, btf: Result<&Btf, 
     report_capability(
         sink,
         "tcp-cookie",
-        program::<BtfTracePoint>(bpf, "assign_tcp_cookie").and_then(|program| {
-            program
-                .load("inet_sock_set_state", btf)
-                .and_then(|()| program.attach())
-                .map(|_| Unattached::new())
-                .map_err(|error| loader_error(error.to_string()))
-        }),
+        attach_btf_tracepoint(bpf, "assign_tcp_cookie", "inet_sock_set_state", btf)
+            .map(|()| Unattached::new()),
     );
     // Each `(program, kernel function)` pair attaches at the function's entry. A program is
     // bound to its function when it is loaded, so each function has a program of its own.
@@ -179,12 +179,7 @@ fn attach_cookie_assignment(bpf: &mut Ebpf, sink: &EventSink, btf: Result<&Btf, 
 /// given, or where that cannot load, the plain tracepoint, whose records do not.
 fn attach_exec(bpf: &mut Ebpf, btf: Result<&Btf, &String>) -> Result<Unattached, BackendError> {
     let with_path = btf.map_err(Clone::clone).and_then(|btf| {
-        let program: &mut BtfTracePoint =
-            program(bpf, "trace_process_exec_btf").map_err(|error| error.to_string())?;
-        program
-            .load("sched_process_exec", btf)
-            .and_then(|()| program.attach())
-            .map(drop)
+        attach_btf_tracepoint(bpf, "trace_process_exec_btf", "sched_process_exec", btf)
             .map_err(|error| error.to_string())
     });
     match with_path {
@@ -196,6 +191,22 @@ fn attach_exec(bpf: &mut Ebpf, btf: Result<&Btf, &String>) -> Result<Unattached,
                 )]
             }),
     }
+}
+
+/// Attaches the program called `name` in `bpf` to `tracepoint`, whose arguments `btf`
+/// describes.
+fn attach_btf_tracepoint(
+    bpf: &mut Ebpf,
+    name: &str,
+    tracepoint: &str,
+    btf: &Btf,
+) -> Result<(), BackendError> {
+    let program: &mut BtfTracePoint = program(bpf, name)?;
+    program
+        .load(tracepoint, btf)
+        .and_then(|()| program.attach())
+        .map(drop)
+        .map_err(|error| loader_error(error.to_string()))
 }
 
 /// Reports a capability group that attached to only some of its kernel functions, or to

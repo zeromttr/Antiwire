@@ -12,7 +12,7 @@
 #define NETMETRICS_MAGIC 0x31544d4e
 // The loader accepts this version only (netmetrics_sys, wire.rs): a change to a
 // record's layout changes the version and the decoder together.
-#define NETMETRICS_VERSION 5
+#define NETMETRICS_VERSION 6
 #define FLOW_OPEN 1
 #define FLOW_CLOSE 2
 #define FLOW_SENT 3
@@ -32,6 +32,8 @@
 #define TCP_CLOSE_WAIT_VALUE 8
 // include/linux/sched.h: the task is a kernel thread.
 #define PF_KTHREAD_VALUE 0x00200000
+// include/linux/sched.h: the task was forked and has run no program of its own since.
+#define PF_FORKNOEXEC_VALUE 0x00000040
 // wire_flow_record.flags: the running process is outside the loader's PID namespace, so
 // the record names it with PID zero.
 #define FLAG_OUTSIDE_NAMESPACE 1
@@ -59,8 +61,9 @@ struct wire_flow_record {
     __u8 reserved[3];
 } __attribute__((packed));
 
-// A process changing its program or ending, in the same ring as the flow records and
-// with the same first six bytes. Decoded by netmetrics_sys::WireProcessRecord.
+// A process ending, in the same ring as the flow records and with the same first six bytes.
+// A process changing its program sends one with more after it, wire_exec_record. Both are
+// decoded by netmetrics_sys::WireProcessRecord.
 struct wire_process_record {
     __u32 magic;
     __u8 version;
@@ -73,15 +76,28 @@ struct wire_process_record {
     __u64 start_boottime;
     // The thread group leader's comm, as /proc/<pid>/comm shows it.
     char comm[16];
-    // The program an exec record started, as the kernel identifies its file: the inode
+} __attribute__((packed));
+
+struct wire_exec_record {
+    struct wire_process_record process;
+    // The program the process now runs, as the kernel identifies its file: the inode
     // number of the mount namespace the process runs in, the file system's device (the
-    // kernel's s_dev, not stat(2)'s st_dev) and the file's inode. Zero in an exit record.
+    // kernel's s_dev, not stat(2)'s st_dev) and the file's inode.
     __u64 mnt_ns;
     __u64 dev;
     __u64 ino;
+    // The process whose program led to this one (see CREATORS): its PID and start time. The
+    // PID is zero when there is none, or when the loader numbers processes another way.
+    __u32 creator_pid;
+    // How many bytes of `args` hold the arguments: zero when it has no room for all of them.
+    __u32 args_len;
+    __u64 creator_start_boottime;
     // The path exec was given for the program it ran (bprm->interp: the interpreter of a
     // script), NUL-terminated and cut to fit, or empty when the kernel did not give it.
     char interp[256];
+    // The arguments the program was given, each NUL-terminated, as /proc/<pid>/cmdline shows
+    // them. The bytes after `args_len` are not written.
+    char args[1024];
 } __attribute__((packed));
 
 // The loader's PID namespace, as stat(2) reports /proc/self/ns/pid: its device and inode.
@@ -240,6 +256,24 @@ static __always_inline void count_send_diagnostic(enum send_diagnostic diagnosti
     if (value)
         __sync_fetch_and_add(value, 1);
 }
+
+// A process that others came from: its PID in the initial PID namespace and its start time.
+struct creator {
+    __u64 start_boottime;
+    __u32 pid;
+    __u32 reserved;
+};
+
+// The process whose program led to each process, by PID: the one that forked it, or where that
+// one ran no program of its own, the one that led to that. A process between the two is often
+// gone at once: a shell forks one for a command in brackets, and a desktop forks one that
+// forks the app and exits. By the time the app runs, the kernel has given it another parent.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, __u32);
+    __type(value, struct creator);
+} CREATORS SEC(".maps");
 
 // How many records EVENTS had no room for. bpf_ringbuf_reserve() returns NULL and
 // bpf_ringbuf_output() an error when the reader has not emptied the ring in time, and the
@@ -466,16 +500,16 @@ struct record_header {
     __u8 kind;
 } __attribute__((packed));
 
-// Reserves a `size`-byte record of `kind` in EVENTS, zeroed but for its header, or counts it
-// lost and returns NULL when the ring has no room.
-static __always_inline void *reserve_record(__u64 size, __u8 kind)
+// Reserves a `size`-byte record of `kind` in EVENTS, the first `zeroed` bytes zeroed but for
+// its header, or counts it lost and returns NULL when the ring has no room.
+static __always_inline void *reserve_record(__u64 size, __u64 zeroed, __u8 kind)
 {
     struct record_header *header = bpf_ringbuf_reserve(&EVENTS, size, 0);
     if (!header) {
         count_lost_record();
         return NULL;
     }
-    __builtin_memset(header, 0, size);
+    __builtin_memset(header, 0, zeroed);
     header->magic = NETMETRICS_MAGIC;
     header->version = NETMETRICS_VERSION;
     header->kind = kind;
@@ -504,7 +538,7 @@ static __always_inline int emit_socket(
     __u64 byte_count,
     enum owner_from owner
 ) {
-    struct wire_flow_record *record = reserve_record(sizeof(*record), kind);
+    struct wire_flow_record *record = reserve_record(sizeof(*record), sizeof(*record), kind);
     if (!record)
         return 0;
     record->byte_count = byte_count;
@@ -903,18 +937,12 @@ int BPF_PROG(assign_udp6_cookie, struct sock *sk) {
     return 0;
 }
 
-// Reports the running process: who it is (its PID, start time and name are enough to tell
-// it from an earlier process with the same PID) and that it changed program or ended.
-// An exec record also names the program's file and, given `bprm`, the path exec was
-// given for it.
-static __always_inline int emit_process(
-    struct task_struct *task,
-    __u8 kind,
-    struct linux_binprm *bprm
+// Says who the running process is: its PID, start time and name are enough to tell it from an
+// earlier process with the same PID.
+static __always_inline void describe_process(
+    struct wire_process_record *record,
+    struct task_struct *task
 ) {
-    struct wire_process_record *record = reserve_record(sizeof(*record), kind);
-    if (!record)
-        return 0;
     // A process outside the loader's PID namespace is reported with PID zero, which names
     // no process the loader tracks. Only flow records carry why.
     __u8 outside = 0;
@@ -923,19 +951,72 @@ static __always_inline int emit_process(
     // /proc/<pid> describes the thread group leader, whichever thread is running.
     record->start_boottime = BPF_CORE_READ(task, group_leader, start_boottime);
     BPF_CORE_READ_STR_INTO(&record->comm, task, group_leader, comm);
-    if (kind == PROCESS_EXEC) {
-        // exec has installed the new program as the mm's exe_file by now, the file
-        // /proc/<pid>/exe links to.
-        struct inode *inode = BPF_CORE_READ(task, mm, exe_file, f_inode);
-        if (inode) {
-            record->dev = BPF_CORE_READ(inode, i_sb, s_dev);
-            record->ino = BPF_CORE_READ(inode, i_ino);
-        }
-        record->mnt_ns = BPF_CORE_READ(task, nsproxy, mnt_ns, ns.inum);
-        if (bprm)
-            bpf_probe_read_kernel_str(
-                &record->interp, sizeof(record->interp), BPF_CORE_READ(bprm, interp));
+}
+
+// The process `task` is a thread of, as one that others came from.
+static __always_inline struct creator as_creator(struct task_struct *task)
+{
+    struct creator creator = {
+        .start_boottime = BPF_CORE_READ(task, group_leader, start_boottime),
+        .pid = BPF_CORE_READ(task, tgid),
+    };
+    return creator;
+}
+
+// Fires in the forking task before the new one first runs, for a thread as for a process.
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(trace_process_fork, struct task_struct *parent, struct task_struct *child)
+{
+    __u32 pid = BPF_CORE_READ(child, tgid);
+    if (LOADER_PIDNS_INO || BPF_CORE_READ(child, pid) != pid)
+        return 0;
+    struct creator creator = as_creator(parent);
+    if (BPF_CORE_READ(parent, group_leader, flags) & PF_FORKNOEXEC_VALUE) {
+        struct creator *before = bpf_map_lookup_elem(&CREATORS, &creator.pid);
+        if (before)
+            creator = *before;
     }
+    bpf_map_update_elem(&CREATORS, &pid, &creator, BPF_ANY);
+    return 0;
+}
+
+// Reports that the running process changed its program: to which file and, given `bprm`, by
+// which path, with what arguments, and what led to it.
+static __always_inline int emit_exec(struct task_struct *task, struct linux_binprm *bprm)
+{
+    struct wire_exec_record *record = reserve_record(
+        sizeof(*record), offsetof(struct wire_exec_record, args), PROCESS_EXEC);
+    if (!record)
+        return 0;
+    describe_process(&record->process, task);
+    // exec has installed the new program as the mm's exe_file by now, the file
+    // /proc/<pid>/exe links to.
+    struct mm_struct *mm = BPF_CORE_READ(task, mm);
+    struct inode *inode = BPF_CORE_READ(mm, exe_file, f_inode);
+    if (inode) {
+        record->dev = BPF_CORE_READ(inode, i_sb, s_dev);
+        record->ino = BPF_CORE_READ(inode, i_ino);
+    }
+    record->mnt_ns = BPF_CORE_READ(task, nsproxy, mnt_ns, ns.inum);
+    if (bprm)
+        bpf_probe_read_kernel_str(
+            &record->interp, sizeof(record->interp), BPF_CORE_READ(bprm, interp));
+    // The kernel's PID of another task is the loader's only in the initial PID namespace.
+    if (!LOADER_PIDNS_INO) {
+        __u32 pid = record->process.pid;
+        struct creator *forked_by = bpf_map_lookup_elem(&CREATORS, &pid);
+        struct creator creator =
+            forked_by ? *forked_by : as_creator(BPF_CORE_READ(task, real_parent));
+        record->creator_pid = creator.pid;
+        record->creator_start_boottime = creator.start_boottime;
+    }
+    // exec has just written the arguments to the new program's stack, and says where
+    // (create_elf_tables() in fs/binfmt_elf.c).
+    unsigned long args = BPF_CORE_READ(mm, arg_start);
+    unsigned long args_len = BPF_CORE_READ(mm, arg_end) - args;
+    if (args_len <= sizeof(record->args) &&
+        bpf_probe_read_user(&record->args, args_len, (void *)args) == 0)
+        record->args_len = args_len;
     bpf_ringbuf_submit(record, 0);
     return 0;
 }
@@ -946,13 +1027,13 @@ static __always_inline int emit_process(
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(trace_process_exec_btf, struct task_struct *task, pid_t old_pid,
              struct linux_binprm *bprm) {
-    return emit_process(task, PROCESS_EXEC, bprm);
+    return emit_exec(task, bprm);
 }
 
 // The same, without the path exec was given.
 SEC("tracepoint/sched/sched_process_exec")
 int trace_process_exec(void *ctx) {
-    return emit_process((struct task_struct *)bpf_get_current_task(), PROCESS_EXEC, NULL);
+    return emit_exec((struct task_struct *)bpf_get_current_task(), NULL);
 }
 
 // Fires for every exiting thread. do_exit() has by then taken the thread out of
@@ -963,7 +1044,13 @@ int trace_process_exit(void *ctx) {
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
     if (BPF_CORE_READ(task, signal, live.counter) != 0)
         return 0;
-    return emit_process(task, PROCESS_EXIT, NULL);
+    struct wire_process_record *record =
+        reserve_record(sizeof(*record), sizeof(*record), PROCESS_EXIT);
+    if (!record)
+        return 0;
+    describe_process(record, task);
+    bpf_ringbuf_submit(record, 0);
+    return 0;
 }
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";

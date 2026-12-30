@@ -6,9 +6,10 @@ use crate::linux::process::{
     same_start,
 };
 use netmetrics_core::expiring_map::ExpiringMap;
-use netmetrics_core::{ProcessInfo, Timestamp};
+use netmetrics_core::{Launch, ProcessInfo, Timestamp};
 use netmetrics_sys::{
-    BackendEvent, EventSink, ExecutableFile, MAX_FLOWS, WireProcessKind, WireProcessRecord,
+    BackendEvent, EventSink, ExecutableFile, MAX_FLOWS, ProcessStart, WireExec, WireProcessKind,
+    WireProcessRecord,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -24,8 +25,12 @@ const MAX_UNNAMED: usize = 4_096;
 const UNNAMED_WAIT_MS: u64 = 60_000;
 /// Execs remembered, one per PID, until the process exits or the oldest makes room.
 const MAX_EXECS: usize = 16_384;
-/// How long an exec is remembered for a process that has not exited, in milliseconds.
+/// How long an exec is remembered, and again once its process exited, in milliseconds.
 const EXEC_RETENTION_MS: u64 = 600_000;
+/// Execs remembered of processes that exited, which may have led to one still to be reported.
+const MAX_ENDED: usize = 4_096;
+/// How many of the processes that led to one are reported with it.
+const MAX_CREATORS: usize = 8;
 /// Programs whose path is remembered.
 const MAX_PATHS: usize = 4_096;
 /// How long a program's path is remembered after it was last used, in milliseconds.
@@ -34,9 +39,33 @@ const PATH_RETENTION_MS: u64 = 3_600_000;
 /// What an exec record said about a process that ran a program.
 #[derive(Debug)]
 struct Exec {
-    program: Program,
+    process: ProcessStart,
     name: String,
-    start_boottime_ns: u64,
+    /// `None` when it was given no path that names the same file for every process.
+    program: Option<Program>,
+    /// The process that led to it.
+    creator: Option<ProcessStart>,
+    arguments: Option<String>,
+}
+
+impl Exec {
+    fn new(record: &WireProcessRecord, exec: &WireExec) -> Self {
+        Self {
+            process: record.process(),
+            name: record.name.clone(),
+            program: Program::of(exec),
+            creator: exec.creator,
+            arguments: exec.arguments.clone(),
+        }
+    }
+
+    /// How its process was started, when it is known what led to it.
+    fn launch(&self) -> Option<Box<Launch>> {
+        Some(Box::new(Launch {
+            parent: self.creator?.pid,
+            command_line: self.arguments.clone(),
+        }))
+    }
 }
 
 /// A program as exec found it: its file, and the absolute path exec was given for it.
@@ -49,20 +78,20 @@ struct Program {
 }
 
 impl Program {
-    /// The program an exec record ran, when it was given an absolute path for it that
+    /// The program `exec` ran, when it was given an absolute path for it that
     /// names the same file for every process: a relative one names a link by the
     /// process's working directory, one under `/dev/fd` (`fexecve`) by its descriptor,
     /// and one under `/proc` by a process, `self` being whichever opens it. A `..` can
     /// lead anywhere, through a link that differs between processes. The path is
     /// compared by its components, so repeated separators and `.` hide none of these.
-    fn of(record: &WireProcessRecord) -> Option<Self> {
-        let interp = &record.interp;
+    fn of(exec: &WireExec) -> Option<Self> {
+        let interp = &exec.interp;
         let path = Path::new(interp);
         let shared = path.is_absolute()
             && !path.starts_with("/proc")
             && !path.starts_with("/dev/fd")
             && !path.components().any(|part| part == Component::ParentDir);
-        let file = record.executable?;
+        let file = exec.executable?;
         shared.then(|| Self {
             file,
             interp: interp.clone(),
@@ -92,8 +121,8 @@ fn own_mount_namespace() -> Option<u64> {
 /// What `exec`'s record says of its process, which ran the program at `path`.
 fn exec_reading(exec: &Exec, path: String, boot: &BootTime) -> Option<ProcessReading> {
     Some(ProcessReading {
-        identity: recorded_process(path, &exec.name, exec.start_boottime_ns, boot)?,
-        start_ticks: boottime_ticks(exec.start_boottime_ns),
+        identity: recorded_process(path, &exec.name, exec.process.start_boottime_ns, boot)?,
+        start_ticks: boottime_ticks(exec.process.start_boottime_ns),
     })
 }
 
@@ -110,6 +139,9 @@ pub(super) struct Processes {
     unnamed: ExpiringMap<u32, ()>,
     /// The latest exec of each process, from its exec record, kept until its exit record.
     execs: ExpiringMap<u32, Exec>,
+    /// The latest exec of each process that exited without having been reported, and when it
+    /// did. One it led to can use the network after that, and is reported with it.
+    ended: ExpiringMap<ProcessStart, (Exec, Timestamp)>,
     /// Program paths, read from `/proc/<pid>/exe` once for each program: a process whose
     /// exec ran a program here is named without reading its `/proc` entry.
     paths: ExpiringMap<Program, String>,
@@ -130,6 +162,7 @@ impl Processes {
             capacity: MAX_FLOWS,
             unnamed: ExpiringMap::new(MAX_UNNAMED),
             execs: ExpiringMap::new(MAX_EXECS),
+            ended: ExpiringMap::new(MAX_ENDED),
             paths: ExpiringMap::new(MAX_PATHS),
             mount_namespace: own_mount_namespace(),
             exits_reported,
@@ -149,31 +182,37 @@ impl Processes {
     /// What is known of `pid`: from its exec record when its program's path is known, with
     /// no read of its `/proc` entry, and otherwise from `/proc`, remembering the program's
     /// path for the next process that runs it. When `/proc` shows a later process than the
-    /// exec's, the exec's is the one that had the PID where the records read so far end.
-    fn read(&mut self, proc_root: &Path, pid: u32, now: Instant) -> Option<ProcessReading> {
+    /// exec's, the exec's is the one that had the PID where the records read so far end. When
+    /// it shows no program, the process has ended and its parent has not collected it yet
+    /// (`EXIT_ZOMBIE`), and its exec still names it.
+    fn read(
+        &mut self,
+        proc_root: &Path,
+        pid: u32,
+        boot: &BootTime,
+        now: Instant,
+    ) -> Option<ProcessReading> {
         self.forget_expired(now);
-        let boot = BootTime::new(proc_root);
         let exec = self.execs.get(&pid);
-        let exec_start = exec.map(|exec| boottime_ticks(exec.start_boottime_ns));
-        let program = exec.map(|exec| exec.program.clone());
+        let exec_start = exec.map(|exec| boottime_ticks(exec.process.start_boottime_ns));
+        let program = exec.and_then(|exec| exec.program.clone());
         if let Some(exec) = exec
-            && let Some(path) = self.paths.get(&exec.program).cloned()
+            && let Some(program) = &program
+            && let Some(path) = self.paths.get(program).cloned()
         {
-            self.paths.set_deadline(
-                &exec.program,
-                now + Duration::from_millis(PATH_RETENTION_MS),
-            );
-            return exec_reading(exec, path, &boot);
+            self.paths
+                .set_deadline(program, now + Duration::from_millis(PATH_RETENTION_MS));
+            return exec_reading(exec, path, boot);
         }
-        let reading = read_process(proc_root, pid, &boot)?;
+        let reading = read_process(proc_root, pid, boot)?;
         let same_process = same_start(exec_start.flatten(), reading.start_ticks);
         // `/proc` is ahead of the records: the process that exec'd still had the PID where
         // they end, or its exit record would have dropped its exec. What is named for the
         // PID now is that process's. The later holder is read once that exit record is.
-        if same_process == Some(false)
+        if (same_process == Some(false) || reading.identity.executable.is_empty())
             && let Some(exec) = exec
         {
-            return exec_reading(exec, self.exec_path(exec).unwrap_or_default(), &boot);
+            return exec_reading(exec, self.exec_path(exec).unwrap_or_default(), boot);
         }
         // Only when the process read is the one that exec'd, and `exe` still links to the
         // file the exec named: the process can have run another program since, and a later
@@ -185,7 +224,6 @@ impl Processes {
         };
         if let Some(program) = program
             && same_process == Some(true)
-            && !reading.identity.executable.is_empty()
             && !reading.identity.replaced
             && runs(program.file)
         {
@@ -201,6 +239,7 @@ impl Processes {
     /// Forgets the execs and program paths kept past their retention.
     fn forget_expired(&mut self, now: Instant) {
         self.execs.expire(now);
+        self.ended.expire(now);
         self.paths.expire(now);
     }
 
@@ -208,7 +247,7 @@ impl Processes {
     /// one remembered for its file, or the path exec was given when that names the same
     /// file here, which it can only in this process's mount namespace.
     fn exec_path(&self, exec: &Exec) -> Option<String> {
-        let program = &exec.program;
+        let program = exec.program.as_ref()?;
         if let Some(path) = self.paths.get(program) {
             return Some(path.clone());
         }
@@ -220,21 +259,101 @@ impl Processes {
             .then(|| path.to_string_lossy().into_owned())
     }
 
-    /// Reports `pid` when it is new or has changed. A process whose start the queue had no
-    /// room for waits for a name again, so the next record of it reads it again, and its exit
-    /// record names it if that comes first.
+    /// Reports `pid` when it is new or has changed, and the processes that led to it.
     fn refresh_from(&mut self, proc_root: &Path, pid: u32, timestamp: Timestamp, sink: &EventSink) {
-        let Some(mut reading) = self.read(proc_root, pid, timestamp.at) else {
+        let boot = BootTime::new(proc_root);
+        let creator = self.report(proc_root, pid, &boot, timestamp, sink);
+        self.report_creators(proc_root, creator, &boot, timestamp, sink);
+    }
+
+    /// Reports `creator` and the processes that led to it, the nearest first, up to one that
+    /// is reported already or whose exec is not known: one that ran before the probes were
+    /// attached has none.
+    fn report_creators(
+        &mut self,
+        proc_root: &Path,
+        mut creator: Option<ProcessStart>,
+        boot: &BootTime,
+        timestamp: Timestamp,
+        sink: &EventSink,
+    ) {
+        for _ in 0..MAX_CREATORS {
+            let Some(process) = creator else {
+                return;
+            };
+            let runs = |exec: &Exec| exec.process == process;
+            creator = if self.execs.get(&process.pid).is_some_and(runs) {
+                if self.knows(process.pid) {
+                    return;
+                }
+                self.report(proc_root, process.pid, boot, timestamp, sink)
+            } else {
+                self.ended.remove(&process).and_then(|(exec, ended)| {
+                    self.report_ended(process, &exec.name, Some(&exec), boot, ended, sink)
+                })
+            };
+        }
+    }
+
+    /// Reports `process`, which had exited at `ended` before it was reported, by its name and
+    /// what its last exec says of it. Returns the process that led to it.
+    fn report_ended(
+        &self,
+        process: ProcessStart,
+        name: &str,
+        exec: Option<&Exec>,
+        boot: &BootTime,
+        ended: Timestamp,
+        sink: &EventSink,
+    ) -> Option<ProcessStart> {
+        let path = exec
+            .and_then(|exec| self.exec_path(exec))
+            .unwrap_or_default();
+        let identity = recorded_process(path, name, process.start_boottime_ns, boot)?;
+        let pid = process.pid;
+        sink.emit(BackendEvent::ProcessStarted {
+            process: ProcessInfo {
+                pid,
+                identity: identity.clone(),
+            },
+            seen: ended,
+            launch: exec.and_then(Exec::launch),
+        });
+        sink.emit(BackendEvent::ProcessStopped {
+            pid,
+            stopped: ended,
+            identity: Some(identity),
+        });
+        exec?.creator
+    }
+
+    /// Reports `pid` when it is new or has changed, and returns the process that led to it
+    /// when it did. A process whose start the queue had no room for waits for a name again,
+    /// so the next record of it reads it again, and its exit record names it if that comes
+    /// first.
+    fn report(
+        &mut self,
+        proc_root: &Path,
+        pid: u32,
+        boot: &BootTime,
+        timestamp: Timestamp,
+        sink: &EventSink,
+    ) -> Option<ProcessStart> {
+        let Some(mut reading) = self.read(proc_root, pid, boot, timestamp.at) else {
             if !self.named.contains_key(&pid) {
                 self.wait_for_name(pid, timestamp);
             }
-            return;
+            return None;
         };
         self.unnamed.remove(&pid);
+        let exec = self.execs.get(&pid);
+        let launch = exec.and_then(Exec::launch);
+        let creator = exec.and_then(|exec| exec.creator);
         if let Some(current) = self.named.get(&pid) {
             let same_process = reading.keep_known_start(current);
-            if current.identity == reading.identity {
-                return;
+            // A program that runs itself again can do so with other arguments.
+            if current.identity == reading.identity && launch.is_none() {
+                return None;
             }
             // exec keeps the PID and the start, so the same process under a new program
             // replaces its identity in place. Any other change is a new process on a reused
@@ -249,18 +368,20 @@ impl Processes {
             }
         } else if !self.make_room(timestamp, sink) {
             self.wait_for_name(pid, timestamp);
-            return;
+            return None;
         }
         let identity = reading.identity.clone();
-        if sink.emit(BackendEvent::ProcessStarted {
+        if !sink.emit(BackendEvent::ProcessStarted {
             process: ProcessInfo { pid, identity },
             seen: timestamp,
+            launch,
         }) {
-            self.named.insert(pid, reading);
-        } else {
             self.named.remove(&pid);
             self.wait_for_name(pid, timestamp);
+            return None;
         }
+        self.named.insert(pid, reading);
+        creator
     }
 
     /// Remembers that `pid` used the network and is not named.
@@ -327,28 +448,18 @@ impl Processes {
     ) {
         self.forget_expired(timestamp.at);
         let pid = record.pid;
-        match record.kind {
+        match &record.kind {
             // Every process on the host execs. Only one already seen on the network is
-            // read again; the rest are read if they ever use it. An exec is kept until its
-            // process's exit only where exits are reported: without them, nothing says
-            // when the PID passed to another process.
-            WireProcessKind::Exec => {
-                if self.exits_reported
-                    && pid != 0
-                    && let Some(program) = Program::of(record)
-                {
+            // read again; the rest are read if they ever use it, or lead to one that does.
+            // An exec is kept until its process's exit only where exits are reported: without
+            // them, nothing says when the PID passed to another process.
+            WireProcessKind::Exec(exec) => {
+                if self.exits_reported && pid != 0 {
                     self.execs.insert(
                         pid,
-                        Exec {
-                            program,
-                            name: record.name.clone(),
-                            start_boottime_ns: record.start_boottime_ns,
-                        },
+                        Exec::new(record, exec),
                         timestamp.at + Duration::from_millis(EXEC_RETENTION_MS),
                     );
-                } else {
-                    // The process's earlier exec no longer says what it runs.
-                    self.execs.remove(&pid);
                 }
                 if self.named.contains_key(&pid) || self.unnamed.contains_key(&pid) {
                     self.refresh_from(proc_root, pid, timestamp, sink);
@@ -366,10 +477,10 @@ impl Processes {
                 let exec = self
                     .execs
                     .get(&pid)
-                    .is_some_and(|exec| exec.start_boottime_ns <= record.start_boottime_ns)
+                    .is_some_and(|exec| exec.process.start_boottime_ns <= record.start_boottime_ns)
                     .then(|| self.execs.remove(&pid))
                     .flatten()
-                    .filter(|exec| exec.start_boottime_ns == record.start_boottime_ns);
+                    .filter(|exec| exec.process == record.process());
                 let known_start = self.named.get(&pid).map(|known| known.start_ticks);
                 let exited_known =
                     known_start.is_some_and(|known| same_start(known, exit_ticks) != Some(false));
@@ -385,30 +496,25 @@ impl Processes {
                 if exited_known {
                     return;
                 }
-                // It used the network and exited before `/proc` was read. The record still
-                // names it, so its flows are not left without a process.
-                if self.unnamed.remove(&pid).is_some()
-                    && let Some(identity) = recorded_process(
-                        exec.as_ref()
-                            .and_then(|exec| self.exec_path(exec))
-                            .unwrap_or_default(),
+                if self.unnamed.remove(&pid).is_some() {
+                    // It used the network and exited before `/proc` was read. The record still
+                    // names it, so its flows are not left without a process.
+                    let boot = BootTime::new(proc_root);
+                    let creator = self.report_ended(
+                        record.process(),
                         &record.name,
-                        record.start_boottime_ns,
-                        &BootTime::new(proc_root),
-                    )
-                {
-                    sink.emit(BackendEvent::ProcessStarted {
-                        process: ProcessInfo {
-                            pid,
-                            identity: identity.clone(),
-                        },
-                        seen: timestamp,
-                    });
-                    sink.emit(BackendEvent::ProcessStopped {
-                        pid,
-                        stopped: timestamp,
-                        identity: Some(identity),
-                    });
+                        exec.as_ref(),
+                        &boot,
+                        timestamp,
+                        sink,
+                    );
+                    self.report_creators(proc_root, creator, &boot, timestamp, sink);
+                } else if let Some(exec) = exec {
+                    self.ended.insert(
+                        exec.process,
+                        (exec, timestamp),
+                        timestamp.at + Duration::from_millis(EXEC_RETENTION_MS),
+                    );
                 }
             }
         }
@@ -460,6 +566,7 @@ mod tests {
             capacity,
             unnamed: ExpiringMap::new(MAX_UNNAMED),
             execs: ExpiringMap::new(MAX_EXECS),
+            ended: ExpiringMap::new(MAX_ENDED),
             paths: ExpiringMap::new(MAX_PATHS),
             mount_namespace: Some(MOUNT_NAMESPACE),
             exits_reported: true,
@@ -477,8 +584,6 @@ mod tests {
             pid,
             start_boottime_ns,
             name: name.to_owned(),
-            executable: None,
-            interp: String::new(),
         }
     }
 
@@ -498,11 +603,12 @@ mod tests {
 
     /// The exec record of PID `pid` starting `file`, ten seconds after boot.
     fn exec_record(pid: u32, name: &str, file: ExecutableFile, interp: &str) -> WireProcessRecord {
-        WireProcessRecord {
+        let exec = WireExec {
             executable: Some(file),
             interp: interp.to_owned(),
-            ..record(WireProcessKind::Exec, pid, name, STARTED_AT_NS)
-        }
+            ..WireExec::default()
+        };
+        record(WireProcessKind::Exec(exec), pid, name, STARTED_AT_NS)
     }
 
     fn started_path(event: &BackendEvent) -> Option<(u32, &str)> {
@@ -682,10 +788,10 @@ mod tests {
         }
     }
 
-    /// An exec is kept only when it names a program another process could share, and
-    /// never for PID 0.
+    /// An exec says which program ran only when it was given a path another process could
+    /// share, and none is kept for PID 0.
     #[test]
-    fn only_an_exec_that_names_a_program_is_kept() {
+    fn only_an_exec_given_a_shared_path_names_its_program() {
         let root = proc_root();
         let (first, _, file) = two_programs(&root);
         let (sink, _events) = EventSink::channel(16);
@@ -701,16 +807,22 @@ mod tests {
             exec_record(13, "prog", file, "/proc/1/exe"),
             exec_record(14, "prog", file, "/dev//fd/3"),
             exec_record(15, "prog", file, "/usr/../proc/self/exe"),
-            WireProcessRecord {
-                executable: None,
-                ..exec_record(9, "prog", file, &first)
-            },
+            record(
+                WireProcessKind::Exec(WireExec {
+                    interp: first.clone(),
+                    ..WireExec::default()
+                }),
+                9,
+                "prog",
+                STARTED_AT_NS,
+            ),
         ] {
             processes.observe_from(&root, &exec, moment(1), &sink);
         }
         fs::remove_dir_all(&root).expect("remove proc root");
 
-        assert!(processes.execs.is_empty());
+        assert_eq!(processes.execs.len(), 9);
+        assert!(processes.execs.values().all(|exec| exec.program.is_none()));
     }
 
     /// An exec whose program has no path another process shares replaces the process's
@@ -741,6 +853,115 @@ mod tests {
         fs::remove_dir_all(&root).expect("remove proc root");
 
         assert_eq!(started_paths(&events), [(7, first), (7, second)]);
+    }
+
+    /// The exec record of a program without a file, which `creator` started with `arguments`
+    /// `seconds` after boot.
+    fn launch_record(
+        pid: u32,
+        name: &str,
+        seconds: u64,
+        creator: Option<&WireProcessRecord>,
+        arguments: &str,
+    ) -> WireProcessRecord {
+        let exec = WireExec {
+            creator: creator.map(WireProcessRecord::process),
+            arguments: Some(arguments.to_owned()),
+            ..WireExec::default()
+        };
+        record(
+            WireProcessKind::Exec(exec),
+            pid,
+            name,
+            seconds * 1_000_000_000,
+        )
+    }
+
+    /// What `events` say of processes: each start by its PID with how it came about, and each
+    /// stop by its PID with when it was.
+    fn lineage(events: &Receiver<BackendEvent>) -> Vec<String> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                BackendEvent::ProcessStarted {
+                    process, launch, ..
+                } => {
+                    let launch = launch.map(|launch| {
+                        let line = launch.command_line.unwrap_or_default();
+                        format!(" by {}: {}", launch.parent, line.replace('\0', " "))
+                    });
+                    Some(format!("{}{}", process.pid, launch.unwrap_or_default()))
+                }
+                BackendEvent::ProcessStopped { pid, stopped, .. } => {
+                    Some(format!("{pid} stopped at {}", stopped.unix_ms))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The processes that led to one are reported with it, and only then: those that run, up
+    /// to one reported already, and those that ended before it used the network, as of then.
+    #[test]
+    fn the_processes_that_led_to_one_are_reported_with_it() {
+        let root = proc_root();
+        let (sink, events) = EventSink::channel(16);
+        let mut processes = processes(MAX_FLOWS);
+        let shell = launch_record(7, "bash", 10, None, "bash\0");
+        let script = launch_record(8, "sh", 11, Some(&shell), "sh\0a.sh\0");
+        let curl = launch_record(9, "curl", 12, Some(&script), "curl\0-s\0");
+        let wget = launch_record(10, "wget", 13, Some(&script), "wget\0");
+        for (pid, name, started) in [(7, "bash", 10), (9, "curl", 12), (10, "wget", 13)] {
+            add_process_started(&root, pid, name, started * 1_000_000_000);
+        }
+        for exec in [&shell, &script, &curl, &wget] {
+            processes.observe_from(&root, exec, moment(1), &sink);
+        }
+        let exit = record(WireProcessKind::Exit, 8, "sh", 11_000_000_000);
+        processes.observe_from(&root, &exit, moment(2), &sink);
+        assert_eq!(lineage(&events), [] as [&str; 0]);
+
+        processes.refresh_from(&root, 9, moment(3), &sink);
+        processes.refresh_from(&root, 10, moment(4), &sink);
+        fs::remove_dir_all(&root).expect("remove proc root");
+
+        assert_eq!(
+            lineage(&events),
+            [
+                "9 by 8: curl -s ",
+                "8 by 7: sh a.sh ",
+                "8 stopped at 2",
+                "7",
+                "10 by 8: wget ",
+            ]
+        );
+    }
+
+    /// A process that runs its program again with other arguments is reported again, and one
+    /// that had ended when it was looked for is reported with its own.
+    #[test]
+    fn a_process_is_reported_with_its_latest_arguments() {
+        let root = proc_root();
+        let (sink, events) = EventSink::channel(16);
+        let mut processes = processes(MAX_FLOWS);
+        let shell = launch_record(7, "sh", 10, None, "sh\0");
+        add_process(&root, 8, "sh");
+        processes.observe_from(&root, &shell, moment(1), &sink);
+        let first = launch_record(8, "sh", 10, Some(&shell), "sh\0a.sh\0");
+        let second = launch_record(8, "sh", 10, Some(&shell), "sh\0b.sh\0");
+        processes.observe_from(&root, &first, moment(2), &sink);
+        processes.refresh_from(&root, 8, moment(3), &sink);
+        processes.observe_from(&root, &second, moment(4), &sink);
+        assert_eq!(lineage(&events), ["8 by 7: sh a.sh ", "8 by 7: sh b.sh "]);
+
+        // Neither is in /proc.
+        let exec = launch_record(9, "curl", 11, Some(&shell), "curl\0");
+        processes.observe_from(&root, &exec, moment(6), &sink);
+        processes.refresh_from(&root, 9, moment(7), &sink);
+        let exit = record(WireProcessKind::Exit, 9, "curl", 11_000_000_000);
+        processes.observe_from(&root, &exit, moment(8), &sink);
+        fs::remove_dir_all(&root).expect("remove proc root");
+        assert_eq!(lineage(&events), ["9 by 7: curl ", "9 stopped at 8"]);
     }
 
     /// An exit names its process by its own exec, never by that of another holder of the
@@ -918,7 +1139,8 @@ mod tests {
 
     /// A process that exited before `/proc` could name it is named by the path its exec
     /// was given, resolved to the file it links to, when that is the file it ran. A path
-    /// that now names another file names nothing.
+    /// that now names another file names nothing. One its parent has not collected yet is
+    /// still in `/proc`, with no link to its program.
     #[test]
     fn a_process_gone_from_proc_is_named_by_its_exec_path_when_that_is_its_file() {
         let root = proc_root();
@@ -938,7 +1160,8 @@ mod tests {
             mnt_ns: MOUNT_NAMESPACE + 1,
             ..file
         };
-        for (pid, file) in [(9, file), (10, replaced), (11, elsewhere)] {
+        add_process(&root, 12, "python3");
+        for (pid, file) in [(9, file), (10, replaced), (11, elsewhere), (12, file)] {
             processes.observe_from(
                 &root,
                 &exec_record(pid, "python3", file, &interp),
@@ -961,7 +1184,7 @@ mod tests {
             .collect();
         let canonical = fs::canonicalize(std::env::temp_dir()).expect("temp dir");
         let expected = |pid, path: &str| (pid, path.to_owned());
-        assert_eq!(started.len(), 3);
+        assert_eq!(started.len(), 4);
         assert_eq!(started[0].0, 9);
         assert!(
             started[0].1.starts_with(&*canonical.to_string_lossy())
@@ -970,6 +1193,7 @@ mod tests {
         );
         assert_eq!(started[1], expected(10, ""), "another file");
         assert_eq!(started[2], expected(11, ""), "another mount namespace");
+        assert_eq!(started[3], expected(12, &started[0].1), "not collected");
     }
 
     fn started(event: &BackendEvent) -> Option<(u32, &str, u64)> {
@@ -1222,7 +1446,12 @@ mod tests {
         );
         processes.observe_from(
             &root,
-            &record(WireProcessKind::Exec, 8, "true", STARTED_AT_NS),
+            &record(
+                WireProcessKind::Exec(WireExec::default()),
+                8,
+                "true",
+                STARTED_AT_NS,
+            ),
             moment(9),
             &sink,
         );
@@ -1406,7 +1635,12 @@ mod tests {
         add_process(&root, 7, "curl");
         processes.observe_from(
             &root,
-            &record(WireProcessKind::Exec, 7, "curl", STARTED_AT_NS),
+            &record(
+                WireProcessKind::Exec(WireExec::default()),
+                7,
+                "curl",
+                STARTED_AT_NS,
+            ),
             moment(6),
             &sink,
         );

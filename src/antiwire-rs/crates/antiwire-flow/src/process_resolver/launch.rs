@@ -48,7 +48,7 @@ impl<'a> Started<'a> {
         self.reported.is_some() || self.running().is_some()
     }
 
-    /// Its command line, where that is one string: on Windows.
+    /// Its command line, as netmet reported it, or on Windows as the system gives it.
     pub(super) fn command_line(&self) -> Option<&str> {
         let reported = self
             .reported
@@ -62,7 +62,13 @@ impl<'a> Started<'a> {
     /// Its arguments, the name it was started by first. `split` is how its program splits a
     /// command line. `None` when they cannot be read, or not yet.
     pub(super) fn arguments(&self, split: fn(&str) -> Vec<String>) -> Option<Vec<String>> {
-        let arguments = self.command_line().map(split);
+        let arguments = self
+            .command_line()
+            .map(|line| match line.strip_suffix('\0') {
+                // Reported as arguments, each followed by a NUL character: not on Windows.
+                Some(arguments) => arguments.split('\0').map(str::to_owned).collect(),
+                None => split(line),
+            });
         #[cfg(not(windows))]
         let arguments = arguments.or_else(|| Some(self.running()?.arguments.clone()));
         arguments.filter(|arguments| !arguments.is_empty())

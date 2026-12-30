@@ -51,8 +51,12 @@ fi
 
 case "$SUITE:$platform" in
   daemon:*)
-    # Programs are blocked by one of the objects.
-    [[ "$platform" != Linux ]] || build_ebpf
+    # Programs are blocked, and their traffic is counted, by the objects.
+    if [[ "$platform" == Linux ]]; then
+      build_ebpf
+      run "antiwire-flow live byte pipeline" -p antiwire-flow --test live_byte_pipeline \
+        -- "${FLAGS[@]}"
+    fi
     run "antiwire-enforce live firewall" -p antiwire-enforce --test live_firewall -- "${FLAGS[@]}"
     run "antiwire-enforce shutdown" -p antiwire-enforce --lib -- firew::shutdown_tests "${FLAGS[@]}"
     run "antiwire-capture live capture" -p antiwire-capture --test live_capture -- "${FLAGS[@]}"

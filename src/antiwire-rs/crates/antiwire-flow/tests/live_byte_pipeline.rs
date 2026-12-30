@@ -2,7 +2,7 @@
 //!
 //! Runs the production path — real collector, real bridge, real `FlowTracker` — and reports
 //! what actually lands in the store, so a loss can be pinned to a specific layer.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 #[path = "../src/test_support/fixtures.rs"]
 mod test_support;
@@ -119,7 +119,7 @@ fn record(traffic: impl FnOnce()) -> Recorded {
 }
 
 #[test]
-#[ignore = "requires Windows sudo; starts a real kernel ETW session"]
+#[ignore = "requires elevation; records the traffic of this computer from its kernel"]
 fn live_traffic_reaches_the_store_with_byte_deltas() {
     let recorded = record(|| std::thread::sleep(Duration::from_secs(15)));
     let writes = recorded.logs();
@@ -157,12 +157,23 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
 /// Each process sends one datagram and ends, so nothing is left to ask by the time its
 /// connection is heard of. The addresses are of a network for documentation (RFC 5737).
 #[test]
-#[ignore = "requires Windows sudo; starts a real kernel ETW session"]
+#[ignore = "requires elevation and curl; records the traffic of this computer from its kernel"]
 fn a_process_that_ends_at_once_is_named_with_its_script_and_what_started_it() {
     /// Where `curl`, a program that runs no script, sends its datagram.
     const PLAIN: &str = "192.0.2.4";
+    /// Where a script sends one after what started it has ended.
+    const LATE: &str = "192.0.2.5";
     let folder = tempfile::tempdir().expect("tempdir");
     let scripts = [
+        #[cfg(target_os = "linux")]
+        (
+            "bash",
+            &[][..],
+            "test.sh",
+            "192.0.2.1",
+            "echo x > /dev/udp/192.0.2.1/9",
+        ),
+        #[cfg(windows)]
         (
             "powershell",
             &["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"][..],
@@ -180,7 +191,7 @@ fn a_process_that_ends_at_once_is_named_with_its_script_and_what_started_it() {
              socket.send('x', 9, '192.0.2.2', () => socket.close());",
         ),
         (
-            "python",
+            if cfg!(windows) { "python" } else { "python3" },
             &["-B"],
             "test.py",
             "192.0.2.3",
@@ -205,11 +216,19 @@ fn a_process_that_ends_at_once_is_named_with_its_script_and_what_started_it() {
         Command::new("curl")
             .args(["--silent", "--max-time", "1", &format!("tftp://{PLAIN}/x")])
             .status()
-            .expect("it is a part of Windows");
+            .expect("curl");
+        if cfg!(target_os = "linux") {
+            let path = |name: &str| folder.path().join(name);
+            let late = format!("sleep 1; echo x > /dev/udp/{LATE}/9");
+            std::fs::write(path("late.sh"), late).expect("script");
+            std::fs::write(path("start.sh"), "bash \"${0%/*}/late.sh\" &").expect("script");
+            let status = Command::new("bash").arg(path("start.sh")).status();
+            assert!(status.is_ok_and(|status| status.success()));
+        }
         std::thread::sleep(Duration::from_secs(3));
     });
 
-    assert_eq!(ran[0].0, "powershell", "it is a part of Windows");
+    assert_eq!(ran[0].1, scripts[0].2, "it is a part of the system");
     let this = std::env::current_exe().expect("this program");
     let logs = recorded.logs();
     let origin_of = |address| {
@@ -232,10 +251,16 @@ fn a_process_that_ends_at_once_is_named_with_its_script_and_what_started_it() {
     };
     for (runtime, name, address, path) in ran {
         let script = origin_of(address).script.as_ref().expect("its script");
-        assert_eq!((&*script.runtime, &*script.name), (runtime, name));
+        assert_eq!(script.runtime, runtime.trim_end_matches('3'));
+        assert_eq!(script.name, name);
         assert_eq!(Path::new(&script.path), path);
     }
     assert_eq!(origin_of(PLAIN).script, None);
+    if cfg!(target_os = "linux") {
+        let late = origin_of(LATE);
+        assert_eq!(late.script.as_ref().expect("its script").name, "late.sh");
+        assert_eq!(late.parents[0].script, "start.sh");
+    }
 }
 
 fn drain_bridge(

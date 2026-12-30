@@ -138,6 +138,7 @@ impl ProcfsListing {
                         identity: reading.identity.clone(),
                     },
                     seen: timestamp,
+                    launch: None,
                 });
             if reported {
                 current.insert(pid, reading);

@@ -6,7 +6,7 @@ use crate::config::CollectorConfig;
 use crate::owners::Owners;
 use netmetrics_core::{
     ATTRIBUTION, AttributionCounters, ByteDelta, ClosedUdpSocket, DegradeReason, DnsAnswer,
-    FlowEvent, FlowKey, FlowRecord, FlowTable, IngressCoalescer, Owner, PROCESS_CLOCK_SKEW,
+    FlowEvent, FlowKey, FlowRecord, FlowTable, IngressCoalescer, Launch, Owner, PROCESS_CLOCK_SKEW,
     ProcessIdentity, ProcessInfo, Protocol, SocketCookie, Timestamp, UnknownCause, UpsertOutcome,
     start_keys_agree,
 };
@@ -156,8 +156,12 @@ impl Engine {
                 };
                 self.count_bytes(key, seen, delta, start_key, drain_at, out);
             }
-            BackendEvent::ProcessStarted { process, seen } => {
-                self.start_process(process, seen, out);
+            BackendEvent::ProcessStarted {
+                process,
+                seen,
+                launch,
+            } => {
+                self.start_process(process, launch.map(|launch| *launch), seen, out);
             }
             BackendEvent::ProcessLaunched { pid, launch, at } => {
                 self.owners.launched(pid, launch, at);
@@ -426,11 +430,17 @@ impl Engine {
         })
     }
 
-    /// Records the process a source reported at `seen`, a moment it ran at, and names what it
-    /// did.
-    fn start_process(&mut self, process: ProcessInfo, seen: Timestamp, out: &mut Vec<FlowEvent>) {
+    /// Records the process a source reported at `seen`, a moment it ran at, with how it was
+    /// started when the source knows, and names what it did.
+    fn start_process(
+        &mut self,
+        process: ProcessInfo,
+        launch: Option<Launch>,
+        seen: Timestamp,
+        out: &mut Vec<FlowEvent>,
+    ) {
         let pid = process.pid;
-        self.owners.started(process, seen);
+        self.owners.started(process, launch, seen);
         self.rename_flows(pid, out);
     }
 

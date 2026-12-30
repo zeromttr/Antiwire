@@ -12,8 +12,9 @@ const MAGIC: u32 = u32::from_le_bytes(*b"NMT1");
 /// record ends with a `u64` socket cookie, where zero means "unavailable", a flags byte and
 /// three reserved bytes. Version 4 added the program's file and the path exec was given to
 /// the process record; version 5 put the flags where the socket's bound interface index was,
-/// which nothing read.
-const VERSION: u8 = 5;
+/// which nothing read; version 6 ended the exit record after the name and added to the exec
+/// record what led to the process and its arguments.
+const VERSION: u8 = 6;
 
 /// Byte size of a flow record.
 const WIRE_RECORD_LEN: usize = 76;
@@ -36,16 +37,24 @@ const KIND_PROCESS_EXIT: u8 = 7;
 /// and 7 belong to the process records, which share the ring.
 const KIND_FLOW_FINISHING: u8 = 8;
 
-/// Byte size of a process record: the six-byte header and two reserved bytes, then the
-/// PID, the event time, the start time, a 16-byte name, the program's mount namespace,
-/// device and inode, and the 256-byte path exec was given.
-const WIRE_PROCESS_RECORD_LEN: usize = 324;
+/// Byte size of an exit record: the six-byte header and two reserved bytes, then the PID,
+/// the event time, the start time and a 16-byte name.
+const WIRE_EXIT_RECORD_LEN: usize = 44;
+
+/// Byte size of an exec record, which begins as an exit record does: then come the program's
+/// mount namespace, device and inode, the PID of the process that led to it, the length of
+/// the arguments, that process's start time, the 256-byte path exec was given, and 1,024
+/// bytes for the arguments.
+const WIRE_EXEC_RECORD_LEN: usize = 1_364;
 
 /// Length of the `comm` field of a process record.
 const PROCESS_NAME_LEN: usize = 16;
 
-/// Length of the `interp` field that ends a process record.
-const PROCESS_INTERP_LEN: usize = 256;
+/// Length of the `interp` field of an exec record.
+const EXEC_INTERP_LEN: usize = 256;
+
+/// Length of the `args` field that ends an exec record.
+const EXEC_ARGS_LEN: usize = 1_024;
 
 /// Native flow record operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -234,10 +243,10 @@ impl WireFlowRecord {
 }
 
 /// What a [`WireProcessRecord`] reports.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WireProcessKind {
     /// The process replaced its program, keeping its PID and start time.
-    Exec,
+    Exec(WireExec),
     /// The last thread of the process exited.
     Exit,
 }
@@ -254,14 +263,34 @@ pub struct WireProcessRecord {
     pub start_boottime_ns: u64,
     /// The kernel's name for the process, as `/proc/<pid>/comm` shows it.
     pub name: String,
-    /// The file of the program an exec record started; `None` in an exit record, or when
-    /// the kernel named none.
+}
+
+/// The program a process went on as, and how it came to.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WireExec {
+    /// The program's file; `None` when the kernel named none.
     pub executable: Option<ExecutableFile>,
     /// The path exec was given for that program, as the process passed it (the
     /// interpreter's, for a script), possibly relative. Empty when the kernel did not give
     /// it, when it is not UTF-8, or when it is 255 bytes or longer: the kernel copies no
     /// more, so such a path may have been cut short.
     pub interp: String,
+    /// The process whose program led to this one: the one that forked it, or the nearest one
+    /// before that which ran a program of its own. `None` when nothing did, or when the
+    /// reader is outside the initial PID namespace.
+    pub creator: Option<ProcessStart>,
+    /// The arguments of the program, each followed by a NUL character. `None` when they cannot
+    /// be read, or take more than 1,024 bytes.
+    pub arguments: Option<String>,
+}
+
+/// A process, told from every other that has or will have its PID.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ProcessStart {
+    /// The PID, as `/proc` numbers it.
+    pub pid: u32,
+    /// When it started, as [`WireProcessRecord::start_boottime_ns`] says.
+    pub start_boottime_ns: u64,
 }
 
 /// A program's file as the kernel identifies it, the same whatever path names it.
@@ -278,6 +307,14 @@ pub struct ExecutableFile {
 }
 
 impl WireProcessRecord {
+    /// The process it is of.
+    pub fn process(&self) -> ProcessStart {
+        ProcessStart {
+            pid: self.pid,
+            start_boottime_ns: self.start_boottime_ns,
+        }
+    }
+
     /// Parses a fixed-width process record without unaligned reads.
     ///
     /// # Errors
@@ -285,12 +322,12 @@ impl WireProcessRecord {
     /// Returns a validation error for an incorrect length, magic, version or kind.
     fn decode(bytes: &[u8]) -> Result<Self, WireRecordError> {
         let (kind, mut fields) = Reader::header(bytes)?;
-        let kind = match kind {
-            KIND_PROCESS_EXEC => WireProcessKind::Exec,
-            KIND_PROCESS_EXIT => WireProcessKind::Exit,
+        let len = match kind {
+            KIND_PROCESS_EXEC => WIRE_EXEC_RECORD_LEN,
+            KIND_PROCESS_EXIT => WIRE_EXIT_RECORD_LEN,
             value => return Err(WireRecordError::Kind(value)),
         };
-        if bytes.len() != WIRE_PROCESS_RECORD_LEN {
+        if bytes.len() != len {
             return Err(fields.short());
         }
         fields.skip::<2>()?; // Reserved.
@@ -298,27 +335,52 @@ impl WireProcessRecord {
         fields.skip::<8>()?; // When the event happened.
         let start_boottime_ns = u64::from_le_bytes(fields.take()?);
         let name: [u8; PROCESS_NAME_LEN] = fields.take()?;
-        let mnt_ns = u64::from_le_bytes(fields.take()?);
-        let dev = u64::from_le_bytes(fields.take()?);
-        let ino = u64::from_le_bytes(fields.take()?);
-        let interp: [u8; PROCESS_INTERP_LEN] = fields.take()?;
         Ok(Self {
-            kind,
+            kind: if kind == KIND_PROCESS_EXEC {
+                WireProcessKind::Exec(WireExec::decode(&mut fields)?)
+            } else {
+                WireProcessKind::Exit
+            },
             pid,
             start_boottime_ns,
             name: crate::c_str_lossy(&name).into_owned(),
+        })
+    }
+}
+
+impl WireExec {
+    /// Parses what an exec record has after its process.
+    fn decode(fields: &mut Reader<'_>) -> Result<Self, WireRecordError> {
+        let mnt_ns = u64::from_le_bytes(fields.take()?);
+        let dev = u64::from_le_bytes(fields.take()?);
+        let ino = u64::from_le_bytes(fields.take()?);
+        let creator_pid = u32::from_le_bytes(fields.take()?);
+        let args_len = u32::from_le_bytes(fields.take()?);
+        let start_boottime_ns = u64::from_le_bytes(fields.take()?);
+        let interp: [u8; EXEC_INTERP_LEN] = fields.take()?;
+        let args: [u8; EXEC_ARGS_LEN] = fields.take()?;
+        Ok(Self {
             executable: (ino != 0).then_some(ExecutableFile { mnt_ns, dev, ino }),
             interp: whole_path(&interp),
+            creator: (creator_pid != 0).then_some(ProcessStart {
+                pid: creator_pid,
+                start_boottime_ns,
+            }),
+            arguments: usize::try_from(args_len)
+                .ok()
+                .and_then(|len| args.get(..len))
+                .filter(|args| !args.is_empty())
+                .map(|args| String::from_utf8_lossy(args).into_owned()),
         })
     }
 }
 
 /// The path in an exec record's `interp` field, when the field holds all of it as UTF-8.
-fn whole_path(field: &[u8; PROCESS_INTERP_LEN]) -> String {
+fn whole_path(field: &[u8; EXEC_INTERP_LEN]) -> String {
     field
         .iter()
         .position(|byte| *byte == 0)
-        .filter(|end| *end < PROCESS_INTERP_LEN - 1)
+        .filter(|end| *end < EXEC_INTERP_LEN - 1)
         .and_then(|end| std::str::from_utf8(&field[..end]).ok())
         .unwrap_or_default()
         .to_owned()
@@ -431,7 +493,7 @@ impl Display for WireRecordError {
         match self {
             Self::Length { actual } => write!(
                 formatter,
-                "record length is {actual}, expected {WIRE_RECORD_LEN} for a flow or {WIRE_PROCESS_RECORD_LEN} for a process"
+                "record length is {actual}, expected {WIRE_RECORD_LEN} for a flow, {WIRE_EXEC_RECORD_LEN} for an exec or {WIRE_EXIT_RECORD_LEN} for an exit"
             ),
             Self::Magic => formatter.write_str("invalid record magic"),
             Self::Version(version) => write!(formatter, "unsupported record version {version}"),
@@ -458,6 +520,8 @@ mod tests {
     const FLAGS_OFFSET: usize = 72;
     /// Offset of the `comm` field of a process record.
     const PROCESS_NAME_OFFSET: usize = 28;
+    /// Offset of the `args` field of an exec record.
+    const EXEC_ARGS_OFFSET: usize = WIRE_EXEC_RECORD_LEN - EXEC_ARGS_LEN;
 
     /// A record of 999 bytes sent by PID 42 from 192.0.2.1:50000 to 198.51.100.2:443 over
     /// TCP, on a socket with `cookie`.
@@ -480,8 +544,8 @@ mod tests {
     }
 
     /// An exit record for PID 4242, `curl`, started 9 seconds after boot.
-    fn process_fixture() -> [u8; WIRE_PROCESS_RECORD_LEN] {
-        let mut bytes = [0_u8; WIRE_PROCESS_RECORD_LEN];
+    fn exit_fixture() -> [u8; WIRE_EXIT_RECORD_LEN] {
+        let mut bytes = [0_u8; WIRE_EXIT_RECORD_LEN];
         bytes[0..4].copy_from_slice(b"NMT1");
         bytes[4] = VERSION;
         bytes[KIND_OFFSET] = KIND_PROCESS_EXIT;
@@ -490,6 +554,25 @@ mod tests {
         bytes[20..28].copy_from_slice(&9_000_000_000_u64.to_le_bytes());
         bytes[PROCESS_NAME_OFFSET..PROCESS_NAME_OFFSET + 4].copy_from_slice(b"curl");
         bytes
+    }
+
+    /// An exec record of the same process, with nothing known of its program.
+    fn exec_fixture() -> [u8; WIRE_EXEC_RECORD_LEN] {
+        let mut bytes = [0_u8; WIRE_EXEC_RECORD_LEN];
+        bytes[..WIRE_EXIT_RECORD_LEN].copy_from_slice(&exit_fixture());
+        bytes[KIND_OFFSET] = KIND_PROCESS_EXEC;
+        bytes
+    }
+
+    /// What the exec record in `bytes` says of the program.
+    fn decode_exec(bytes: &[u8]) -> WireExec {
+        match WireRecord::decode(bytes).expect("exec record") {
+            WireRecord::Process(WireProcessRecord {
+                kind: WireProcessKind::Exec(exec),
+                ..
+            }) => exec,
+            other => panic!("an exec kind decodes as an exec, not {other:?}"),
+        }
     }
 
     proptest! {
@@ -507,7 +590,15 @@ mod tests {
             keep in 0_usize..=WIRE_RECORD_LEN,
         ) {
             let _ = WireFlowRecord::decode(&mutate(flow_fixture(7).to_vec(), &edits, keep));
-            let _ = WireRecord::decode(&mutate(process_fixture().to_vec(), &edits, keep));
+            let _ = WireRecord::decode(&mutate(exit_fixture().to_vec(), &edits, keep));
+        }
+
+        #[test]
+        fn mutated_exec_records_never_panic(
+            edits in proptest::collection::vec((any::<usize>(), any::<u8>()), 0..8),
+        ) {
+            let len = WIRE_EXEC_RECORD_LEN;
+            let _ = WireRecord::decode(&mutate(exec_fixture().to_vec(), &edits, len));
         }
 
         #[test]
@@ -531,51 +622,66 @@ mod tests {
 
     #[test]
     fn a_process_record_carries_who_exited_and_when_it_started() {
-        let record = WireRecord::decode(&process_fixture()).expect("process record");
-        assert_eq!(
-            record,
+        let record = |kind| {
             WireRecord::Process(WireProcessRecord {
-                kind: WireProcessKind::Exit,
+                kind,
                 pid: 4242,
                 start_boottime_ns: 9_000_000_000,
                 name: "curl".to_owned(),
-                executable: None,
-                interp: String::new(),
             })
+        };
+        assert_eq!(
+            WireRecord::decode(&exit_fixture()),
+            Ok(record(WireProcessKind::Exit))
         );
-        let mut exec = process_fixture();
-        exec[KIND_OFFSET] = KIND_PROCESS_EXEC;
-        assert!(matches!(
-            WireRecord::decode(&exec),
-            Ok(WireRecord::Process(WireProcessRecord {
-                kind: WireProcessKind::Exec,
-                ..
-            }))
-        ));
+        assert_eq!(
+            WireRecord::decode(&exec_fixture()),
+            Ok(record(WireProcessKind::Exec(WireExec::default())))
+        );
     }
 
-    /// Version 4's exec record: the program's file, and the path exec was given.
     #[test]
-    fn an_exec_record_names_the_programs_file_and_path() {
-        let mut bytes = process_fixture();
-        bytes[KIND_OFFSET] = KIND_PROCESS_EXEC;
+    fn an_exec_record_names_the_program_and_what_led_to_it() {
+        let mut bytes = exec_fixture();
         bytes[44..52].copy_from_slice(&4_026_531_841_u64.to_le_bytes());
         bytes[52..60].copy_from_slice(&((8_u64 << 20) | 1).to_le_bytes());
         bytes[60..68].copy_from_slice(&1_234_567_u64.to_le_bytes());
-        bytes[68..83].copy_from_slice(b"/usr/bin/curl\0x");
-        let WireRecord::Process(record) = WireRecord::decode(&bytes).expect("exec record") else {
-            panic!("an exec kind decodes as a process record");
-        };
-        assert_eq!(record.kind, WireProcessKind::Exec);
+        bytes[68..72].copy_from_slice(&4200_u32.to_le_bytes());
+        bytes[72..76].copy_from_slice(&8_u32.to_le_bytes());
+        bytes[76..84].copy_from_slice(&5_000_000_000_u64.to_le_bytes());
+        bytes[84..99].copy_from_slice(b"/usr/bin/curl\0x");
+        bytes[EXEC_ARGS_OFFSET..EXEC_ARGS_OFFSET + 10].copy_from_slice(b"curl\0-s\0xx");
         assert_eq!(
-            record.executable,
-            Some(ExecutableFile {
-                mnt_ns: 4_026_531_841,
-                dev: (8 << 20) | 1,
-                ino: 1_234_567,
-            })
+            decode_exec(&bytes),
+            WireExec {
+                executable: Some(ExecutableFile {
+                    mnt_ns: 4_026_531_841,
+                    dev: (8 << 20) | 1,
+                    ino: 1_234_567,
+                }),
+                interp: "/usr/bin/curl".to_owned(),
+                creator: Some(ProcessStart {
+                    pid: 4200,
+                    start_boottime_ns: 5_000_000_000,
+                }),
+                arguments: Some("curl\0-s\0".to_owned()),
+            }
         );
-        assert_eq!(record.interp, "/usr/bin/curl");
+    }
+
+    /// Arguments may fill their field, and a length no field has says nothing of them.
+    #[test]
+    fn exec_arguments_are_read_up_to_their_length() {
+        let arguments = |len: u32| {
+            let mut bytes = exec_fixture();
+            bytes[72..76].copy_from_slice(&len.to_le_bytes());
+            bytes[EXEC_ARGS_OFFSET..].fill(b'a');
+            decode_exec(&bytes).arguments.map(|args| args.len())
+        };
+        assert_eq!(arguments(0), None);
+        assert_eq!(arguments(1_024), Some(1_024));
+        assert_eq!(arguments(1_025), None);
+        assert_eq!(arguments(u32::MAX), None);
     }
 
     /// The kernel cuts the path exec was given to 255 bytes, so one that long may be part
@@ -584,15 +690,9 @@ mod tests {
     #[test]
     fn an_exec_path_that_may_be_cut_or_is_not_utf8_is_left_empty() {
         let interp = |path: &[u8]| {
-            let mut bytes = process_fixture();
-            bytes[KIND_OFFSET] = KIND_PROCESS_EXEC;
-            bytes[68..].fill(0);
-            bytes[68..68 + path.len()].copy_from_slice(path);
-            let WireRecord::Process(record) = WireRecord::decode(&bytes).expect("exec record")
-            else {
-                panic!("an exec kind decodes as a process record");
-            };
-            record.interp
+            let mut bytes = exec_fixture();
+            bytes[84..84 + path.len()].copy_from_slice(path);
+            decode_exec(&bytes).interp
         };
         assert_eq!(interp(&[b'a'; 254]).len(), 254);
         assert_eq!(interp(&[b'a'; 255]), "");
@@ -602,7 +702,7 @@ mod tests {
 
     #[test]
     fn a_process_name_filling_its_field_needs_no_terminator() {
-        let mut bytes = process_fixture();
+        let mut bytes = exit_fixture();
         bytes[PROCESS_NAME_OFFSET..PROCESS_NAME_OFFSET + 16].copy_from_slice(b"0123456789abcdef");
         let WireRecord::Process(record) = WireRecord::decode(&bytes).expect("process record")
         else {
@@ -614,10 +714,16 @@ mod tests {
     #[test]
     fn a_process_record_of_the_wrong_length_or_version_is_rejected() {
         assert_eq!(
-            WireRecord::decode(&process_fixture()[..WIRE_PROCESS_RECORD_LEN - 1]),
-            Err(WireRecordError::Length { actual: 323 })
+            WireRecord::decode(&exit_fixture()[..WIRE_EXIT_RECORD_LEN - 1]),
+            Err(WireRecordError::Length { actual: 43 })
         );
-        let mut older = process_fixture();
+        let mut short_exec = exit_fixture();
+        short_exec[KIND_OFFSET] = KIND_PROCESS_EXEC;
+        assert_eq!(
+            WireRecord::decode(&short_exec),
+            Err(WireRecordError::Length { actual: 44 })
+        );
+        let mut older = exit_fixture();
         older[4] = 2;
         assert_eq!(WireRecord::decode(&older), Err(WireRecordError::Version(2)));
         // The flow decoder does not know the kind and says so.
@@ -710,11 +816,12 @@ mod tests {
         );
     }
 
-    /// What an object built before version 5 writes: before version 3, the same fields in
-    /// a shorter flow record; at versions 3 and 4, a flow record of today's length.
+    /// What an object built before version 6 writes: before version 3, the same fields in
+    /// a shorter flow record; from version 3 on, a flow record of today's length.
     #[test]
     fn records_of_an_older_version_are_rejected_at_their_own_length() {
-        for (version, length) in [(1, 64), (2, 72), (3, WIRE_RECORD_LEN), (4, WIRE_RECORD_LEN)] {
+        let today = WIRE_RECORD_LEN;
+        for (version, length) in [(1, 64), (2, 72), (3, today), (4, today), (5, today)] {
             let mut bytes = flow_fixture(7);
             bytes[4] = version;
             assert_eq!(
@@ -797,10 +904,10 @@ mod tests {
     #[test]
     fn unknown_versions_are_rejected() {
         let mut bytes = flow_fixture(7);
-        bytes[4] = 6;
+        bytes[4] = VERSION + 1;
         assert_eq!(
             WireFlowRecord::decode(&bytes),
-            Err(WireRecordError::Version(6))
+            Err(WireRecordError::Version(VERSION + 1))
         );
     }
 
