@@ -355,6 +355,9 @@ message SettingsResponse {
   bool notify_signer_change = 88;
   // Whether a program that is certainly signed by someone else is blocked without asking.
   bool block_signer_change = 89;
+  // Read-only: whether this operating system has signatures on executables to check. The
+  // client offers the settings on changed signers only where this is true.
+  bool signatures_supported = 90;
 }
 
 message Empty {}

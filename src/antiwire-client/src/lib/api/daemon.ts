@@ -302,6 +302,8 @@ export interface SettingsDto {
   windivertEnabled: boolean;
   /** Read-only: the daemon can use WinDivert, which only its Windows x64 build can. */
   windivertSupported: boolean;
+  /** Read-only: programs carry signatures here, which they do not on Linux. */
+  signaturesSupported: boolean;
   /** Offered on Windows only: block DNS that apps send past the resolver. WinDivert redirects it instead. */
   dnsBypassBlockingEnabled: boolean;
   geoIpEnabled: boolean;

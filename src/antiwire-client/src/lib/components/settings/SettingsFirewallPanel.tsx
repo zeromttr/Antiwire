@@ -24,8 +24,6 @@ const offersPrivateRelayCompatibility = windowPlatform() === 'macos';
  * Linux and macOS redirect it.
  */
 const offersDnsBypassBlocking = windowPlatform() === 'windows';
-/** Programs on Linux carry no signature. */
-const checksSigners = windowPlatform() !== 'linux';
 
 /** Everything that decides what the firewall blocks, apart from the user's own rules. */
 export function SettingsFirewallPanel({ set, settings }: Props) {
@@ -46,7 +44,7 @@ export function SettingsFirewallPanel({ set, settings }: Props) {
         />
       </SettingsGroup>
 
-      {checksSigners && applicationRulesSupported && (
+      {settings.signaturesSupported && applicationRulesSupported && (
         <SettingsGroup
           title={m.signer_review_title()}
           description={m.settings_group_signers_desc()}

@@ -78,6 +78,7 @@ function dto(overrides: Partial<SettingsDto> = {}): SettingsDto {
     windivertEnabled: false,
     dnsBypassBlockingEnabled: false,
     windivertSupported: false,
+    signaturesSupported: false,
     geoIpEnabled: false,
     logDaemonConnections: false,
     powerUserSettingsEnabled: false,

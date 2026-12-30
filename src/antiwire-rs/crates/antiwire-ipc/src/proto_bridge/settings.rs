@@ -115,6 +115,7 @@ pub(crate) fn settings_to_proto(
         windivert_supported: antiwire_dns::windivert_supported(),
         notify_signer_change: settings.notify_signer_change,
         block_signer_change: settings.block_signer_change,
+        signatures_supported: antiwire_services::SIGNATURES_SUPPORTED,
         ..SettingsResponse::default()
     };
     copy_shared_settings!(settings => response, counts through i32_to_u32);
