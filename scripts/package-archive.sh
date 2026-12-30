@@ -95,7 +95,7 @@ case "$OS" in
     mkdir -p "$DIR/ebpf" "$DIR/scripts"
     cp "$DAEMON" "$DIR/antiwire-daemon"
     cp -R "$CLIENT" "$DIR/antiwire-app"
-    cp "$EBPF/netmetrics.bpf.o" "$EBPF/dns_filter.bpf.o" "$DIR/ebpf/"
+    cp "$EBPF/netmetrics.bpf.o" "$EBPF/dns_filter.bpf.o" "$EBPF/program_block.bpf.o" "$DIR/ebpf/"
     cp "$ICON" "$DIR/antiwire.png"
     cp packaging/linux/antiwire-daemon.service packaging/linux/antiwire.desktop "$DIR/"
     # The package hooks, so a tarball install sets up the group and service the same way.

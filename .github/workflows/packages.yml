@@ -452,6 +452,7 @@ jobs:
           cp src/antiwire-client/resources/icons/128x128.png staging/antiwire.png
           cp src/antiwire-rs/packages/netmet-rs/crates/netmetrics-linux/ebpf/netmetrics.bpf.o staging/netmetrics.bpf.o
           cp src/antiwire-rs/packages/netmet-rs/crates/netmetrics-linux/ebpf/dns_filter.bpf.o staging/dns_filter.bpf.o
+          cp src/antiwire-rs/packages/netmet-rs/crates/netmetrics-linux/ebpf/program_block.bpf.o staging/program_block.bpf.o
 
       # Go only builds nfpm, and nfpm's go.mod sets the oldest Go that can: 1.27.4 for v2.49.0.
       # Move the two together.
