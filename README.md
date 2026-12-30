@@ -127,9 +127,10 @@ Windows shows `explorer.exe` above it. Rules, totals and charts go by the progra
 started it.
 
 - A process that had ended before Antiwire could see it is missing from the chain, with those
-  before it. Windows reports how every process was started, so this is rare there. Linux and macOS
-  are asked about a process while it runs, and hand the children of one that ended to another,
-  such as `systemd` or `launchd`.
+  before it. Windows and Linux report how every program was started, so this is rare there. macOS
+  is asked about a process while it runs, and hands the children of one that ended to `launchd`.
+  So is Linux about programs older than Antiwire's start, or where eBPF is not available, and it
+  hands them to `systemd` or another.
 - On Windows, a program can start another under a parent of its choice. Take the chain for a label
   and no proof.
 - At most eight processes are listed.
@@ -154,8 +155,9 @@ from a single file.
 - Rules apply to the runtime, not to the script. Blocking Bun blocks everything run with it.
 - Antiwire keeps the name and path of a script and of the programs in a chain. It does not keep
   the rest of a command line, nor code given on one: that is shown as inline code.
-- On Linux and macOS the command line is read from the running process, so a script that ends
-  right after it connects can be missed. There the connection shows the runtime alone.
+- On macOS, and on Linux without eBPF, the command line is read from the running process, so a
+  script that ends right after it connects can be missed. There the connection shows the runtime
+  alone.
 - Some scripts run inside a program whose command line does not name them. An extension of Visual
   Studio Code is shown as that program, a Jupyter notebook as `ipykernel_launcher`, and a page
   served by PHP-FPM as PHP-FPM.

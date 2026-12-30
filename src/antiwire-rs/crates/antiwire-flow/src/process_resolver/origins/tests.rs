@@ -94,6 +94,23 @@ fn a_script_is_named_with_the_processes_that_led_to_it() {
     assert!(Arc::ptr_eq(&origin, &again), "it is remembered");
 }
 
+/// Where a process is started with arguments and no line of them, each is reported apart.
+#[test]
+fn arguments_reported_apart_are_not_split_again() {
+    let reported = Reported::new();
+    let script = script_path("two words.mjs");
+    let owner = reported.start(
+        1,
+        &app_path("bun"),
+        &format!("bun\0run\0{script}\0--key\0\0"),
+    );
+    let named = reported.script_of(&owner).expect("a script");
+    assert_eq!(
+        (named.name, named.path),
+        ("two words.mjs".to_owned(), script)
+    );
+}
+
 /// What started a program is told beside it, and never in its place.
 #[test]
 fn a_program_that_runs_no_script_keeps_its_name_and_has_its_parents() {
