@@ -25,8 +25,22 @@ digest-io = { workspace = true }
 sha2 = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-antiwire-system-program = { workspace = true }
 libc = { workspace = true }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "CFDictionary",
+  "CFNumber",
+  "CFString",
+  "CFURL",
+] }
+objc2-security = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "CSCommon",
+  "SecCode",
+  "SecRequirement",
+  "SecStaticCode",
+  "cssmerr",
+] }
 rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]

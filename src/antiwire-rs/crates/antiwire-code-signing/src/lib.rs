@@ -20,10 +20,10 @@ mod verifier;
 mod authenticode;
 #[cfg(windows)]
 mod catalog;
-#[cfg(target_os = "macos")]
-mod codesign;
 #[cfg(windows)]
 mod package;
+#[cfg(target_os = "macos")]
+mod static_code;
 
 pub use finding::{Finding, UnknownReason, Verification};
 pub use signer::{Comparison, Signer, Signers};

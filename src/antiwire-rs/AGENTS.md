@@ -107,7 +107,7 @@ own. [Operating system calls](#operating-system-calls) covers what the call itse
 - Reuse the wrapper that exists before writing a native call again. Most native code is in
   `antiwire-daemon/src/daemon/windows/` (service, privileges, sessions), `antiwire-platform`
   (`process_wait/`), `antiwire-code-signing` (`authenticode.rs`, `catalog.rs`,
-  `local_file/windows.rs`), `antiwire-secrets` (`acl.rs`, `group.rs`, `windows.rs`),
+  `static_code.rs`, `local_file/windows.rs`), `antiwire-secrets` (`acl.rs`, `group.rs`, `windows.rs`),
   `antiwire-dns-redirect` (`os/windows/native.rs`, `os/linux.rs`),
   `antiwire-flow/src/process_resolver/`, `antiwire-dns/src/udp_socket.rs` and
   `antiwire-capture/src/native.rs`. Firewall calls belong in `firew`, and flow telemetry in
