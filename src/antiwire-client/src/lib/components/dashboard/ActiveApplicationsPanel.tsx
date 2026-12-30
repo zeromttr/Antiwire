@@ -14,16 +14,18 @@ import {
 import { AnimatedText } from '#lib/components/ui/AnimatedText.tsx';
 import { AppAvatar } from '#lib/components/ui/AppAvatar.tsx';
 import { BarSpark } from '#lib/components/ui/BarSpark.tsx';
+import { ConnectionOrigin } from '#lib/components/ui/ConnectionOrigin.tsx';
 import { ScrollFade } from '#lib/components/ui/ScrollFade.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import {
   ACTIVE_APP_HISTORY_POINTS,
   ACTIVE_APPS_MIN_ROWS,
-  activeAppKey,
+  activeRowKey,
+  activeRows,
   destinationSummary,
   isNewlyActive,
-  rankActiveApps,
-  type ActiveApp,
+  rankActiveRows,
+  type ActiveRow,
 } from '#lib/models/active-apps.ts';
 import { EASING, MOTION, playMotion } from '#lib/motion.ts';
 import { useSelector } from '#lib/state/reactive.ts';
@@ -47,19 +49,19 @@ function nowMs(): number {
 const NO_HISTORY: readonly number[] = [];
 
 interface RowProps {
-  app: ActiveApp;
+  row: ActiveRow;
   fresh: boolean;
   /** Recent throughput, oldest first; the panel hides it when narrow. */
   history: readonly number[];
   onOpen: (applicationName: string) => void;
 }
 
-const ActiveAppRow = memo(function ActiveAppRow({ app, fresh, history, onOpen }: RowProps) {
-  const destination = destinationSummary(app);
+const ActiveAppRow = memo(function ActiveAppRow({ row, fresh, history, onOpen }: RowProps) {
+  const destination = destinationSummary(row);
   return (
-    <button type="button" className={clsx(shared.row, styles.row)} onClick={() => onOpen(app.name)}>
+    <button type="button" className={clsx(shared.row, styles.row)} onClick={() => onOpen(row.name)}>
       <span className={styles.avatar}>
-        <AppAvatar name={app.name} path={app.path} size={24} />
+        <AppAvatar name={row.name} path={row.path} size={24} />
         {fresh && (
           <span
             className={clsx(styles.newDot, 'new-dot')}
@@ -69,7 +71,9 @@ const ActiveAppRow = memo(function ActiveAppRow({ app, fresh, history, onOpen }:
         )}
       </span>
       <span className={styles.identity}>
-        <span className={styles.name}>{displayText(app.name)}</span>
+        <span className={styles.name}>
+          <ConnectionOrigin application={row.name} script={row.script} />
+        </span>
         {destination.primary && (
           <span className={styles.destination}>
             <span className={styles.host}>{displayText(destination.primary)}</span>
@@ -88,19 +92,19 @@ const ActiveAppRow = memo(function ActiveAppRow({ app, fresh, history, onOpen }:
       </span>
       <span
         className={styles.conns}
-        aria-label={m.dashboard_active_connections_aria({ count: app.connections })}
+        aria-label={m.dashboard_active_connections_aria({ count: row.connections })}
       >
         <Cable size={12} strokeWidth={2} aria-hidden="true" />
-        {app.connections}
+        {row.connections}
       </span>
       <span className={styles.rates}>
         <span className={clsx(styles.rate, styles.down)}>
           <ArrowDown size={11} strokeWidth={2.2} aria-hidden="true" />
-          <AnimatedText text={formatThroughput(app.downloadRate).label} />
+          <AnimatedText text={formatThroughput(row.downloadRate).label} />
         </span>
         <span className={clsx(styles.rate, styles.up)}>
           <ArrowUp size={11} strokeWidth={2.2} aria-hidden="true" />
-          <AnimatedText text={formatThroughput(app.uploadRate).label} />
+          <AnimatedText text={formatThroughput(row.uploadRate).label} />
         </span>
       </span>
     </button>
@@ -175,17 +179,17 @@ export const ActiveApplicationsPanel = memo(function ActiveApplicationsPanel({
    * a click or a scroll. The live ranking resumes on leave.
    */
   const [heldOrder, setHeldOrder] = useState<string[] | null>(null);
-  const ranked = useMemo(() => (page ? rankActiveApps(page.applications) : []), [page]);
+  const ranked = useMemo(() => (page ? rankActiveRows(activeRows(page.applications)) : []), [page]);
   const rows = useMemo(() => {
     if (!heldOrder) return ranked;
     const position = new Map(heldOrder.map((key, index) => [key, index]));
     return [...ranked].sort(
       (a, b) =>
-        (position.get(activeAppKey(a)) ?? Number.MAX_SAFE_INTEGER) -
-        (position.get(activeAppKey(b)) ?? Number.MAX_SAFE_INTEGER),
+        (position.get(activeRowKey(a)) ?? Number.MAX_SAFE_INTEGER) -
+        (position.get(activeRowKey(b)) ?? Number.MAX_SAFE_INTEGER),
     );
   }, [ranked, heldOrder]);
-  const keys = useMemo(() => rows.map(activeAppKey), [rows]);
+  const keys = useMemo(() => rows.map(activeRowKey), [rows]);
   const register = useListMotion(keys);
 
   const holdOrder = () => {
@@ -269,13 +273,13 @@ export const ActiveApplicationsPanel = memo(function ActiveApplicationsPanel({
             onFocus={holdOrder}
             onBlur={releaseOnFocusOut}
           >
-            {rows.map((app) => {
-              const key = activeAppKey(app);
+            {rows.map((row) => {
+              const key = activeRowKey(row);
               return (
                 <li key={key} ref={(element) => register(key, element)}>
                   <ActiveAppRow
-                    app={app}
-                    fresh={isNewlyActive(app, now)}
+                    row={row}
+                    fresh={isNewlyActive(row, now)}
                     history={history.get(key) ?? NO_HISTORY}
                     onOpen={onOpen}
                   />

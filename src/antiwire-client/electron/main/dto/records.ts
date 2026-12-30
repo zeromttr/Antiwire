@@ -11,6 +11,7 @@ import type {
   TrafficEvent,
 } from '../daemon/messages';
 import { pick } from './pick';
+import { scriptRunToDto, type ScriptRunDto } from './scripts';
 
 export interface ConnectionLogDto {
   id: number;
@@ -35,9 +36,11 @@ export interface ConnectionLogDto {
   lastSeen: number;
   countryCode: string;
   blocklistNames: string[];
+  /** What the application was running, when it is a runtime and that is known. */
+  scriptRun: ScriptRunDto | null;
 }
 
-/** Field order matches the Rust DTO, so the JSON export is byte-for-byte the same. */
+/** The JSON export has the fields in this order. */
 export function logToDto(l: TrafficEvent): ConnectionLogDto {
   return {
     id: l.id,
@@ -61,6 +64,7 @@ export function logToDto(l: TrafficEvent): ConnectionLogDto {
     lastSeen: l.lastSeen,
     countryCode: l.countryCode,
     blocklistNames: l.blocklistNames,
+    scriptRun: scriptRunToDto(l.scriptRun),
   };
 }
 
@@ -159,11 +163,15 @@ const CSV_HEADER = [
   'timestamp',
   'country',
   'domain_inferred',
+  'script',
+  'script_kind',
+  'script_path',
 ];
 
 export function logsToCsv(logs: readonly ConnectionLogDto[]): string {
   const rows = [CSV_HEADER];
   for (const log of logs) {
+    const script = log.scriptRun?.script;
     rows.push([
       neutralizeFormula(log.applicationName),
       neutralizeFormula(log.domain),
@@ -177,6 +185,9 @@ export function logsToCsv(logs: readonly ConnectionLogDto[]): string {
       String(log.timestamp),
       neutralizeFormula(log.countryCode),
       String(log.domainInferred),
+      neutralizeFormula(script?.name ?? ''),
+      script?.kind ?? '',
+      neutralizeFormula(script?.path ?? ''),
     ]);
   }
   return rows.map((row) => row.map(csvField).join(',') + '\n').join('');
@@ -184,7 +195,7 @@ export function logsToCsv(logs: readonly ConnectionLogDto[]): string {
 
 /** `serde_json::to_vec_pretty`: two-space indentation. */
 export function logsToJson(logs: readonly ConnectionLogDto[]): string {
-  // The export keeps the fields it has always had; the other two are for the details panel.
+  // These two are for the details panel only.
   const rows = logs.map(
     ({ sourcePort: _sourcePort, applicationId: _applicationId, ...exported }) => exported,
   );

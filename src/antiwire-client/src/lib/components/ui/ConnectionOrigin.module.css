@@ -1,0 +1,7 @@
+/* The application that a script ran through, after the script's name. */
+.via {
+  margin-left: 6px;
+  color: var(--t3);
+  font-size: 11.5px;
+  font-weight: 400;
+}

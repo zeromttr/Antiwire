@@ -217,9 +217,12 @@ export class RecordsWorkspace extends TrackedReactive {
     return formatCompactCount(this.visibleEnd);
   }
 
-  /** One application selected: its name would repeat on every row. */
+  /**
+   * With one application selected its name would repeat on every row, unless the rows tell
+   * its scripts apart.
+   */
   get showApplicationColumn() {
-    return this.selectedApp === 'ALL';
+    return this.selectedApp === 'ALL' || this.logs.some((log) => log.scriptRun);
   }
 
   get colDefs() {

@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'bun:test';
 import {
-  activeAppKey,
+  activeRowKey,
+  activeRows,
   appendRateHistory,
   destinationSummary,
   isNewlyActive,
   normalizeActiveApps,
   sameActiveApps,
-  rankActiveApps,
+  rankActiveRows,
 } from './active-apps';
+
+const ran = (name: string) => ({
+  script: { name, path: `/work/${name}`, runtime: 'bun', kind: 'file' },
+});
 
 describe('active applications', () => {
   it('normalizes the daemon page defensively', () => {
@@ -37,6 +42,7 @@ describe('active applications', () => {
       destinations: ['git.example.org'],
       destinationCount: 1,
       newestOpenedAt: 1_700_000_000,
+      scripts: [],
     });
     expect(page.applications[1]).toMatchObject({ name: '', connections: 0, destinations: [] });
     expect(normalizeActiveApps(undefined)).toEqual({ applications: [], available: false });
@@ -60,13 +66,13 @@ describe('active applications', () => {
         { appName: 'Alpha', downloadRate: 10, connectionCount: 1 },
       ],
     });
-    expect(rankActiveApps(applications).map((app) => app.name)).toEqual([
+    expect(rankActiveRows(applications).map((app) => app.name)).toEqual([
       'Busy',
       'Alpha',
       'Beta',
       'Idle',
     ]);
-    expect(rankActiveApps(applications, 2)).toHaveLength(2);
+    expect(rankActiveRows(applications, 2)).toHaveLength(2);
   });
 
   it('flags applications that opened a connection in the last minute', () => {
@@ -79,11 +85,53 @@ describe('active applications', () => {
   });
 
   it('keys an application by its path, or its name without one', () => {
-    expect(activeAppKey({ path: '/usr/bin/a', name: 'A' })).toBe('/usr/bin/a');
-    expect(activeAppKey({ path: '', name: 'A' })).toBe('A');
+    const [known, unknown] = normalizeActiveApps({
+      applications: [{ appPath: '/usr/bin/a', appName: 'A' }, { appName: 'A' }],
+    }).applications;
+    expect(activeRowKey(known)).toBe('/usr/bin/a');
+    expect(activeRowKey(unknown)).toBe('A');
   });
 
-  it('keeps a bounded rate history per application and drops departed ones', () => {
+  it('has a row for each script of a runtime, and one for the rest of it', () => {
+    const { applications } = normalizeActiveApps({
+      applications: [
+        { appName: 'Code', connectionCount: 1 },
+        {
+          appName: 'Bun',
+          appPath: '/bin/bun',
+          connectionCount: 6,
+          scripts: [
+            { ...ran('a.mjs'), connectionCount: 3, topDestinations: ['a.example'] },
+            { ...ran('b.mjs'), connectionCount: 2 },
+            { script: null, connectionCount: 1 },
+          ],
+        },
+      ],
+    });
+    expect(applications.map((app) => app.connections)).toEqual([1, 6]);
+    const rows = activeRows(applications);
+    expect(rows.map((row) => [row.name, row.script?.name, row.connections])).toEqual([
+      ['Code', undefined, 1],
+      ['Bun', 'a.mjs', 3],
+      ['Bun', 'b.mjs', 2],
+      ['Bun', undefined, 1],
+    ]);
+    expect(rows[1]).toMatchObject({ path: '/bin/bun', destinations: ['a.example'] });
+    expect(new Set(rows.map(activeRowKey)).size).toBe(4);
+  });
+
+  it('tells polls apart by their scripts', () => {
+    const page = (...scripts: object[]) =>
+      normalizeActiveApps({ available: true, applications: [{ appName: 'Bun', scripts }] });
+    const same = (a: ReturnType<typeof page>, b: ReturnType<typeof page>) =>
+      sameActiveApps(a, b, 0, 0);
+    expect(same(page(ran('a.mjs')), page(ran('a.mjs')))).toBe(true);
+    expect(same(page(ran('a.mjs')), page(ran('b.mjs')))).toBe(false);
+    expect(same(page(ran('a.mjs')), page({ ...ran('a.mjs'), connectionCount: 1 }))).toBe(false);
+    expect(same(page(ran('a.mjs')), page())).toBe(false);
+  });
+
+  it('keeps a bounded rate history per row and drops departed ones', () => {
     const page = (rates: Record<string, number>) =>
       normalizeActiveApps({
         applications: Object.entries(rates).map(([appName, downloadRate]) => ({

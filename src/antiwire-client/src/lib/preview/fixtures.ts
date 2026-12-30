@@ -9,6 +9,7 @@ import type {
 } from '../types';
 import type { CapturedPacketDto, SettingsDto, api } from '../api/daemon';
 import type { ApplicationHistory } from '../models/application-history';
+import type { ScriptRun } from '../models/scripts';
 import type { SignerChange } from '../models/signer-changes';
 
 type NetworkState = Awaited<ReturnType<typeof api.getNetworkMappingState>>;
@@ -25,6 +26,35 @@ export function createFixtures(now: number) {
     'weather.example.org',
   ];
   const countries = ['US', 'DE', 'GB', 'NL', 'JP', 'AU'];
+  /** Code runs a script of its own in every other row, and code without a name in one of them. */
+  const scriptRun = (i: number): ScriptRun => ({
+    script: {
+      name: i === 3 ? '' : 'test.mjs',
+      path: i === 3 ? '' : 'C:\\Preview\\work\\test.mjs',
+      runtime: 'node',
+      kind: i === 3 ? 'inline' : 'file',
+    },
+    scriptSignatureStatus: 'unknown',
+    scriptSigner: '',
+    programSignatureStatus: 'verified',
+    programSigner: 'Code Example Ltd',
+    parents: [
+      {
+        name: 'pwsh.exe',
+        path: 'C:\\Preview\\PowerShell\\pwsh.exe',
+        script: 'build.ps1',
+        signatureStatus: 'verified',
+        signer: 'Shell Example Corporation',
+      },
+      {
+        name: 'terminal.exe',
+        path: 'C:\\Preview\\Terminal\\terminal.exe',
+        script: '',
+        signatureStatus: 'unsigned',
+        signer: '',
+      },
+    ],
+  });
   const logs: ConnectionLog[] = Array.from({ length: 96 }, (_, i) => {
     const app = i % apps.length;
     const blocked = i % 7 === 0;
@@ -49,6 +79,7 @@ export function createFixtures(now: number) {
       closedAt: i % 4 === 0 ? second - i * 12 : 0,
       countryCode: countries[app],
       blocklistNames: blocked ? ['Preview privacy list'] : [],
+      scriptRun: apps[app] === 'Code' && i % 4 === 3 ? scriptRun(i) : undefined,
     };
   });
   const day = 86_400;

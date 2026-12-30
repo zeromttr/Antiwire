@@ -13,7 +13,14 @@ test('one poll serves every view, and a view that comes back starts a new histor
       ({
         available: true,
         applications: [
-          { name: 'Chrome', path: 'chrome', connections: 1, downloadRate: ++rate, uploadRate: 0 },
+          {
+            name: 'Chrome',
+            path: 'chrome',
+            connections: 1,
+            downloadRate: ++rate,
+            uploadRate: 0,
+            scripts: [],
+          },
         ],
       }) as never,
   );
