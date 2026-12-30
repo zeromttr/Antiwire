@@ -54,7 +54,7 @@ not redirected.
 
 Windows can redirect such queries only with a kernel driver, which is what WinDivert is. Without
 it, Antiwire can block them with the Windows Filtering Platform, which needs no driver. The
-block is off until you turn it on, in Settings under "DNS & privacy", because it can cut a
+block is off until you turn it on, in Settings under "Firewall", because it can cut a
 program off: one that sends DNS straight to a resolver of its own choosing (port 53, or port 853
 for DNS over TLS) gets no answer that way, and resolves only if it falls back to the system's DNS
 settings. The system resolver itself and Antiwire are let through, and Windows removes the block
@@ -96,7 +96,7 @@ downloads or loads it, and its settings do not offer it.
 iCloud Private Relay does not work on a Mac that runs Antiwire. macOS turns Private Relay off
 for as long as an app applies its own packet filter rules
 ([Apple Support](https://support.apple.com/en-us/102022)), and Antiwire's firewall and DNS
-redirection are PF rules. A compatibility mode is being tested: Settings → DNS → Private Relay
+redirection are PF rules. A compatibility mode is being tested: Settings → Firewall → Private Relay
 compatibility, on macOS only. It is experimental and largely untested. With it on, Antiwire
 loads no PF rules at all, so rules on addresses and countries, DNS-over-HTTPS blocking and DNS
 redirection are off. Rules on domains and blocklists still apply to lookups made through the
@@ -114,7 +114,7 @@ you and lists the program under Alerts. There you trust the new signer, acknowle
 keep expecting the earlier signer, or block it. Programs on Linux carry no signature to check.
 
 Blocking such programs without asking first is off until you turn it on, in Settings under
-"Activity & storage", and exists on Windows only:
+"Firewall", and exists on Windows only:
 
 - The block covers every connection of the program at that path, in both directions, even if you
   allowed the application. It stays until you lift it, even if the original program comes back.

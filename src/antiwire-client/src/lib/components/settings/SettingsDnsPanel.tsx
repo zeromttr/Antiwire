@@ -14,22 +14,12 @@ import { Toggle } from '#lib/components/ui/Toggle.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import { dnsProtocolOptions } from '#lib/models/dns-providers.ts';
 import { newDomainMaxAgeOptions, normalizeNewDomainMaxAge } from '#lib/models/new-domain-age.ts';
-import { windowPlatform } from '#lib/utils/window-platform.ts';
 import type { SettingsWorkspace } from './settings-workspace.ts';
 
 interface Props {
   set: SettingsWorkspace;
   settings: SettingsDto;
 }
-
-/** iCloud Private Relay exists on macOS only, and so does the setting that makes room for it. */
-const offersPrivateRelayCompatibility = windowPlatform() === 'macos';
-/**
- * Only Windows has to choose: without a driver it can block DNS that apps send past the
- * resolver, but not redirect it, and a block can leave such an app without the internet.
- * Linux and macOS redirect it.
- */
-const offersDnsBypassBlocking = windowPlatform() === 'windows';
 
 export function SettingsDnsPanel({ set, settings }: Props) {
   return (
@@ -93,30 +83,7 @@ export function SettingsDnsPanel({ set, settings }: Props) {
             )}
           </>
         )}
-        <ToggleRow
-          label={m.settings_doh_blocking_label()}
-          description={m.settings_doh_blocking_desc()}
-          checked={settings.dohBlockingEnabled && !settings.privateRelayCompatibility}
-          disabled={settings.privateRelayCompatibility}
-          onCheckedChange={(v) => set.patch('dohBlockingEnabled', v)}
-        />
       </SettingsGroup>
-
-      {offersPrivateRelayCompatibility && (
-        <SettingsGroup
-          title={m.settings_group_private_relay_title()}
-          description={m.settings_group_private_relay_desc()}
-        >
-          <ToggleRow
-            label={m.settings_private_relay_label()}
-            tag={m.settings_experimental_tag()}
-            description={m.settings_private_relay_desc()}
-            warning={m.settings_private_relay_warning()}
-            checked={settings.privateRelayCompatibility}
-            onCheckedChange={(v) => set.patch('privateRelayCompatibility', v)}
-          />
-        </SettingsGroup>
-      )}
 
       {/* The daemon says whether it can use the driver: only its Windows x64 build can. */}
       {settings.windivertSupported && (
@@ -130,27 +97,6 @@ export function SettingsDnsPanel({ set, settings }: Props) {
             warning={m.settings_windivert_warning()}
             checked={settings.windivertEnabled}
             onCheckedChange={(v) => set.patch('windivertEnabled', v)}
-          />
-        </SettingsGroup>
-      )}
-
-      {offersDnsBypassBlocking && (
-        <SettingsGroup
-          title={m.settings_group_dns_bypass_title()}
-          description={m.settings_group_dns_bypass_desc()}
-        >
-          <ToggleRow
-            label={m.settings_dns_bypass_block_label()}
-            description={
-              settings.windivertSupported
-                ? `${m.settings_dns_bypass_block_desc()} ${m.settings_dns_bypass_block_windivert_note()}`
-                : m.settings_dns_bypass_block_desc()
-            }
-            warning={m.settings_dns_bypass_block_warning()}
-            checked={settings.dnsBypassBlockingEnabled}
-            // WinDivert redirects these lookups, so there is nothing left to block.
-            disabled={settings.windivertEnabled}
-            onCheckedChange={(v) => set.patch('dnsBypassBlockingEnabled', v)}
           />
         </SettingsGroup>
       )}

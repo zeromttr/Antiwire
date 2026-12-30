@@ -19,6 +19,7 @@ export type SettingsSection =
   | 'General'
   | 'Notifications'
   | 'Activity'
+  | 'Firewall'
   | 'DNS'
   | 'Network Mapping'
   | 'Event Forwarding'
