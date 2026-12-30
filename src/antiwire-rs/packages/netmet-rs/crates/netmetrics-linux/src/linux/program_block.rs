@@ -131,6 +131,7 @@ impl ProgramBlocker {
             }
         }
         if !wanted.is_empty() && self.packet_links.is_empty() {
+            self.adopt_open_sockets()?;
             self.packet_links = self.attach(&PACKET_PROGRAMS)?;
         }
         let before = self.contents()?;
