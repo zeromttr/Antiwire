@@ -23,12 +23,20 @@ pub(super) enum Blocking {
 }
 
 impl SignerChangeService {
+    /// Whether the program at `path` can be blocked at all.
+    pub(super) fn can_block(&self, path: &str) -> bool {
+        self.programs.can_block(path)
+            && self
+                .rules
+                .supports_application_rules()
+                .inspect_err(|error| tracing::warn!(%error, "could not ask the firewall"))
+                .unwrap_or(false)
+    }
+
     /// Whether the program at `path`, found just now, is to be blocked without asking. It is
     /// `certain` that it is not by the signer expected, or not.
     pub(super) fn wants_block(&self, path: &str, certain: bool) -> Result<bool, StoreError> {
-        Ok(certain
-            && self.programs.can_block(path)
-            && self.store.get_settings()?.block_signer_change)
+        Ok(certain && self.can_block(path) && self.store.get_settings()?.block_signer_change)
     }
 
     /// Blocks the program of `change`, which `check` was made of, if that is due.

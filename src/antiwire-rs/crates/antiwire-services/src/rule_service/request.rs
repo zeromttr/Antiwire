@@ -59,6 +59,8 @@ pub struct CountryRuleSummary {
 pub struct RuleListing {
     /// Current coverage limitations, empty when none are known.
     pub enforcement_warning: String,
+    /// Whether this host can enforce a rule on an application.
+    pub application_rules_supported: bool,
     /// Rules on one application, address, or domain, oldest first.
     pub rules: Vec<FirewallRule>,
     /// Country blocks, oldest first.

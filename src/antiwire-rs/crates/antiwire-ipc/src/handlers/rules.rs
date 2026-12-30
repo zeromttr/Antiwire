@@ -26,7 +26,7 @@ impl ServiceParts {
                 .map(country_summary_to_proto)
                 .collect(),
             enforcement_warning: listing.enforcement_warning,
-            application_rules_unsupported: !antiwire_enforce::APPLICATION_RULES_SUPPORTED,
+            application_rules_unsupported: !listing.application_rules_supported,
         })
     }
 

@@ -81,6 +81,12 @@ pub trait FirewallFilter: Send {
         true
     }
 
+    /// Whether a rule on an application can be enforced on this host, as far as is known
+    /// before the first start. Where it cannot, [`Self::set_rule`] refuses one.
+    fn supports_application_rules(&self) -> bool {
+        true
+    }
+
     fn persistence_requires_restart(&self) -> bool {
         false
     }

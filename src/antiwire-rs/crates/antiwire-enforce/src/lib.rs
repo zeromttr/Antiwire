@@ -12,19 +12,14 @@
 /// recognisably ours.
 pub(crate) const MANAGER_PREFIX: &str = "antiwire";
 
-/// Whether a rule on an application can be enforced on this system.
-///
-/// Such a rule becomes a firewall rule that matches the program, which only the Windows
-/// firewall backends have. Elsewhere it is refused when it is added, so the API says so
-/// up front and the client offers none.
-pub const APPLICATION_RULES_SUPPORTED: bool = firew_rs::APPLICATION_MATCHERS_SUPPORTED;
-
 mod country;
 mod error;
 mod filter;
 mod firew;
 mod mapping;
 mod packet_filter;
+#[cfg(not(windows))]
+mod program_rules;
 mod worker;
 
 use std::path::Path;

@@ -122,7 +122,7 @@ impl SignerChangeService {
                     block: blocks.get(&change.id).copied(),
                     can_block: packet_rules
                         && change.state.stands()
-                        && self.programs.can_block(&change.app_path),
+                        && self.can_block(&change.app_path),
                     never_block: self.store.is_never_blocked(change.app_id)?,
                     change,
                 })
@@ -167,7 +167,7 @@ impl SignerChangeService {
             (SignerDecision::NeverBlock(never), _) => {
                 Ok(self.store.set_never_blocked(change.app_id, never)?)
             }
-            (SignerDecision::Block, _) if self.programs.can_block(&change.app_path) => {
+            (SignerDecision::Block, _) if self.can_block(&change.app_path) => {
                 let blocked = self
                     .rules
                     .block_program(&change, SignerBlock::Lasting)

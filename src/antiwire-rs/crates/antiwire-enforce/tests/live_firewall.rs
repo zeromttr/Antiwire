@@ -4,7 +4,7 @@
 
 use antiwire_enforce::test_support::HostFirewall;
 use antiwire_enforce::{DohBlock, EnforcementClient};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use antiwire_policy::ProgramBlock;
 use antiwire_policy::{
     CountrySnapshot, RuleDirection, RuleSnapshot, TargetType, UserRule, Verdict,
@@ -133,9 +133,12 @@ fn live_a_test_leaves_the_rules_of_others() {
 }
 
 /// A documentation address, which nothing answers at.
+#[cfg(any(windows, target_os = "linux"))]
+const NOBODY: &str = "203.0.113.97";
+
 #[cfg(windows)]
 fn test_host() -> String {
-    "203.0.113.97".to_owned()
+    NOBODY.to_owned()
 }
 
 /// This machine's own address, where a test can listen. It is not loopback, which an IP
@@ -206,12 +209,62 @@ fn live_doh_block_leaves_the_daemon_alone() {
     client.stop().expect("stop");
 }
 
-/// The test is the blocked program, and everything it is allowed allows this connection.
 #[cfg(windows)]
+use daemon_is_kept_from as program_is_kept_from;
+
+/// Whether the system refuses to send a datagram of this program to `host`.
+#[cfg(target_os = "linux")]
+fn program_is_kept_from(host: &str) -> bool {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind");
+    let sent = socket.send_to(b"x", (host, 443));
+    println!("sent {sent:?}");
+    sent.is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// A block on this very program, saved as rule `id`.
+#[cfg(target_os = "linux")]
+fn block_on_this_program(id: i32) -> UserRule {
+    let program = std::env::current_exe().expect("this program");
+    let path = program.to_str().expect("a readable path").to_owned();
+    ProgramBlock { id, path }.into()
+}
+
+/// The blocks are no firewall rules on Linux, and stay and go with them all the same.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root, native firewall access and Linux 5.11 with BTF"]
+fn live_a_blocked_program_stays_blocked_without_the_daemon_when_rules_do() {
+    let firewall = HostFirewall::isolated();
+    let data_dir = tempfile::tempdir().expect("data directory");
+    let next = |keep| {
+        let client = firewall.client(data_dir.path()).expect("firewall worker");
+        client.start_with_persistence(keep).expect("start");
+        client.remove_all_managed().expect("clear what was left");
+        assert!(!program_is_kept_from(NOBODY), "a block of the last daemon");
+        client.set_rule(block_on_this_program(1)).expect("block");
+        assert!(program_is_kept_from(NOBODY));
+        client
+    };
+
+    next(false).close(false).expect("stop");
+    assert!(!program_is_kept_from(NOBODY), "the block was to go");
+
+    next(false).close(true).expect("persistent stop");
+    assert!(program_is_kept_from(NOBODY), "the block was to stay");
+    next(true).close(true).expect("persistent stop");
+    assert!(program_is_kept_from(NOBODY), "the block was to stay");
+    firewall
+        .purge_ephemeral_rules(data_dir.path())
+        .expect("purge");
+    assert!(!program_is_kept_from(NOBODY), "the block was purged");
+}
+
+/// The test is the blocked program, and everything it is allowed allows this connection.
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 #[ignore = "requires administrator and native firewall access"]
 fn live_a_blocked_program_is_blocked_whatever_is_allowed() {
-    let host = test_host();
+    let host = NOBODY;
     let program = std::env::current_exe().expect("this program");
     let program = program.to_str().expect("a readable path");
     let (_data_dir, client) = started_client();
@@ -226,19 +279,20 @@ fn live_a_blocked_program_is_blocked_whatever_is_allowed() {
         client.set_rule(rule).expect("allow rule");
     };
     allow(1, TargetType::App, program);
-    allow(2, TargetType::Ip, &host);
-    assert!(!daemon_is_kept_from(&host), "nothing blocks it yet");
+    allow(2, TargetType::Ip, host);
+    assert!(client.supports_application_rules().expect("support"));
+    assert!(!program_is_kept_from(host), "nothing blocks it yet");
 
     let block = ProgramBlock {
         id: 3,
         path: program.to_owned(),
     };
     client.set_rule(block.into()).expect("block");
-    assert!(daemon_is_kept_from(&host), "an allow rule won");
+    assert!(program_is_kept_from(host), "an allow rule won");
     assert_eq!(client.check_rules().expect("check"), 0, "rules put back");
 
     client.clear_rule(3).expect("lift");
-    assert!(!daemon_is_kept_from(&host), "the block is gone");
+    assert!(!program_is_kept_from(host), "the block is gone");
     client.stop().expect("stop");
 }
 

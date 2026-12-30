@@ -115,6 +115,11 @@ impl RuleService {
         ))
     }
 
+    /// Whether this host can block a program at all.
+    pub(crate) fn supports_application_rules(&self) -> Result<bool> {
+        Ok(self.enforce.supports_application_rules()?)
+    }
+
     pub(crate) fn persistence_requires_restart(&self) -> Result<bool> {
         Ok(self.enforce.persistence_requires_restart()?)
     }

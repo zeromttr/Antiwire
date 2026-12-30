@@ -60,6 +60,13 @@ pub struct FakeFirewall {
     state: Arc<Mutex<FirewallState>>,
 }
 
+/// What the firewall cannot do.
+#[derive(Default)]
+struct Lacks {
+    ipv6: bool,
+    application_rules: bool,
+}
+
 type Script = Box<dyn FnMut() -> Result<()> + Send>;
 
 #[derive(Default)]
@@ -68,7 +75,7 @@ struct FirewallState {
     on_start: Option<Script>,
     on_stop: Option<Script>,
     fail_cleanup: bool,
-    ipv4_only: bool,
+    lacks: Lacks,
     repairs: usize,
     rules: BTreeMap<i32, UserRule>,
     doh: Option<DohBlock>,
@@ -151,7 +158,12 @@ impl FakeFirewall {
     }
 
     pub fn set_ipv4_only(&self, enabled: bool) {
-        self.lock().ipv4_only = enabled;
+        self.lock().lacks.ipv6 = enabled;
+    }
+
+    /// Has it be one that cannot tell programs apart.
+    pub fn take_application_rules_away(&self) {
+        self.lock().lacks.application_rules = true;
     }
 
     /// Fails the next `count` calls whose [event](Self::events) starts with `event`.
@@ -260,7 +272,11 @@ impl FirewallFilter for FakeFirewall {
     }
 
     fn supports_ipv6(&self) -> bool {
-        !self.lock().ipv4_only
+        !self.lock().lacks.ipv6
+    }
+
+    fn supports_application_rules(&self) -> bool {
+        !self.lock().lacks.application_rules
     }
 
     fn check_rules(&mut self) -> Result<usize> {

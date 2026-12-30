@@ -45,6 +45,7 @@ enum Command {
     IsEnforcing(SyncSender<Result<bool>>),
     CheckRules(SyncSender<Result<usize>>),
     SupportsIpv6(SyncSender<Result<bool>>),
+    SupportsApplicationRules(SyncSender<Result<bool>>),
     PersistenceRequiresRestart(SyncSender<Result<bool>>),
     TakeDrift(SyncSender<Result<Vec<String>>>),
     Shutdown,
@@ -248,6 +249,12 @@ impl EnforcementClient {
         self.request(Command::SupportsIpv6)
     }
 
+    /// Whether a rule on an application can be enforced here. See
+    /// [`FirewallFilter::supports_application_rules`].
+    pub fn supports_application_rules(&self) -> Result<bool> {
+        self.request(Command::SupportsApplicationRules)
+    }
+
     pub fn persistence_requires_restart(&self) -> Result<bool> {
         self.request(Command::PersistenceRequiresRestart)
     }
@@ -374,6 +381,9 @@ fn handle(filter: &mut impl FirewallFilter, command: Command) -> bool {
         }
         Command::SupportsIpv6(reply) => {
             let _ = reply.send(Ok(filter.supports_ipv6()));
+        }
+        Command::SupportsApplicationRules(reply) => {
+            let _ = reply.send(Ok(filter.supports_application_rules()));
         }
         Command::PersistenceRequiresRestart(reply) => {
             let _ = reply.send(Ok(filter.persistence_requires_restart()));

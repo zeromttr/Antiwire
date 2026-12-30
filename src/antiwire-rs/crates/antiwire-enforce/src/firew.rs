@@ -11,6 +11,8 @@ use crate::country::BackendCaps;
 use crate::filter::{DohBlock, FirewallFilter};
 use crate::mapping::{DOH_KEY_PREFIX, native_rules};
 use crate::packet_filter::{self, PacketFilter};
+#[cfg(not(windows))]
+use crate::program_rules::{ProgramRule, ProgramRules};
 use crate::{EnforceError, Result};
 
 /// [`FirewallFilter`] backed by [`firew_rs::Firewall`] on all supported platforms.
@@ -28,6 +30,9 @@ pub(crate) struct FirewFilter {
     doh: Option<netmetrics::dns_divert::DohBlock>,
     #[cfg(not(windows))]
     doh_rule_keys: Vec<String>,
+    /// The rules on programs, which the firewall itself cannot match here.
+    #[cfg(not(windows))]
+    programs: ProgramRules,
     /// Keys installed for each rule id.
     rule_keys: HashMap<i32, Vec<String>>,
     caps: BackendCaps,
@@ -50,6 +55,8 @@ impl FirewFilter {
             doh: None,
             #[cfg(not(windows))]
             doh_rule_keys: Vec::new(),
+            #[cfg(not(windows))]
+            programs: ProgramRules::new(prefix),
             rule_keys: HashMap::new(),
             caps: BackendCaps::default(),
             rules_end_with_process: false,
@@ -348,6 +355,8 @@ impl FirewallFilter for FirewFilter {
                     ipv4_only: !firewall.supports_ipv6(),
                 };
                 self.firewall = Some(firewall);
+                #[cfg(not(windows))]
+                self.programs.start(keep_rules_offline);
             }
             Err(error) => {
                 if let Err(release) = self.packet_filter.release() {
@@ -365,6 +374,8 @@ impl FirewallFilter for FirewFilter {
             firewall.remove_all_rules()?;
         }
         let closed = self.close(|_| Ok(()));
+        #[cfg(not(windows))]
+        let closed = closed.and(self.programs.stop(false));
         let released = self.packet_filter.release();
         closed.and(released)
     }
@@ -377,7 +388,10 @@ impl FirewallFilter for FirewFilter {
             );
         }
         self.packet_filter.leave_running();
-        self.close(remove_resolver_dependent_rules)
+        let closed = self.close(remove_resolver_dependent_rules);
+        #[cfg(not(windows))]
+        let closed = closed.and(self.programs.stop(true));
+        closed
     }
 
     fn is_enforcing(&self) -> bool {
@@ -397,6 +411,10 @@ impl FirewallFilter for FirewFilter {
         if !self.is_enforcing() {
             return Err(EnforceError::NotStarted);
         }
+        #[cfg(not(windows))]
+        if let Some(program) = ProgramRule::of(rule) {
+            return self.programs.set(rule.id(), program);
+        }
         let rules = native_rules(rule, self.caps)?;
         let old = self.rule_keys.get(&rule.id()).cloned().unwrap_or_default();
         if let Some(key) = self.key_owned_elsewhere(&old, &rules) {
@@ -410,6 +428,10 @@ impl FirewallFilter for FirewFilter {
     }
 
     fn clear_rule(&mut self, id: i32) -> Result<()> {
+        #[cfg(not(windows))]
+        if self.programs.clear(id)? {
+            return Ok(());
+        }
         self.repair_if_needed()?;
         if let Some(keys) = self.rule_keys.get(&id).cloned() {
             self.replace(&keys, Vec::new())?;
@@ -473,6 +495,8 @@ impl FirewallFilter for FirewFilter {
         self.installed.clear();
         self.clear_doh();
         self.rule_keys.clear();
+        #[cfg(not(windows))]
+        self.programs.clear_all()?;
         result.map_err(Into::into)
     }
 
@@ -497,11 +521,18 @@ impl FirewallFilter for FirewFilter {
                     .map_err(EnforceError::InvalidOp)?
                     .unwrap_or(false),
             );
+        #[cfg(not(windows))]
+        self.programs.check()?;
         Ok(repaired)
     }
 
     fn supports_ipv6(&self) -> bool {
         !self.caps.ipv4_only
+    }
+
+    #[cfg(not(windows))]
+    fn supports_application_rules(&self) -> bool {
+        self.programs.are_supported()
     }
 
     fn persistence_requires_restart(&self) -> bool {
@@ -543,6 +574,8 @@ pub(crate) fn purge_rules(prefix: &str, data_dir: &Path, keep_offline: bool) -> 
         packet_filter.leave_running();
         return purged;
     }
+    #[cfg(target_os = "linux")]
+    let purged = purged.and(crate::program_rules::clear_leftover(prefix));
     purged.and(packet_filter.release())
 }
 
@@ -571,7 +604,9 @@ mod tests {
     #[cfg(not(windows))]
     use super::shutdown_tests::NativeRules;
     use super::*;
-    use crate::test_support::{blocked_app, blocked_country, blocked_ip, rule_prefix};
+    #[cfg(windows)]
+    use crate::test_support::blocked_app;
+    use crate::test_support::{blocked_country, blocked_ip, rule_prefix};
     use firew_rs::{Action, Direction};
     use std::sync::{Arc, Mutex};
 
@@ -842,6 +877,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn installs_app_rules() {
         let _firewall = system_firewall();
