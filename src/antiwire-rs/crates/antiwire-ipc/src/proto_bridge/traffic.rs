@@ -33,6 +33,7 @@ pub(crate) fn traffic_event_to_proto(event: TrafficEvent) -> antiwire_proto::Tra
         is_active: event.is_active,
         // Its row may not exist yet.
         app_id: 0,
+        script_run: None,
     }
 }
 

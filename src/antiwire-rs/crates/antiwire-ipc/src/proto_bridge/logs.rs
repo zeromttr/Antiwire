@@ -1,6 +1,7 @@
 //! Connection log, application summary, and log request conversions.
 
 use super::scalars::{i32_to_u32, i64_to_u64};
+use super::scripts::script_run_to_proto;
 use super::timestamps::{datetime_to_unix_secs, time_window_from_proto};
 use std::collections::HashMap;
 use std::hash::BuildHasher;
@@ -136,6 +137,7 @@ pub(super) fn connection_log_to_traffic_event<S: BuildHasher>(
         app_id: app
             .filter(|app| app.kind == AppKind::Program)
             .map_or(0, |app| app.id),
+        script_run: log.script_run.as_deref().map(script_run_to_proto),
     }
 }
 

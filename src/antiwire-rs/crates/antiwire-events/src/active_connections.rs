@@ -1,5 +1,7 @@
 //! Live active-connection count surface for dashboard stats.
 
+use antiwire_store::Script;
+
 /// Last-known socket count plus whether that value is stale or missing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ActiveConnectionSample {
@@ -29,11 +31,27 @@ impl ActiveConnectionSample {
     }
 }
 
-/// One application owning live connections, with current rates.
+/// One application owning live connections.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ActiveApplicationSample {
     pub app_name: String,
     pub app_path: String,
+    pub traffic: ActiveTraffic,
+    /// The same by script, when any live connection is a known script's.
+    pub scripts: Vec<ActiveScriptSample>,
+}
+
+/// The live connections of one script that an application runs.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ActiveScriptSample {
+    /// `None` for the connections of no known script.
+    pub script: Option<Script>,
+    pub traffic: ActiveTraffic,
+}
+
+/// What some live connections amount to, with current rates.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ActiveTraffic {
     pub connection_count: u32,
     /// Bytes per second since the previous sample; zero on first sighting.
     pub download_rate: u64,

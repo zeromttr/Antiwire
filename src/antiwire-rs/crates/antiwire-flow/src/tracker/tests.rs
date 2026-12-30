@@ -1309,20 +1309,23 @@ fn active_applications_group_live_flows_and_keep_closed_bytes() {
     let apps = tracker.active_applications();
     assert_eq!(apps.len(), 1, "the ownerless flow is not an application");
     let app = &apps[0];
-    assert_eq!(app.connection_count, 2);
-    assert_eq!((app.total_sent, app.total_received), (110, 1_020));
+    let totals = &app.totals;
+    assert_eq!(totals.connection_count, 2);
+    assert_eq!((totals.total_sent, totals.total_received), (110, 1_020));
     // Both flows share one destination IP until a domain is known.
-    assert_eq!(app.destination_count, 1);
+    assert_eq!(totals.destination_count, 1);
     assert_eq!(
-        app.top_destinations,
+        totals.top_destinations,
         vec![sample_key().remote_addr.to_string()]
     );
+    assert_eq!(app.scripts, [], "no script of it is known");
 
     // Closing a connection keeps its bytes in the running total.
     tracker.handle_event(&FlowEvent::Closed(key(50_020)));
     let apps = tracker.active_applications();
-    assert_eq!(apps[0].connection_count, 1);
-    assert_eq!((apps[0].total_sent, apps[0].total_received), (110, 1_020));
+    let totals = &apps[0].totals;
+    assert_eq!(totals.connection_count, 1);
+    assert_eq!((totals.total_sent, totals.total_received), (110, 1_020));
 
     tracker.handle_event(&FlowEvent::Closed(key(50_021)));
     assert_eq!(tracker.active_applications(), []);
@@ -1360,6 +1363,63 @@ fn from_port(port: u16) -> FlowKey {
         local_port: port,
         ..sample_key()
     }
+}
+
+/// A runtime is one application, with what each script it runs amounts to however that was
+/// started.
+#[test]
+fn a_runtime_is_one_application_with_each_script_it_runs() {
+    let (_dir, store) = test_support::fixture();
+    let tracker = system_tracker(&store);
+    // Each script with its connections and the bytes they received.
+    let followed = || {
+        let apps = tracker.active_applications();
+        assert_eq!(apps.len(), 1, "the runtime is the application");
+        let app = &apps[0];
+        let mut scripts: Vec<_> = app
+            .scripts
+            .iter()
+            .map(|(script, totals)| {
+                let name = script.as_ref().map(|script| script.name.clone());
+                (name, totals.connection_count, totals.total_received)
+            })
+            .collect();
+        scripts.sort();
+        let all = (app.totals.connection_count, app.totals.total_received);
+        (all, scripts)
+    };
+    let named = |name: &str| Some(name.to_owned());
+
+    let pid = test_support::NO_SUCH_PID;
+    bun_connects(&tracker, pid, "", &[50_039]);
+    assert_eq!(followed(), ((1, 0), vec![]), "no script of it is known");
+
+    let test = "https://a.test/test.mjs";
+    bun_connects(&tracker, pid - 4, &format!("{test}?key=hunter2"), &[50_040]);
+    bun_connects(&tracker, pid - 8, &format!("{test}?key=hunter3"), &[50_041]);
+    bun_connects(&tracker, pid - 12, "https://a.test/other.mjs", &[50_042]);
+    for (port, received) in [(50_039, 1), (50_040, 10), (50_041, 100), (50_042, 1_000)] {
+        let bytes = ByteDelta { sent: 0, received };
+        tracker.handle_event(&FlowEvent::Bytes(from_port(port), bytes));
+    }
+    let scripts = vec![
+        (None, 1, 1),
+        (named("other.mjs"), 1, 1_000),
+        (named("test.mjs"), 2, 110),
+    ];
+    assert_eq!(followed(), ((4, 1_111), scripts));
+    assert_eq!(tracker.active_application_count(), 1);
+    let bun = test_support::app_path("bun");
+    assert_eq!(tracker.application_flows(&bun).len(), 4);
+
+    // Closing a connection keeps its bytes in the total of its script.
+    tracker.handle_event(&FlowEvent::Closed(from_port(50_041)));
+    let scripts = vec![
+        (None, 1, 1),
+        (named("other.mjs"), 1, 1_000),
+        (named("test.mjs"), 1, 110),
+    ];
+    assert_eq!(followed(), ((3, 1_111), scripts));
 }
 
 /// A connection's row names the script. An owner found to run another gives the row that one.
@@ -1424,13 +1484,13 @@ fn a_finishing_flow_is_not_counted_and_keeps_its_bytes() {
     tracker.handle_event(&FlowEvent::Opened(key(50_030), owned.clone()));
     tracker.handle_event(&FlowEvent::Opened(key(50_031), owned.clone()));
     tracker.handle_event(&FlowEvent::Bytes(key(50_030), received(100)));
-    assert_eq!(tracker.active_applications()[0].connection_count, 2);
+    assert_eq!(tracker.active_applications()[0].totals.connection_count, 2);
 
     tracker.handle_event(&FlowEvent::Finishing(key(50_030)));
     tracker.handle_event(&FlowEvent::Bytes(key(50_030), received(900)));
     let apps = tracker.active_applications();
-    assert_eq!(apps[0].connection_count, 1);
-    assert_eq!(apps[0].total_received, 1_000);
+    assert_eq!(apps[0].totals.connection_count, 1);
+    assert_eq!(apps[0].totals.total_received, 1_000);
     assert_eq!(
         tracker.active.lock().len(),
         2,
@@ -1439,12 +1499,12 @@ fn a_finishing_flow_is_not_counted_and_keeps_its_bytes() {
 
     // A later update of the flow's owner does not make it a connection again.
     tracker.handle_event(&FlowEvent::OwnerChanged(key(50_030), owned.owner.clone()));
-    assert_eq!(tracker.active_applications()[0].connection_count, 1);
+    assert_eq!(tracker.active_applications()[0].totals.connection_count, 1);
 
     tracker.handle_event(&FlowEvent::Closed(key(50_031)));
     let apps = tracker.active_applications();
     assert_eq!(apps.len(), 1, "the application is still receiving");
-    assert_eq!(apps[0].connection_count, 0);
+    assert_eq!(apps[0].totals.connection_count, 0);
 
     tracker.handle_event(&FlowEvent::Closed(key(50_030)));
     assert_eq!(tracker.active_applications(), []);

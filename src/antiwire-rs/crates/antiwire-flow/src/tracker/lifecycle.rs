@@ -1,11 +1,9 @@
 //! Flow lifecycle: event intake, the receive loop, open/byte/close handling, and the supervised task.
 
 use super::FlowTracker;
-use super::attribution::{closed_owner_kind, program_key};
+use super::attribution::closed_owner_kind;
 use super::persistence::Leaves;
-use super::{
-    ActiveFlow, ByteSaves, CLOSED_APP_BYTES_CAP, FlowOwner, NameLookup, RECEIVE_BATCH_LIMIT,
-};
+use super::{ActiveFlow, ByteSaves, FlowOwner, NameLookup, RECEIVE_BATCH_LIMIT};
 use crate::app_resolver::ResolvedApplication;
 use crate::history::FlowStore;
 use crate::processor::FlowProcessor;
@@ -199,23 +197,6 @@ impl<S: FlowStore> FlowTracker<S> {
         } else {
             self.processor.record_byte_delta(&delta);
         }
-    }
-
-    /// Credits a finished flow's bytes to its application's running total.
-    pub(super) fn record_closed_bytes(&self, flow: &ActiveFlow) {
-        if flow.bytes_sent == 0 && flow.bytes_received == 0 {
-            return;
-        }
-        let Some(key) = program_key(&flow.owner.app) else {
-            return;
-        };
-        let mut closed = self.closed_app_bytes.lock();
-        if closed.len() >= CLOSED_APP_BYTES_CAP && !closed.contains_key(&key) {
-            return;
-        }
-        let entry = closed.entry(key).or_default();
-        entry.0 = entry.0.saturating_add(flow.bytes_sent);
-        entry.1 = entry.1.saturating_add(flow.bytes_received);
     }
 
     /// The flow's connection is no longer established. It stays tracked, and what it

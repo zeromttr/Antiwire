@@ -378,6 +378,21 @@ message ActiveApplication {
   uint32 destination_count = 7;
   // Unix seconds when its newest live connection opened.
   int64 newest_opened_at = 8;
+  // The same by script, the busiest first, when any of these connections is a known script's.
+  repeated ActiveScript scripts = 9;
+}
+
+// The live connections of one script that an application runs. The fields are those of
+// ActiveApplication.
+message ActiveScript {
+  // Not set for the connections of no known script.
+  Script script = 1;
+  uint32 connection_count = 2;
+  uint64 download_rate = 3;
+  uint64 upload_rate = 4;
+  repeated string top_destinations = 5;
+  uint32 destination_count = 6;
+  int64 newest_opened_at = 7;
 }
 
 message ActiveApplicationsResponse {
@@ -472,6 +487,60 @@ message TrafficEvent {
   // Database row id of the application, for persisted connection logs of a program. 0 for
   // realtime events, and when the owner is not a program or not known.
   int32 app_id = 22;
+  // The script the application was running, for persisted connection logs. Not set when it is no
+  // runtime, when that cannot be told, and on realtime events.
+  ScriptRun script_run = 23;
+}
+
+// What a runtime, such as Node.js or Python, was told to run.
+enum ScriptKind {
+  SCRIPT_KIND_UNSPECIFIED = 0;
+  // A file, or the address of one.
+  SCRIPT_KIND_FILE = 1;
+  // A module or class, by its name.
+  SCRIPT_KIND_MODULE = 2;
+  // A task of a project, such as a script of its package.json.
+  SCRIPT_KIND_TASK = 3;
+  // A package that is fetched and run.
+  SCRIPT_KIND_PACKAGE = 4;
+  // Code on the command line or from standard input, which is not kept.
+  SCRIPT_KIND_INLINE = 5;
+}
+
+// What a runtime runs. It is read from the command line, which whoever starts a process
+// chooses: a label, and no evidence.
+message Script {
+  // The file name, module, task or package. Empty for inline code.
+  string name = 1;
+  // Where the script is, as far as that is known. Empty for what is no file.
+  string path = 2;
+  // The runtime as it is known, such as "node".
+  string runtime = 3;
+  ScriptKind kind = 4;
+}
+
+// A script that was run, and what led to it.
+message ScriptRun {
+  Script script = 1;
+  // The signature of the script itself. Unspecified when it was not checked, as for all that
+  // cannot carry one.
+  SignatureStatus script_signature_status = 2;
+  string script_signer = 3;
+  // The signature of the application's program. Unspecified when it was not checked.
+  SignatureStatus program_signature_status = 4;
+  string program_signer = 5;
+  // The processes it was started by, the nearest first, as far as they are known.
+  repeated ScriptParent parents = 6;
+}
+
+message ScriptParent {
+  string name = 1;
+  string path = 2;
+  // The name of the script it was running itself. Empty when it ran none.
+  string script = 3;
+  // Unspecified when it was not checked.
+  SignatureStatus signature_status = 4;
+  string signer = 5;
 }
 
 message ExplainDomainBlockRequest {

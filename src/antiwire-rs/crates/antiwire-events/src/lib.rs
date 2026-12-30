@@ -14,7 +14,8 @@ mod traffic;
 #[cfg(any(test, feature = "test-support"))]
 pub use active_connections::ZeroActiveConnectionCounter;
 pub use active_connections::{
-    ActiveApplicationSample, ActiveConnectionCounter, ActiveConnectionSample,
+    ActiveApplicationSample, ActiveConnectionCounter, ActiveConnectionSample, ActiveScriptSample,
+    ActiveTraffic,
 };
 pub use alert::{Alert, AlertKind, Notification, Severity};
 pub use collector_health::{CollectorHealth, CollectorStatus};

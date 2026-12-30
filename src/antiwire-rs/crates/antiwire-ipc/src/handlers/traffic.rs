@@ -2,9 +2,9 @@
 
 use super::ServerStream;
 use crate::proto_bridge::{
-    activity_bucket_to_proto, activity_bucket_window, app_summary_request_to_query,
-    app_summary_to_proto, application_history_to_proto, history_deletion_start,
-    log_page_to_response, log_request_to_query, traffic_event_to_proto,
+    active_applications_to_proto, activity_bucket_to_proto, activity_bucket_window,
+    app_summary_request_to_query, app_summary_to_proto, application_history_to_proto,
+    history_deletion_start, log_page_to_response, log_request_to_query, traffic_event_to_proto,
 };
 use crate::reply::{blocking, query};
 use crate::service::ServiceParts;
@@ -67,30 +67,9 @@ impl ServiceParts {
             active_connections.active_applications()
         })
         .await?;
-        let available = applications.is_some();
-        let mut applications = applications.unwrap_or_default();
-        // Busiest right now first; connection count breaks ties between idle apps.
-        applications.sort_by(|a, b| {
-            (b.download_rate + b.upload_rate)
-                .cmp(&(a.download_rate + a.upload_rate))
-                .then_with(|| b.connection_count.cmp(&a.connection_count))
-                .then_with(|| a.app_name.cmp(&b.app_name))
-        });
         Ok(antiwire_proto::ActiveApplicationsResponse {
-            applications: applications
-                .into_iter()
-                .map(|app| antiwire_proto::ActiveApplication {
-                    app_name: app.app_name,
-                    app_path: app.app_path,
-                    connection_count: app.connection_count,
-                    download_rate: app.download_rate,
-                    upload_rate: app.upload_rate,
-                    top_destinations: app.top_destinations,
-                    destination_count: app.destination_count,
-                    newest_opened_at: app.newest_opened_at,
-                })
-                .collect(),
-            available,
+            available: applications.is_some(),
+            applications: active_applications_to_proto(applications.unwrap_or_default()),
         })
     }
 

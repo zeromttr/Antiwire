@@ -4,7 +4,7 @@ use antiwire_events::CollectorHealth;
 use antiwire_policy::AppIdentity;
 #[cfg(test)]
 use antiwire_store::NewConnectionLog;
-use antiwire_store::{RemoteName, ScriptRun};
+use antiwire_store::{RemoteName, Script, ScriptRun};
 use antiwire_tuning::FLOW_BYTE_SAVE_INTERVAL;
 #[cfg(test)]
 use antiwire_tuning::UNOWNED_FLOW_WRITE_DELAY;
@@ -20,6 +20,7 @@ use time::OffsetDateTime;
 #[cfg(test)]
 use tokio::sync::mpsc;
 
+mod active_applications;
 mod attribution;
 mod degradation;
 use degradation::AttributionReport;
@@ -27,6 +28,8 @@ mod lifecycle;
 mod persistence;
 #[cfg(test)]
 mod test_hooks;
+use active_applications::ClosedBytes;
+pub(crate) use active_applications::FlowTotals;
 use attribution::program_key;
 
 #[cfg(test)]
@@ -51,33 +54,6 @@ impl Default for WatchdogTiming {
             stall_ticks: 4,
         }
     }
-}
-
-/// Distinct applications whose finished-flow bytes are remembered for rates.
-/// Beyond this, new applications simply start from their live flows.
-const CLOSED_APP_BYTES_CAP: usize = 4_096;
-/// Destinations reported per application.
-const TOP_DESTINATIONS: usize = 3;
-
-/// One application owning live flows (see [`FlowTracker::active_applications`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ActiveApplication {
-    /// Stable identity (see `program_key`), for pairing snapshots.
-    pub key: String,
-    pub app_name: String,
-    pub app_path: String,
-    /// Its tracked flows, leaving out those whose connection is no longer
-    /// established and has not closed yet.
-    pub connection_count: u32,
-    /// Bytes moved since the daemon started, finished flows included, so two
-    /// snapshots give a rate. Only a flow re-attributed away can lower it.
-    pub total_sent: u64,
-    pub total_received: u64,
-    /// Busiest destinations first (domain once known, else the IP).
-    pub top_destinations: Vec<String>,
-    pub destination_count: u32,
-    /// When its newest live flow opened.
-    pub newest_opened_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,6 +116,13 @@ struct FlowOwner {
     app: AppIdentity,
     /// What it runs, when it is the runtime of a script.
     script_run: Option<Arc<ScriptRun>>,
+}
+
+impl FlowOwner {
+    /// The script it runs, however that was started.
+    fn script(&self) -> Option<Script> {
+        Some(self.script_run.as_ref()?.script.clone())
+    }
 }
 
 /// When an active flow's name should be looked up again, and what the
@@ -290,7 +273,7 @@ pub struct FlowTracker<S: FlowStore> {
     active: Mutex<HashMap<FlowKey, ActiveFlow>>,
     /// Bytes of finished flows per application identity, so an application's
     /// running total survives its connections closing.
-    closed_app_bytes: Mutex<HashMap<String, (u64, u64)>>,
+    closed_app_bytes: Mutex<HashMap<String, ClosedBytes>>,
     /// Degradation reasons already reported, so a backend restart loop cannot spam the log.
     reported_degradations: Mutex<HashSet<String>>,
     /// When attribution was last reported at info level, and what it showed.
@@ -362,95 +345,6 @@ impl<S: FlowStore> FlowTracker<S> {
     #[must_use]
     pub fn tracked_flow_count(&self) -> u32 {
         u32::try_from(self.active.lock().len()).unwrap_or(u32::MAX)
-    }
-
-    /// Returns how many distinct applications own at least one tracked flow.
-    ///
-    /// Flows whose program is not known are left out rather than counted as one "unknown"
-    /// application.
-    #[must_use]
-    pub fn active_application_count(&self) -> u32 {
-        let active = self.active.lock();
-        let apps: HashSet<String> = active
-            .values()
-            .filter_map(|flow| program_key(&flow.owner.app))
-            .collect();
-        u32::try_from(apps.len()).unwrap_or(u32::MAX)
-    }
-
-    /// Applications owning at least one tracked flow, with running byte totals
-    /// and their busiest destinations. Unattributed flows are left out, as in
-    /// [`Self::active_application_count`].
-    #[must_use]
-    pub(crate) fn active_applications(&self) -> Vec<ActiveApplication> {
-        struct Acc {
-            app_name: String,
-            app_path: String,
-            count: u32,
-            sent: u64,
-            received: u64,
-            destinations: HashMap<String, u64>,
-            newest: OffsetDateTime,
-        }
-
-        let mut apps: HashMap<String, Acc> = HashMap::new();
-        {
-            let active = self.active.lock();
-            for (flow_key, flow) in active.iter() {
-                let Some(key) = program_key(&flow.owner.app) else {
-                    continue;
-                };
-                let acc = apps.entry(key).or_insert_with(|| Acc {
-                    app_name: flow.owner.app.name.clone(),
-                    app_path: flow.owner.app.path.clone(),
-                    count: 0,
-                    sent: 0,
-                    received: 0,
-                    destinations: HashMap::new(),
-                    newest: flow.opened_at,
-                });
-                if !flow.finishing {
-                    acc.count = acc.count.saturating_add(1);
-                }
-                acc.sent = acc.sent.saturating_add(flow.bytes_sent);
-                acc.received = acc.received.saturating_add(flow.bytes_received);
-                let destination = if flow.persisted_domain.is_empty() {
-                    flow_key.remote_addr.to_string()
-                } else {
-                    flow.persisted_domain.as_str().to_owned()
-                };
-                let bytes = flow.bytes_sent.saturating_add(flow.bytes_received);
-                let slot = acc.destinations.entry(destination).or_default();
-                *slot = slot.saturating_add(bytes);
-                if flow.opened_at > acc.newest {
-                    acc.newest = flow.opened_at;
-                }
-            }
-        }
-
-        let closed = self.closed_app_bytes.lock();
-        apps.into_iter()
-            .map(|(key, acc)| {
-                let (closed_sent, closed_received) = closed.get(&key).copied().unwrap_or((0, 0));
-                let mut destinations: Vec<(String, u64)> = acc.destinations.into_iter().collect();
-                destinations.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                ActiveApplication {
-                    key,
-                    app_name: acc.app_name,
-                    app_path: acc.app_path,
-                    connection_count: acc.count,
-                    total_sent: closed_sent.saturating_add(acc.sent),
-                    total_received: closed_received.saturating_add(acc.received),
-                    destination_count: u32::try_from(destinations.len()).unwrap_or(u32::MAX),
-                    top_destinations: destinations
-                        .into_iter()
-                        .take(TOP_DESTINATIONS)
-                        .map(|(destination, _)| destination)
-                        .collect(),
-                    newest_opened_at: acc.newest,
-                }
-            })
-            .collect()
     }
 
     /// Keys of the live flows owned by the program at `app_path`.

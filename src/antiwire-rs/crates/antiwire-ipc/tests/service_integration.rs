@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use antiwire_events::{ActiveApplicationSample, ActiveConnectionCounter, ActiveConnectionSample};
+use antiwire_events::{
+    ActiveApplicationSample, ActiveConnectionCounter, ActiveConnectionSample, ActiveTraffic,
+};
 use antiwire_ipc::TestService;
 use antiwire_proto::antiwire_service_server::AntiwireService;
 use parking_lot::Mutex;
@@ -105,18 +107,23 @@ async fn get_active_applications_sorts_busiest_first() {
             Some(vec![
                 ActiveApplicationSample {
                     app_name: "Quiet.exe".to_owned(),
-                    connection_count: 2,
-                    download_rate: 10,
+                    traffic: ActiveTraffic {
+                        connection_count: 2,
+                        download_rate: 10,
+                        ..ActiveTraffic::default()
+                    },
                     ..ActiveApplicationSample::default()
                 },
                 ActiveApplicationSample {
                     app_name: "Busy.exe".to_owned(),
-                    connection_count: 1,
-                    download_rate: 5_000,
-                    upload_rate: 700,
-                    top_destinations: vec!["cdn.example".to_owned()],
-                    destination_count: 1,
-                    newest_opened_at: 1_700_000_000,
+                    traffic: ActiveTraffic {
+                        connection_count: 1,
+                        download_rate: 5_000,
+                        upload_rate: 700,
+                        top_destinations: vec!["cdn.example".to_owned()],
+                        destination_count: 1,
+                        newest_opened_at: 1_700_000_000,
+                    },
                     ..ActiveApplicationSample::default()
                 },
             ])

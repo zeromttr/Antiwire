@@ -343,7 +343,7 @@ These are the only connections Antiwire makes to the internet.
 | GeoIP | `cdn.jsdelivr.net` | Nothing | Downloads a country/city database about every 90 days. Lookups then happen locally |
 | Newly registered domain blocking | IANA and each domain's registry (RDAP or WHOIS) | Registered domain names (`example.com` for `www.example.com`) | Looks up when each domain was registered and blocks those younger than the age you pick (1 week to 3 months). Dates are cached for a day |
 | AI domain classification | `api.typesafe.ai` (needs your API key) | Domain names | Rates unknown domains (ads, tracking, malware) to suggest block or allow |
-| SIEM forwarding | The syslog server or webhook you enter | Event details (app, its signers when they change, domain, action) | Sends events to your security tools |
+| SIEM forwarding | The syslog server or webhook you enter | Event details (app, the script it runs and the programs that started it, its signers when they change, domain, action) | Sends events to your security tools |
 | Network map | Your local network only | Local discovery traffic | Finds devices on your LAN. Runs when you click Scan, or on a schedule if you enable it |
 
 **Only when you click**

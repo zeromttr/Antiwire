@@ -1,5 +1,5 @@
 use antiwire_policy::display_text;
-use antiwire_store::DaemonSetting;
+use antiwire_store::{DaemonSetting, ScriptRun};
 use antiwire_tuning::SIEM_TCP_CONNECT_TIMEOUT;
 use serde::Serialize;
 use std::fs::File;
@@ -637,6 +637,7 @@ impl WorkerState {
                 "action": display_text(&log.action_taken, MAX_DISPLAY_NETWORK_FIELD_CHARS),
                 "app_name": display_text(app_name, MAX_DISPLAY_APP_NAME_CHARS),
                 "app_path": display_text(app_path, MAX_DISPLAY_APP_PATH_CHARS),
+                "script": log.script_run.as_deref().map(script_details),
                 "protocol": display_text(&log.protocol, MAX_DISPLAY_NETWORK_FIELD_CHARS),
                 "src_ip": display_text(&log.src_ip, MAX_DISPLAY_NETWORK_FIELD_CHARS),
                 "src_port": log.src_port,
@@ -1169,6 +1170,30 @@ fn rfc3339_timestamp() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+/// The script a connection was made by, and the processes that led to it, the nearest first.
+fn script_details(run: &ScriptRun) -> serde_json::Value {
+    let name = |name: &str| display_text(name, MAX_DISPLAY_APP_NAME_CHARS);
+    let path = |path: &str| display_text(path, MAX_DISPLAY_APP_PATH_CHARS);
+    let parents: Vec<_> = run
+        .parents
+        .iter()
+        .map(|parent| {
+            serde_json::json!({
+                "name": name(&parent.name),
+                "path": path(&parent.path),
+                "script": name(&parent.script),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "name": name(&run.script.name),
+        "path": path(&run.script.path),
+        "kind": run.script.kind.as_str(),
+        "runtime": run.script.runtime,
+        "parents": parents,
+    })
 }
 
 #[cfg(test)]
@@ -1815,6 +1840,36 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(drops.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn a_connection_names_its_script_and_the_processes_that_led_to_it() {
+        let run = ScriptRun {
+            program: "/bin/bun".to_owned(),
+            script: antiwire_store::Script {
+                runtime: "bun".to_owned(),
+                kind: antiwire_store::ScriptKind::File,
+                // Whoever made the file chose its name.
+                name: "test\n.mjs".to_owned(),
+                path: "/work/test.mjs".to_owned(),
+            },
+            parents: vec![antiwire_store::ScriptParent {
+                name: "bash".to_owned(),
+                path: "/bin/bash".to_owned(),
+                script: "build.sh".to_owned(),
+            }],
+        };
+        assert_eq!(
+            script_details(&run),
+            serde_json::json!({
+                "name": display_text("test\n.mjs", MAX_DISPLAY_APP_NAME_CHARS),
+                "path": "/work/test.mjs",
+                "kind": "file",
+                "runtime": "bun",
+                "parents": [{ "name": "bash", "path": "/bin/bash", "script": "build.sh" }],
+            })
+        );
+        assert!(!script_details(&run)["name"].to_string().contains("\\n"));
     }
 
     #[test]
