@@ -2,8 +2,9 @@
 
 mod command_line;
 mod launch;
+mod origins;
 mod path;
-mod script_runs;
+mod scripts;
 
 #[cfg(windows)]
 mod hosted;
@@ -14,7 +15,7 @@ mod windows;
 use std::sync::Arc;
 
 use antiwire_policy::AppIdentity;
-use antiwire_store::ScriptRun;
+use antiwire_store::Origin;
 use netmetrics::{Owner, Owners};
 #[cfg(test)]
 use parking_lot::Mutex;
@@ -36,7 +37,7 @@ pub(crate) struct ProcessIdentities {
     owners: Owners,
     #[cfg(windows)]
     hosted: hosted::HostedIdentities,
-    scripts: script_runs::ScriptRuns,
+    origins: origins::Origins,
     /// Identities tests give PIDs, standing in for what a live host process says it
     /// hosts.
     #[cfg(test)]
@@ -49,7 +50,7 @@ impl ProcessIdentities {
             owners: Owners::new(),
             #[cfg(windows)]
             hosted: hosted::HostedIdentities::new(),
-            scripts: script_runs::ScriptRuns::new(),
+            origins: origins::Origins::new(),
             #[cfg(test)]
             labelled: Mutex::default(),
         }
@@ -107,10 +108,12 @@ impl ProcessIdentities {
         identity
     }
 
-    /// The script `owner` runs, when it is a process of a runtime that runs one, and the
-    /// processes that led to it. Asks the system about a process seen for the first time.
-    pub(crate) fn script_run_of(&self, owner: &Owner) -> Option<Arc<ScriptRun>> {
-        self.scripts.run_of(self, owner)
+    /// What `owner` comes from: the script it runs, if it is a process of a runtime that runs
+    /// one, and the processes that led to it. It changes nothing about whose the traffic is,
+    /// which [`Self::identity_of`] alone says. Asks the system about a process seen for the
+    /// first time.
+    pub(crate) fn origin_of(&self, owner: &Owner) -> Option<Arc<Origin>> {
+        self.origins.origin_of(self, owner)
     }
 
     /// Whether [`Self::identity_of`] would ask Windows what `owner` hosts, which can take

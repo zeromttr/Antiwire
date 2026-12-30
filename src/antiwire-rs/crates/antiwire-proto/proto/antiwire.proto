@@ -487,9 +487,12 @@ message TrafficEvent {
   // Database row id of the application, for persisted connection logs of a program. 0 for
   // realtime events, and when the owner is not a program or not known.
   int32 app_id = 22;
-  // The script the application was running, for persisted connection logs. Not set when it is no
-  // runtime, when that cannot be told, and on realtime events.
-  ScriptRun script_run = 23;
+  reserved 23;                    // was script_run; an origin is told of any program
+  reserved "script_run";
+  // What the connection came from, for persisted connection logs: its place in the `origins` of
+  // the LogResponse this is in, counted from 1. 0 when no more than the application is known,
+  // and on realtime events.
+  uint32 origin = 24;
 }
 
 // What a runtime, such as Node.js or Python, was told to run.
@@ -519,8 +522,10 @@ message Script {
   ScriptKind kind = 4;
 }
 
-// A script that was run, and what led to it.
-message ScriptRun {
+// What a connection came from: a program, the script it ran, and what started it. All of it is
+// what the processes say of themselves: a label, and no evidence.
+message Origin {
+  // Not set when the application ran none, and when that cannot be told.
   Script script = 1;
   // The signature of the script itself. Unspecified when it was not checked, as for all that
   // cannot carry one.
@@ -529,11 +534,12 @@ message ScriptRun {
   // The signature of the application's program. Unspecified when it was not checked.
   SignatureStatus program_signature_status = 4;
   string program_signer = 5;
-  // The processes it was started by, the nearest first, as far as they are known.
-  repeated ScriptParent parents = 6;
+  // The processes it was started by, the nearest first, as far as they are known. One that had
+  // ended before the daemon could learn of it is missing, with those before it.
+  repeated OriginParent parents = 6;
 }
 
-message ScriptParent {
+message OriginParent {
   string name = 1;
   string path = 2;
   // The name of the script it was running itself. Empty when it ran none.
@@ -587,6 +593,8 @@ message LogResponse {
   uint32 blocked_count = 3;
   reserved 4, 5, 6;
   reserved "unique_domain_count", "bytes_sent_total", "bytes_received_total";
+  // What the connections of `logs` came from, each once: many share one.
+  repeated Origin origins = 7;
 }
 
 message ApplicationLogSummaryRequest {

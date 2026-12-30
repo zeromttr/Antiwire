@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use super::scripts::script_to_proto;
+use super::origins::script_to_proto;
 use antiwire_events::{ActiveApplicationSample, ActiveScriptSample, ActiveTraffic};
 use antiwire_proto::{ActiveApplication, ActiveScript};
 

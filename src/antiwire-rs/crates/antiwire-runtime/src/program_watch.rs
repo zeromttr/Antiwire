@@ -1,24 +1,25 @@
-//! Takes the programs and scripts that the flow layer sees use the network to the services.
+//! Takes the programs that the flow layer sees use the network, and what they come from, to the
+//! services.
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use antiwire_flow::ProgramObserver;
 use antiwire_services::{
-    ProgramUseService, RuleService, ScriptSignatureService, SignerChangeService,
+    OriginSignatureService, ProgramUseService, RuleService, SignerChangeService,
 };
-use antiwire_store::ScriptRun;
+use antiwire_store::Origin;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::worker::Worker;
 
-/// Programs or scripts waiting for each of the threads. One that does not fit is reported again at
+/// Programs or origins waiting for each of the threads. One that does not fit is reported again at
 /// its next connection.
 const QUEUE_CAPACITY: usize = 256;
 
-/// Has each program and script recorded on a thread of its own, one at a time: that can read whole
+/// Has each program and origin recorded on a thread of its own, one at a time: that can read whole
 /// files, and traffic may not wait for it.
 ///
 /// At shutdown those still queued are dropped. They are reported again after the next start, and
@@ -28,8 +29,8 @@ pub(crate) struct ProgramWatch {
     /// until every other program was read.
     updates: Worker<Program>,
     others: Worker<Program>,
-    /// Nothing waits for who signed a script, and nothing is to wait behind one.
-    scripts: Worker<Arc<ScriptRun>>,
+    /// Nothing waits for who signed what a program comes from, and nothing is to wait behind it.
+    origins: Worker<Arc<Origin>>,
 }
 
 /// A program that used the network.
@@ -47,7 +48,7 @@ impl ProgramWatch {
         uses: &Arc<ProgramUseService>,
         rules: Arc<RuleService>,
         changes: Arc<SignerChangeService>,
-        scripts: ScriptSignatureService,
+        origins: OriginSignatureService,
         shutdown: &CancellationToken,
     ) -> Self {
         let record = |uses: &Arc<ProgramUseService>| {
@@ -74,12 +75,12 @@ impl ProgramWatch {
                     warn!(%error, "could not tell of the changes of signer found earlier");
                 }
             }),
-            scripts: Self::worker(
-                "antiwire-scripts",
+            origins: Self::worker(
+                "antiwire-origins",
                 shutdown,
-                move |run: Arc<ScriptRun>| {
-                    if let Err(error) = scripts.record(&run) {
-                        warn!(%error, "could not record who signed a script");
+                move |origin: Arc<Origin>| {
+                    if let Err(error) = origins.record(&origin) {
+                        warn!(%error, "could not record who signed what a program comes from");
                     }
                 },
                 |_| {},
@@ -112,7 +113,7 @@ impl ProgramWatch {
         tokio::join!(
             self.updates.shutdown(),
             self.others.shutdown(),
-            self.scripts.shutdown()
+            self.origins.shutdown()
         );
     }
 }
@@ -140,8 +141,8 @@ impl ProgramObserver for ProgramWatch {
         is_taken
     }
 
-    fn script_seen(&self, run: &Arc<ScriptRun>) -> bool {
-        self.scripts.submit(Arc::clone(run))
+    fn origin_seen(&self, origin: &Arc<Origin>) -> bool {
+        self.origins.submit(Arc::clone(origin))
     }
 }
 
@@ -153,7 +154,7 @@ mod tests {
     use antiwire_policy::{AppIdentity, RuleDirection, RuleEngine, TargetType, Verdict};
     use antiwire_services::{ApplicationHistoryService, NewRule, ProgramChecks};
     use antiwire_store::{
-        ConnectionLogQuery, NewConnectionLog, Script, ScriptKind, ScriptSignatures, Store,
+        ConnectionLogQuery, NewConnectionLog, OriginSignatures, Script, ScriptKind, Store,
     };
     use parking_lot::RwLock;
 
@@ -214,7 +215,7 @@ mod tests {
                 &self.uses,
                 Arc::clone(&self.rules),
                 Arc::clone(&self.changes),
-                ScriptSignatureService::new(Arc::clone(&self.store), Arc::clone(&self.checks)),
+                OriginSignatureService::new(Arc::clone(&self.store), Arc::clone(&self.checks)),
                 shutdown,
             )
         }
@@ -277,47 +278,54 @@ mod tests {
         assert_eq!(target(), v2);
     }
 
-    /// The test's own executable stands in for the program that runs the script.
+    /// The test's own executable stands in for the program.
     #[tokio::test]
-    async fn who_signed_what_ran_a_script_is_recorded_until_shutdown() {
+    async fn who_signed_what_an_origin_names_is_recorded_until_shutdown() {
         let dir = antiwire_store::test_support::tempdir().expect("tempdir");
         let store = Arc::new(Store::open(dir.path().join("scripts.libsql")).expect("store"));
         let services = Services::new(&store);
         let program = std::env::current_exe().expect("this program");
-        let run = Arc::new(ScriptRun {
+        let origin = Arc::new(Origin {
             program: program.to_str().expect("a readable path").to_owned(),
-            script: Script {
+            script: Some(Script {
                 runtime: "bun".to_owned(),
                 kind: ScriptKind::Task,
                 name: "dev".to_owned(),
                 path: String::new(),
-            },
+            }),
             parents: Vec::new(),
         });
         let now = OffsetDateTime::now_utc();
         let none = String::new;
-        let log =
-            NewConnectionLog::blocked_query(1, 1, none(), none(), now, none(), Some(run.clone()));
+        let log = NewConnectionLog::blocked_query(
+            1,
+            1,
+            none(),
+            none(),
+            now,
+            none(),
+            Some(origin.clone()),
+        );
         store.insert_connection_logs(&[log]).expect("a connection");
         let signatures = || {
             let page = store.query_connection_logs(&ConnectionLogQuery::default());
-            let recorded = page.expect("read").logs.remove(0).script_run;
-            recorded.expect("its script").signatures.clone()
+            let recorded = page.expect("read").logs.remove(0).origin;
+            recorded.expect("its origin").signatures.clone()
         };
         let stopping = CancellationToken::new();
         stopping.cancel();
         let stopped = services.watch(&stopping);
-        stopped.script_seen(&run);
+        stopped.origin_seen(&origin);
         stopped.shutdown().await;
-        assert_eq!(signatures(), ScriptSignatures::default());
+        assert_eq!(signatures(), OriginSignatures::default());
 
         let running = services.watch(&CancellationToken::new());
-        assert!(running.script_seen(&run));
+        assert!(running.origin_seen(&origin));
         running.shutdown().await;
         assert_eq!(
             signatures().program.is_some(),
             antiwire_services::SIGNATURES_SUPPORTED
         );
-        assert!(!running.script_seen(&run));
+        assert!(!running.origin_seen(&origin));
     }
 }

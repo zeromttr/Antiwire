@@ -1,7 +1,11 @@
 use std::time::Instant;
 
+use antiwire_policy::AppIdentity;
+use antiwire_store::{Script, ScriptKind};
 use netmetrics::Launch;
 
+use super::super::normalize_process_name;
+use super::super::path::executable_name;
 use super::*;
 use crate::test_support::{NO_SUCH_PID, app_path, process, timestamp_of};
 
@@ -40,8 +44,12 @@ impl Reported {
         self.0.owners().report_launch(pid, launch, Instant::now());
     }
 
-    fn run_of(&self, owner: &Owner) -> Option<Arc<ScriptRun>> {
-        self.0.script_run_of(owner)
+    fn origin_of(&self, owner: &Owner) -> Option<Arc<Origin>> {
+        self.0.origin_of(owner)
+    }
+
+    fn script_of(&self, owner: &Owner) -> Option<Script> {
+        self.origin_of(owner)?.script.clone()
     }
 }
 
@@ -50,9 +58,9 @@ fn script_path(name: &str) -> String {
     app_path("").replace(".exe", name)
 }
 
-fn parent(executable: &str, script: &str) -> ScriptParent {
-    ScriptParent {
-        name: super::super::normalize_process_name(&executable_name(executable)),
+fn parent(executable: &str, script: &str) -> OriginParent {
+    OriginParent {
+        name: normalize_process_name(&executable_name(executable)),
         path: executable.to_owned(),
         script: script.to_owned(),
     }
@@ -67,23 +75,55 @@ fn a_script_is_named_with_the_processes_that_led_to_it() {
     reported.start(2, &shell, "pwsh -NoLogo -File build.ps1 --token hunter2");
     let owner = reported.start(3, &bun, &format!(r#"bun run "{script}" --key hunter2"#));
 
-    let run = reported.run_of(&owner).expect("a script");
+    let origin = reported.origin_of(&owner).expect("an origin");
     assert_eq!(
-        *run,
-        ScriptRun {
+        *origin,
+        Origin {
             program: bun,
-            script: Script {
+            script: Some(Script {
                 runtime: "bun".to_owned(),
                 kind: ScriptKind::File,
                 name: "test.mjs".to_owned(),
                 path: script,
-            },
+            }),
             parents: vec![parent(&shell, "build.ps1"), parent(&terminal, "")],
         }
     );
-    assert!(!format!("{run:?}").contains("hunter2"));
-    let again = reported.run_of(&owner).expect("a script");
-    assert!(Arc::ptr_eq(&run, &again), "it is remembered");
+    assert!(!format!("{origin:?}").contains("hunter2"));
+    let again = reported.origin_of(&owner).expect("an origin");
+    assert!(Arc::ptr_eq(&origin, &again), "it is remembered");
+}
+
+/// What started a program is told beside it, and never in its place.
+#[test]
+fn a_program_that_runs_no_script_keeps_its_name_and_has_its_parents() {
+    let reported = Reported::new();
+    let (explorer, app) = (app_path("explorer"), app_path("t3code"));
+    reported.start(1, &explorer, "explorer");
+    let owner = reported.start(2, &app, "t3code --token hunter2");
+    let expected = Origin {
+        program: app.clone(),
+        script: None,
+        parents: vec![parent(&explorer, "")],
+    };
+    assert_eq!(reported.origin_of(&owner).as_deref(), Some(&expected));
+    let name = normalize_process_name(&executable_name(&app));
+    assert_eq!(
+        reported.0.identity_of(&owner),
+        AppIdentity::program(app, name),
+        "the traffic is its own"
+    );
+}
+
+/// The parent of Explorer has ended before anyone could be told of it.
+#[test]
+fn a_chain_ends_where_a_parent_is_not_known_any_more() {
+    let reported = Reported::new();
+    let first = reported.start(1, &app_path("explorer"), "explorer");
+    assert_eq!(reported.origin_of(&first), None);
+    let owner = reported.start(2, &app_path("app"), "app");
+    let origin = reported.origin_of(&owner).expect("an origin");
+    assert_eq!(origin.parents, [parent(&app_path("explorer"), "")]);
 }
 
 /// A host process is named by what it hosts, and its path stays that of a file.
@@ -96,13 +136,13 @@ fn a_parent_that_hosts_others_keeps_its_path() {
     let hosted = "Schedule (svchost.exe)";
     reported.0.label(pid, &format!("{host}::Schedule"), hosted);
     let owner = reported.start(2, &app_path("node"), "node a.js");
-    let run = reported.run_of(&owner).expect("a script");
-    let expected = ScriptParent {
+    let origin = reported.origin_of(&owner).expect("an origin");
+    let expected = OriginParent {
         name: hosted.to_owned(),
         path: host,
         script: String::new(),
     };
-    assert_eq!(run.parents, [expected]);
+    assert_eq!(origin.parents, [expected]);
 }
 
 #[test]
@@ -112,12 +152,13 @@ fn a_program_built_from_a_script_is_named_by_what_built_it() {
     let built = app_path("go-build1/exe/main");
     reported.start(1, &app_path("go"), &format!("go run {script}"));
     let owner = reported.start(2, &built, "main x.go");
-    let run = reported.run_of(&owner).expect("a script");
+    let origin = reported.origin_of(&owner).expect("an origin");
+    let found = origin.script.as_ref().expect("a script");
     assert_eq!(
-        (run.script.runtime.as_str(), run.script.path.as_str()),
+        (found.runtime.as_str(), found.path.as_str()),
         ("go", script.as_str())
     );
-    assert_eq!(run.program, built);
+    assert_eq!(origin.program, built);
 
     let reported = Reported::new();
     let built = app_path("rust-script/binaries/release/fetch_63007e22");
@@ -125,9 +166,9 @@ fn a_program_built_from_a_script_is_named_by_what_built_it() {
     let line = format!("rust-script -d time {script} --key hunter2");
     reported.start(1, &app_path("rust-script"), &line);
     let owner = reported.start(2, &built, "fetch_63007e22 --key hunter2");
-    let run = reported.run_of(&owner).expect("a script");
+    let found = reported.script_of(&owner).expect("a script");
     assert_eq!(
-        (run.script.runtime.as_str(), run.script.path.as_str()),
+        (found.runtime.as_str(), found.path.as_str()),
         ("rust", script.as_str())
     );
 
@@ -135,7 +176,7 @@ fn a_program_built_from_a_script_is_named_by_what_built_it() {
     alone.start(1, &app_path("explorer"), "explorer");
     let owner = alone.start(2, &built, "main");
     assert_eq!(
-        alone.run_of(&owner),
+        alone.script_of(&owner),
         None,
         "nothing says what it was built from"
     );
@@ -149,12 +190,13 @@ fn a_part_of_an_app_is_named_by_what_started_it() {
     let part = "electron --type=utility --utility-sub-type=network";
     reported.start(1, &electron, &format!("electron {script} hunter2"));
     let owner = reported.start(2, &electron, part);
-    let run = reported.run_of(&owner).expect("a script");
-    assert_eq!(run.script.path, script);
-    assert_eq!(run.parents, [parent(&electron, "main.js")]);
+    let origin = reported.origin_of(&owner).expect("an origin");
+    let found = origin.script.as_ref().expect("a script");
+    assert_eq!(found.path, script);
+    assert_eq!(origin.parents, [parent(&electron, "main.js")]);
 
     let owner = reported.start(3, &electron, part);
-    assert_eq!(reported.run_of(&owner), None, "a part of a part");
+    assert_eq!(reported.script_of(&owner), None, "a part of a part");
 }
 
 #[test]
@@ -162,7 +204,7 @@ fn only_a_runtime_that_runs_something_has_a_script() {
     let reported = Reported::new();
     let script = |number, program: &str, line| {
         let owner = reported.start(number, &app_path(program), line);
-        reported.run_of(&owner).map(|run| run.script.clone())
+        reported.script_of(&owner)
     };
     assert_eq!(script(1, "app", "app test.mjs"), None);
     assert_eq!(script(2, "node", "node --version"), None);
@@ -175,16 +217,11 @@ fn only_a_runtime_that_runs_something_has_a_script() {
 fn what_cannot_be_read_yet_is_asked_for_again() {
     let reported = Reported::new();
     let node = app_path("node");
-    let owner = reported.start_unread(1, &node);
-    assert_eq!(reported.run_of(&owner), None);
-    reported.launch(1, "node late.js");
-    assert_eq!(
-        reported
-            .run_of(&owner)
-            .map(|run| run.script.name.clone())
-            .as_deref(),
-        Some("late.js")
-    );
+    let owner = reported.start_unread(2, &node);
+    assert_eq!(reported.origin_of(&owner), None);
+    reported.launch(2, "node late.js");
+    let script = reported.script_of(&owner).expect("a script");
+    assert_eq!(script.name, "late.js");
 }
 
 /// Netmet reports how a process was started after the process itself.
@@ -195,15 +232,17 @@ fn a_built_program_is_asked_for_again_until_its_starter_is_known() {
     reported.start_unread(1, &app_path("go"));
     let owner = reported.start_unread(2, &app_path("go-build1/exe/late"));
     assert_eq!(
-        reported.run_of(&owner),
+        reported.origin_of(&owner),
         None,
         "nothing says what started it"
     );
     reported.launch(2, "late");
-    assert_eq!(reported.run_of(&owner), None, "nor what that was to run");
+    let origin = reported.origin_of(&owner).expect("an origin");
+    assert_eq!(origin.script, None, "nor what that was to run");
+    assert_eq!(origin.parents, [parent(&app_path("go"), "")]);
     reported.launch(1, &format!("go run {script}"));
-    let run = reported.run_of(&owner).expect("a script");
-    assert_eq!(run.script.path, script);
+    let found = reported.script_of(&owner).expect("a script");
+    assert_eq!(found.path, script);
 }
 
 #[test]
@@ -213,49 +252,6 @@ fn a_chain_of_processes_ends() {
         .map(|number| reported.start(number, &app_path("sh"), "sh a.sh"))
         .last()
         .expect("the last");
-    let run = reported.run_of(&owner).expect("a script");
-    assert_eq!(run.parents.len(), MAX_SCRIPT_PARENTS);
-}
-
-#[test]
-fn a_file_is_found_from_the_folder_of_its_process() {
-    let at = |file: &str, directory: Option<&str>| located(file, || directory.map(PathBuf::from));
-    let (folder, up) = if cfg!(windows) {
-        (r"C:\work\app", r"C:\work\x.js")
-    } else {
-        ("/work/app", "/work/x.js")
-    };
-    let inside = Path::new(folder).join("src").join("x.js");
-    let inside = inside.to_str().expect("text");
-    assert_eq!(at("./src/x.js", Some(folder)), inside);
-    assert_eq!(at("../x.js", Some(folder)), up);
-    assert_eq!(at(".", Some(folder)), folder);
-    assert_eq!(at(up, Some(folder)), up);
-    assert_eq!(at("x.js", None), "x.js", "as far as it is known");
-    assert_eq!(at("/c/x.sh", None), "/c/x.sh");
-    assert_eq!(
-        at("https://user:hunter2@a.test/b/x.ts?token=hunter2#c", None),
-        "https://a.test/b/x.ts"
-    );
-}
-
-#[test]
-fn a_script_with_no_name_is_none_and_names_are_kept_short() {
-    let named = |given| named("node", given, || None).map(|script| script.name);
-    assert_eq!(named(Given::File(" ".to_owned())), None);
-    assert_eq!(named(Given::File(".".to_owned())), None);
-    assert_eq!(named(Given::Task("\u{1}".to_owned())), None);
-    assert_eq!(
-        named(Given::Task("d\nev".to_owned())).as_deref(),
-        Some("dev")
-    );
-    let long = "x".repeat(sanitize::MAX_NAME_CHARS + 1);
-    assert_eq!(
-        named(Given::Module(long)).map(|name| name.len()),
-        Some(sanitize::MAX_NAME_CHARS)
-    );
-    assert_eq!(
-        named(Given::Package("git+https://t0ken@a.test/x".to_owned())).as_deref(),
-        Some("git+https://a.test/x")
-    );
+    let origin = reported.origin_of(&owner).expect("an origin");
+    assert_eq!(origin.parents.len(), MAX_ORIGIN_PARENTS);
 }

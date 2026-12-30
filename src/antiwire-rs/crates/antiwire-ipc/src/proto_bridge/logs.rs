@@ -1,7 +1,7 @@
 //! Connection log, application summary, and log request conversions.
 
+use super::origins::PageOrigins;
 use super::scalars::{i32_to_u32, i64_to_u64};
-use super::scripts::script_run_to_proto;
 use super::timestamps::{datetime_to_unix_secs, time_window_from_proto};
 use std::collections::HashMap;
 use std::hash::BuildHasher;
@@ -84,21 +84,32 @@ pub(crate) fn log_page_to_response<S: BuildHasher>(
     page: ConnectionLogPage,
     apps: &HashMap<i32, Application, S>,
 ) -> LogResponse {
-    let logs: Vec<TrafficEvent> = page
+    let mut origins = PageOrigins::default();
+    let places: Vec<u32> = page
+        .logs
+        .iter()
+        .map(|log| origins.place_of(log.origin.as_ref()))
+        .collect();
+    let origins = origins.into_proto();
+    let logs = page
         .logs
         .into_iter()
-        .map(|log| connection_log_to_traffic_event(log, apps))
+        .zip(places)
+        .map(|(log, origin)| connection_log_to_traffic_event(log, origin, apps))
         .collect();
 
     LogResponse {
         logs,
+        origins,
         total_count: u32::try_from(page.total_count).unwrap_or(u32::MAX),
         blocked_count: u32::try_from(page.blocked_count).unwrap_or(u32::MAX),
     }
 }
 
+/// `origin` is the place of what `log` came from in the page.
 pub(super) fn connection_log_to_traffic_event<S: BuildHasher>(
     log: ConnectionLog,
+    origin: u32,
     apps: &HashMap<i32, Application, S>,
 ) -> TrafficEvent {
     let app = apps.get(&log.app_id);
@@ -137,7 +148,7 @@ pub(super) fn connection_log_to_traffic_event<S: BuildHasher>(
         app_id: app
             .filter(|app| app.kind == AppKind::Program)
             .map_or(0, |app| app.id),
-        script_run: log.script_run.as_deref().map(script_run_to_proto),
+        origin,
     }
 }
 

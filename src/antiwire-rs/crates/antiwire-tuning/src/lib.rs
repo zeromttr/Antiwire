@@ -39,10 +39,11 @@ pub const HOST_LABEL_CACHE_TTL_MS: u64 = 60 * 60_000;
 /// most, so a busy host does not evict live flows' labels and ask the service
 /// database again for each.
 pub const HOST_LABEL_CACHE_CAP: u64 = 65_536;
-/// Processes whose script is remembered. Reading it again takes the system a few milliseconds.
-pub const SCRIPT_RUN_CACHE_CAP: u64 = 16_384;
-/// How many of the processes that led to a script are named, the nearest first.
-pub const MAX_SCRIPT_PARENTS: usize = 8;
+/// Processes whose origin is remembered: more than use the network at once. Each is about a
+/// kilobyte, and finding it out again takes the system well under a millisecond.
+pub const ORIGIN_CACHE_CAP: u64 = 4_096;
+/// How many of the processes that led to a program are named, the nearest first.
+pub const MAX_ORIGIN_PARENTS: usize = 8;
 
 // ---- FlowTracker ----
 pub const FLOW_EVENT_QUEUE_CAPACITY: usize = 8192;

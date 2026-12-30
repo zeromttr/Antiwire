@@ -154,11 +154,13 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
     print_top_rows(&writes);
 }
 
-/// Each script sends one datagram and ends, so nothing is left to ask by the time its
+/// Each process sends one datagram and ends, so nothing is left to ask by the time its
 /// connection is heard of. The addresses are of a network for documentation (RFC 5737).
 #[test]
 #[ignore = "requires Windows sudo; starts a real kernel ETW session"]
-fn a_script_that_ends_at_once_is_named_with_what_started_it() {
+fn a_process_that_ends_at_once_is_named_with_its_script_and_what_started_it() {
+    /// Where `curl`, a program that runs no script, sends its datagram.
+    const PLAIN: &str = "192.0.2.4";
     let folder = tempfile::tempdir().expect("tempdir");
     let scripts = [
         (
@@ -199,35 +201,41 @@ fn a_script_that_ends_at_once_is_named_with_what_started_it() {
                 println!("{runtime} is not installed");
             }
         }
+        // It ends without an answer, which fails it.
+        Command::new("curl")
+            .args(["--silent", "--max-time", "1", &format!("tftp://{PLAIN}/x")])
+            .status()
+            .expect("it is a part of Windows");
         std::thread::sleep(Duration::from_secs(3));
     });
 
     assert_eq!(ran[0].0, "powershell", "it is a part of Windows");
     let this = std::env::current_exe().expect("this program");
     let logs = recorded.logs();
-    for (runtime, name, address, path) in ran {
-        let log = logs
-            .iter()
-            .find(|log| log.dst_ip == address)
-            .unwrap_or_else(|| panic!("no connection of {name}"));
-        let run = &log
-            .script_run
-            .as_ref()
-            .unwrap_or_else(|| panic!("{name} is not named"))
-            .run;
-        println!("{name}: {run:?}");
-        let script = &run.script;
-        assert_eq!((&*script.runtime, &*script.name), (runtime, name));
-        assert_eq!(Path::new(&script.path), path);
+    let origin_of = |address| {
+        let log = logs.iter().find(|log| log.dst_ip == address);
+        let log = log.unwrap_or_else(|| panic!("no connection to {address}"));
+        let origin = log.origin.as_ref();
+        let origin = &origin.unwrap_or_else(|| panic!("{log:?} has none")).origin;
+        println!("{}: {origin:?}", log.app_path);
+        assert_eq!(origin.program, log.app_path, "it is filed under itself");
         // A launcher can be in between, as that of a Python environment is.
         assert!(
-            run.parents
+            origin
+                .parents
                 .iter()
                 .any(|parent| Path::new(&parent.path) == this),
-            "{name} was started by {:?}",
-            run.parents
+            "this program is not in {:?}",
+            origin.parents
         );
+        origin
+    };
+    for (runtime, name, address, path) in ran {
+        let script = origin_of(address).script.as_ref().expect("its script");
+        assert_eq!((&*script.runtime, &*script.name), (runtime, name));
+        assert_eq!(Path::new(&script.path), path);
     }
+    assert_eq!(origin_of(PLAIN).script, None);
 }
 
 fn drain_bridge(

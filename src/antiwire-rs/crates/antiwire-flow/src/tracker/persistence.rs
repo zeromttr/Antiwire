@@ -119,7 +119,7 @@ impl<S: FlowStore> FlowTracker<S> {
             live.persisted_received = flow.bytes_received;
             live.db_row_created = true;
             live.persisted_app_id = flow.owner.app_id;
-            live.persisted_script_run.clone_from(&flow.owner.script_run);
+            live.persisted_origin.clone_from(&flow.owner.origin);
             live.persisted_domain = log.dst_domain.clone();
             drop(active);
             // Enrichment uses lifetime totals to distinguish transferred traffic
@@ -218,14 +218,14 @@ impl<S: FlowStore> FlowTracker<S> {
             is_close: false,
             // Set, as the bytes are, by `set_to_unwritten`.
             updates: 1,
-            script_run: flow.owner.script_run.clone(),
+            origin: flow.owner.origin.clone(),
         }
     }
 }
 
 /// Whether the row of `flow` names another owner than the flow has now.
 fn owner_changed(flow: &ActiveFlow) -> bool {
-    flow.persisted_app_id != flow.owner.app_id || flow.persisted_script_run != flow.owner.script_run
+    flow.persisted_app_id != flow.owner.app_id || flow.persisted_origin != flow.owner.origin
 }
 
 /// The bytes `flow` has sent and received that have not been handed over.

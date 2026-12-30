@@ -1,5 +1,4 @@
-//! Names the script a process runs, when its program is a runtime of a scripting language,
-//! and the processes that led to it.
+//! Names the script a process runs, when its program is a runtime of a scripting language.
 //!
 //! It is read from the command line, which whoever starts a process chooses, so it is a label
 //! and no identity: see [`Script`]. The rest of the command line may hold secrets, and is
@@ -9,60 +8,13 @@ mod options;
 mod runtimes;
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
-use antiwire_store::{Script, ScriptKind, ScriptParent, ScriptRun};
-use antiwire_tuning::{MAX_SCRIPT_PARENTS, SCRIPT_RUN_CACHE_CAP};
-use moka::policy::EvictionPolicy;
-use moka::sync::Cache;
-use netmetrics::Owner;
+use antiwire_store::{Script, ScriptKind};
 
-use super::ProcessIdentities;
 use super::launch::Started;
 use super::path::executable_name;
 use crate::sanitize;
 use runtimes::Runtime;
-
-/// The scripts of the processes asked for, by [`ProcessIdentities`].
-pub(super) struct ScriptRuns {
-    runs: Cache<RunKey, Option<Arc<ScriptRun>>>,
-}
-
-/// A process: its PID and creation time, and its program, which it can change on Unix.
-type RunKey = (u32, u64, String);
-
-impl ScriptRuns {
-    pub(super) fn new() -> Self {
-        Self {
-            runs: Cache::builder()
-                .max_capacity(SCRIPT_RUN_CACHE_CAP)
-                .eviction_policy(EvictionPolicy::lru())
-                .build(),
-        }
-    }
-
-    /// The script `owner` runs, and what led to it. What could not be read is asked for again.
-    pub(super) fn run_of(
-        &self,
-        identities: &ProcessIdentities,
-        owner: &Owner,
-    ) -> Option<Arc<ScriptRun>> {
-        let Owner::Process(process) = owner else {
-            return None;
-        };
-        let executable = &process.identity.executable;
-        // Most programs are no runtime, and nothing is asked about them.
-        runtimes::runtime_at(executable).or_else(|| runtimes::builder_of(executable))?;
-        let key = (process.pid, owner.start_ts()?, executable.clone());
-        if let Some(run) = self.runs.get(&key) {
-            return run;
-        }
-        let started = Started::new(identities.owners(), process.clone());
-        let run = run(&started, identities).ok()?.map(Arc::new);
-        self.runs.insert(key, run.clone());
-        run
-    }
-}
 
 /// What a runtime was told to run, as its command line puts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,64 +34,40 @@ enum Given {
 }
 
 /// How a process was started cannot be read, or not yet.
-struct Unread;
+pub(super) struct Unread;
 
 /// The script `process` runs, or `None` when it runs none.
-fn run(process: &Started<'_>, identities: &ProcessIdentities) -> Result<Option<ScriptRun>, Unread> {
+pub(super) fn script_of(process: &Started<'_>) -> Result<Option<Script>, Unread> {
     let executable = &process.process().identity.executable;
-    let script = match runtimes::runtime_at(executable) {
-        Some(runtime) => match given(process, runtime)? {
-            Some(Given::Part) => script_of_starter(process, runtime)?,
-            given => given.and_then(|given| named(runtime.name, given, || process.directory())),
-        },
-        None => match runtimes::builder_of(executable) {
-            Some(builder) => script_of_starter(process, builder)?,
-            None => None,
-        },
-    };
-    Ok(script.map(|script| ScriptRun {
-        program: sanitize::trimmed(executable, sanitize::MAX_PATH_CHARS),
-        script,
-        parents: parents(process, identities),
-    }))
-}
-
-/// The processes that led to `process`, the nearest first.
-fn parents(process: &Started<'_>, identities: &ProcessIdentities) -> Vec<ScriptParent> {
-    std::iter::successors(process.parent(), Started::parent)
-        .take(MAX_SCRIPT_PARENTS)
-        .map(|parent| {
-            let app = identities.identity_of(&Owner::from(parent.process().clone()));
-            let executable = &parent.process().identity.executable;
-            let script = runtimes::runtime_at(executable)
-                .and_then(|runtime| script_given(&parent, runtime).ok()?);
-            ScriptParent {
-                // The path of a host process says what it hosts, as its name does.
-                path: app.executable().map_or_else(String::new, |_| {
-                    sanitize::trimmed(executable, sanitize::MAX_PATH_CHARS)
-                }),
-                name: app.name,
-                script: script.map_or_else(String::new, |script| script.name),
-            }
-        })
-        .collect()
+    // Most programs are no runtime, and nothing is asked about them.
+    if let Some(runtime) = runtimes::runtime_at(executable) {
+        return match given(process, runtime)? {
+            Some(Given::Part) => script_of_starter(process, runtime),
+            given => Ok(given.and_then(|given| script_from(process, runtime, given))),
+        };
+    }
+    match runtimes::builder_of(executable) {
+        Some(builder) => script_of_starter(process, builder),
+        None => Ok(None),
+    }
 }
 
 /// The script of the process that started `process`, when that is the same `runtime`.
 fn script_of_starter(process: &Started<'_>, runtime: &Runtime) -> Result<Option<Script>, Unread> {
     let parent = process.parent().ok_or(Unread)?;
     match runtimes::runtime_at(&parent.process().identity.executable) {
-        Some(starter) if starter.name == runtime.name => script_given(&parent, starter),
+        Some(starter) if starter.name == runtime.name => {
+            Ok(given(&parent, starter)?.and_then(|given| script_from(&parent, starter, given)))
+        }
         _ => Ok(None),
     }
 }
 
-/// The script `process` was given as `runtime`, or `None` when it was given none.
-fn script_given(process: &Started<'_>, runtime: &Runtime) -> Result<Option<Script>, Unread> {
-    let given = given(process, runtime)?;
-    Ok(given.and_then(|given| named(runtime.name, given, || process.directory())))
+fn script_from(process: &Started<'_>, runtime: &Runtime, given: Given) -> Option<Script> {
+    named(runtime.name, given, || process.directory())
 }
 
+/// What `process`, a `runtime`, was given to run, or `None` when that is nothing.
 fn given(process: &Started<'_>, runtime: &Runtime) -> Result<Option<Given>, Unread> {
     let arguments = process.arguments(runtime.split).ok_or(Unread)?;
     Ok(runtime.given(&arguments))

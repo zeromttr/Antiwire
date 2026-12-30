@@ -95,7 +95,7 @@ fn a_records_own_path_wins_over_the_applications_current_path() {
         blocklist_names: String::new(),
         closed_at: None,
         is_active: false,
-        script_run: None,
+        origin: None,
     };
     let app = Application {
         id: 7,
@@ -107,7 +107,7 @@ fn a_records_own_path_wins_over_the_applications_current_path() {
     };
     let apps = HashMap::from([(7, app.clone())]);
 
-    let event = connection_log_to_traffic_event(log.clone(), &apps);
+    let event = connection_log_to_traffic_event(log.clone(), 0, &apps);
     assert_eq!(event.app_path, r"C:\Apps\App-1.0\App.exe");
     assert_eq!(event.app_id, 7);
 
@@ -116,7 +116,7 @@ fn a_records_own_path_wins_over_the_applications_current_path() {
         kind: AppKind::System,
         ..app
     };
-    let event = connection_log_to_traffic_event(log.clone(), &HashMap::from([(7, system)]));
+    let event = connection_log_to_traffic_event(log.clone(), 0, &HashMap::from([(7, system)]));
     assert_eq!(event.app_id, 0);
 
     // A row the migration could not place falls back to the current path.
@@ -124,7 +124,7 @@ fn a_records_own_path_wins_over_the_applications_current_path() {
         app_path: String::new(),
         ..log
     };
-    let event = connection_log_to_traffic_event(unplaced, &apps);
+    let event = connection_log_to_traffic_event(unplaced, 0, &apps);
     assert_eq!(event.app_path, r"C:\Apps\App-2.0\App.exe");
 }
 

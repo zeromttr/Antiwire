@@ -14,8 +14,9 @@ use antiwire_geo::{GeoIpLookup, OuiResolver};
 use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_services::{
-    ApplicationHistoryService, DomainServices, DomainServicesParts, LookupClients, ProgramChecks,
-    ProgramUseService, RuleService, ScriptSignatureService, ServiceContext, SignerChangeService,
+    ApplicationHistoryService, DomainServices, DomainServicesParts, LookupClients,
+    OriginSignatureService, ProgramChecks, ProgramUseService, RuleService, ServiceContext,
+    SignerChangeService,
 };
 use antiwire_store::{DaemonSetting, SettingsFeed, Store};
 use antiwire_tuning::{DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, UPDATE_CHECK_INTERVAL_HOURS};
@@ -118,7 +119,7 @@ impl ProgramServices {
             &uses,
             Arc::clone(&rules),
             Arc::clone(&changes),
-            ScriptSignatureService::new(Arc::clone(store), checks),
+            OriginSignatureService::new(Arc::clone(store), checks),
             shutdown,
         );
         Self {

@@ -1,4 +1,4 @@
-//! What script a connection was made by, and how that was started.
+//! What a connection came from: a program, the script it ran, and what started it.
 
 use super::RecordedSignature;
 
@@ -61,39 +61,43 @@ pub struct Script {
     pub path: String,
 }
 
-/// A script that was run, and the processes that led to it.
+/// What a connection came from.
+///
+/// Like a [`Script`] this is what the processes say of themselves. On Windows whoever starts a
+/// process can name another as its parent.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ScriptRun {
-    /// The executable that made the connection. It is not always the runtime: what `go run`
-    /// builds is a program of its own.
+pub struct Origin {
+    /// The executable that made the connection. It is not always the runtime of the script:
+    /// what `go run` builds is a program of its own.
     pub program: String,
-    pub script: Script,
+    /// The script it ran. `None` when it ran none, or that could not be told.
+    pub script: Option<Script>,
     /// The processes it was started by, the nearest first, as far as they are known.
-    pub parents: Vec<ScriptParent>,
+    pub parents: Vec<OriginParent>,
 }
 
-/// A process in the chain that led to a script.
+/// A process in the chain that led to a program.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ScriptParent {
+pub struct OriginParent {
     pub name: String,
     pub path: String,
     /// The name of the script it was running itself. Empty when it ran none.
     pub script: String,
 }
 
-/// The signatures of what took part in a [`ScriptRun`], each `None` when it was not checked or
+/// The signatures of what took part in an [`Origin`], each `None` when it was not checked or
 /// could not be told.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ScriptSignatures {
+pub struct OriginSignatures {
     pub program: Option<RecordedSignature>,
     pub script: Option<RecordedSignature>,
-    /// As many as the run has parents, in the same order.
+    /// As many as the origin has parents, in the same order.
     pub parents: Vec<Option<RecordedSignature>>,
 }
 
-/// A [`ScriptRun`] as it is on record.
+/// An [`Origin`] as it is on record.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordedScriptRun {
-    pub run: ScriptRun,
-    pub signatures: ScriptSignatures,
+pub struct RecordedOrigin {
+    pub origin: Origin,
+    pub signatures: OriginSignatures,
 }

@@ -43,6 +43,11 @@ impl<'a> Started<'a> {
             .as_ref()
     }
 
+    /// Whether how it was started is known at all. It may be reported yet when it is not.
+    pub(super) fn is_known(&self) -> bool {
+        self.reported.is_some() || self.running().is_some()
+    }
+
     /// Its command line, where that is one string: on Windows.
     pub(super) fn command_line(&self) -> Option<&str> {
         let reported = self

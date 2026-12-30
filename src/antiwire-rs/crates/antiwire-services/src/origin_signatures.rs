@@ -1,27 +1,27 @@
-//! Who signed the scripts that make connections, and the programs that led to them.
+//! Who signed the programs and scripts that make connections, and the programs that led to them.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use antiwire_store::{RecordedSignature, Script, ScriptRun, ScriptSignatures, Store, StoreError};
+use antiwire_store::{Origin, OriginSignatures, RecordedSignature, Script, Store, StoreError};
 
 use crate::program_checks::ProgramChecks;
 use crate::recorded_signature::Conclusion;
 
-/// Records the signatures of what took part in the run of a script.
-pub struct ScriptSignatureService {
+/// Records the signatures of what took part in the origins of connections.
+pub struct OriginSignatureService {
     store: Arc<Store>,
     checks: Arc<ProgramChecks>,
 }
 
-impl ScriptSignatureService {
+impl OriginSignatureService {
     #[must_use]
     pub const fn new(store: Arc<Store>, checks: Arc<ProgramChecks>) -> Self {
         Self { store, checks }
     }
 
-    /// Records the signatures that the script of `run`, the program that ran it and those that
-    /// led to it have now.
+    /// Records the signatures that the program of `origin`, the script it ran and the programs
+    /// that led to it have now, where this system has signatures.
     ///
     /// Reads each of them whole, but for those that have not changed since they were last
     /// checked, so it can take seconds.
@@ -29,19 +29,24 @@ impl ScriptSignatureService {
     /// # Errors
     ///
     /// A store failure.
-    pub fn record(&self, run: &ScriptRun) -> Result<(), StoreError> {
-        let signatures = ScriptSignatures {
-            program: self.signature_of(&run.program),
-            script: can_be_signed(&run.script)
-                .then(|| self.signature_of(&run.script.path))
-                .flatten(),
-            parents: run
+    pub fn record(&self, origin: &Origin) -> Result<(), StoreError> {
+        if !crate::SIGNATURES_SUPPORTED {
+            return Ok(());
+        }
+        let script = origin
+            .script
+            .as_ref()
+            .filter(|script| can_be_signed(script));
+        let signatures = OriginSignatures {
+            program: self.signature_of(&origin.program),
+            script: script.and_then(|script| self.signature_of(&script.path)),
+            parents: origin
                 .parents
                 .iter()
                 .map(|parent| self.signature_of(&parent.path))
                 .collect(),
         };
-        self.store.record_script_signatures(run, &signatures)
+        self.store.record_origin_signatures(origin, &signatures)
     }
 
     /// The signature the file at `path` has now, or `None` when there is no path or that cannot
@@ -78,7 +83,7 @@ fn can_be_signed(script: &Script) -> bool {
 mod tests {
     use antiwire_code_signing::test_support::ScriptedSignatures;
     use antiwire_code_signing::{Finding, SignatureVerifier};
-    use antiwire_store::{ScriptKind, ScriptParent};
+    use antiwire_store::{OriginParent, ScriptKind};
 
     use super::*;
     use crate::program_checks::tests::checks_by;
@@ -94,32 +99,34 @@ mod tests {
         signatures.put_signed(RUNTIME, "Contoso");
         signatures.put_signed(TERMINAL, "Contoso");
         signatures.put(SCRIPT, Finding::Unsigned);
-        let service = ScriptSignatureService::new(
+        let service = OriginSignatureService::new(
             store,
             checks_by(Arc::clone(&signatures) as Arc<dyn SignatureVerifier>),
         );
-        let parent = |path: &str| ScriptParent {
+        let parent = |path: &str| OriginParent {
             name: String::new(),
             path: path.to_owned(),
             script: String::new(),
         };
-        let run = ScriptRun {
+        let origin = Origin {
             program: RUNTIME.to_owned(),
-            script: Script {
+            script: Some(Script {
                 runtime: "powershell".to_owned(),
                 kind: ScriptKind::File,
                 name: "build.ps1".to_owned(),
                 path: SCRIPT.to_owned(),
-            },
+            }),
             parents: vec![parent(TERMINAL), parent("")],
         };
         for _ in 0..2 {
-            service.record(&run).expect("record");
+            service.record(&origin).expect("record");
         }
         let expected: &[&str] = if cfg!(windows) {
             &[RUNTIME, SCRIPT, TERMINAL]
-        } else {
+        } else if crate::SIGNATURES_SUPPORTED {
             &[RUNTIME, TERMINAL]
+        } else {
+            &[]
         };
         assert_eq!(
             signatures.take_checked(),
