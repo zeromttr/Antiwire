@@ -7,7 +7,7 @@ use crate::test_support::{blocked_app, blocked_ip};
 
 /// What a scripted filter blocks. A test keeps a clone to look at it.
 #[derive(Clone, Default)]
-struct Scripted(Arc<Mutex<Script>>);
+pub(crate) struct Scripted(Arc<Mutex<Script>>);
 
 #[derive(Default)]
 struct Script {
@@ -22,12 +22,17 @@ impl Scripted {
         self.0.lock().expect("script")
     }
 
-    fn blocked(&self) -> Vec<(String, RuleDirection)> {
+    pub(crate) fn blocked(&self) -> Vec<(String, RuleDirection)> {
         self.state().blocked.clone().into_iter().collect()
     }
 
+    /// Whether it ended with its blocks in place.
+    pub(crate) fn left_installed(&self) -> bool {
+        self.state().left_installed
+    }
+
     /// Rules enforced by this filter, started.
-    fn rules(&self) -> ProgramRules {
+    pub(crate) fn rules(&self) -> ProgramRules {
         ProgramRules {
             filter: Some(Box::new(self.clone())),
             unsupported: None,
@@ -197,7 +202,7 @@ fn blocks_stay_only_when_they_are_to_be_kept() {
         let filter = Scripted::default();
         let mut rules = filter.rules();
         rules.stop(keep).expect("stop");
-        assert_eq!(filter.state().left_installed, keep);
+        assert_eq!(filter.left_installed(), keep);
         assert_eq!(Arc::strong_count(&filter.0), 1, "the filter is dropped");
         assert!(matches!(
             rules.set(1, block("/opt/app", RuleDirection::Both)),

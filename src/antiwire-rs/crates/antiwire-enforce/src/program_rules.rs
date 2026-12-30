@@ -24,6 +24,11 @@ mod host {
     pub(super) fn start(_: &str, _: bool) -> Result<Box<dyn super::ProgramFilter>, String> {
         Err(REASON.to_owned())
     }
+
+    #[expect(clippy::unnecessary_wraps, reason = "it can fail on the other hosts")]
+    pub(super) fn clear_leftover(_: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The direction of the traffic blocked of each program, by the path of its executable.
@@ -207,10 +212,9 @@ impl ProgramRules {
 }
 
 /// Ends the blocks a daemon left behind, which `prefix` names.
-#[cfg(target_os = "linux")]
 pub(crate) fn clear_leftover(prefix: &str) -> Result<()> {
     host::clear_leftover(prefix).map_err(EnforceError::InvalidOp)
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -10,8 +10,8 @@ use antiwire_policy::UserRule;
 #[cfg(test)]
 use antiwire_policy::{CountrySnapshot, RuleDirection, RuleSnapshot, TargetType, Verdict};
 
-use crate::firew::{self, FirewFilter};
-use crate::{DohBlock, EnforceError, EnforcementClient, FirewallFilter, Result, packet_filter};
+use crate::host_filter::{self, HostFilter};
+use crate::{DohBlock, EnforceError, EnforcementClient, FirewallFilter, Result};
 
 /// A prefix that names the rules of one test. No other test has it, and no daemon: a daemon
 /// removes every rule its prefix names when it stops, and so does a test.
@@ -41,15 +41,12 @@ impl HostFirewall {
     /// The client of a daemon with the data directory `data_dir`, not started yet. See
     /// [`EnforcementClient::try_new`].
     pub fn client(&self, data_dir: &Path) -> Result<EnforcementClient> {
-        EnforcementClient::with_filter(FirewFilter::new(
-            &self.prefix,
-            packet_filter::on_host(data_dir),
-        ))
+        EnforcementClient::with_filter(HostFilter::on_host(&self.prefix, data_dir))
     }
 
     /// Cleans up after a daemon that died. See [`crate::purge_ephemeral_rules`].
     pub fn purge_ephemeral_rules(&self, data_dir: &Path) -> Result<()> {
-        firew::purge_rules(&self.prefix, data_dir, false)
+        host_filter::purge_rules(&self.prefix, data_dir, false)
     }
 }
 

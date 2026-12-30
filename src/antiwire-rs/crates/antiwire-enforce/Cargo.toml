@@ -21,7 +21,7 @@ ipnet = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
-# For the mark on the resolver's sockets.
+# For the mark on the resolver's sockets, and to block programs.
 [target.'cfg(target_os = "linux")'.dependencies]
 netmetrics = { workspace = true }
 

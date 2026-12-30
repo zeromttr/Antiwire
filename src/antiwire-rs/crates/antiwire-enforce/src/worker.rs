@@ -8,8 +8,8 @@ use std::time::Duration;
 use antiwire_policy::UserRule;
 
 use crate::filter::{DohBlock, FirewallFilter};
-use crate::firew::FirewFilter;
-use crate::{EnforceError, MANAGER_PREFIX, Result, packet_filter};
+use crate::host_filter::HostFilter;
+use crate::{EnforceError, MANAGER_PREFIX, Result};
 
 const COMMAND_QUEUE_CAPACITY: usize = 256;
 
@@ -115,10 +115,7 @@ impl EnforcementClient {
     ///
     /// Returns an error if the worker thread cannot be created.
     pub fn try_new(data_dir: &Path) -> Result<Self> {
-        Self::spawn(FirewFilter::new(
-            MANAGER_PREFIX,
-            packet_filter::on_host(data_dir),
-        ))
+        Self::spawn(HostFilter::on_host(MANAGER_PREFIX, data_dir))
     }
 
     #[cfg(any(test, feature = "test-support"))]
