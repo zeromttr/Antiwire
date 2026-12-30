@@ -39,6 +39,45 @@ export interface ActiveApplication {
   topDestinations: string[];
   destinationCount: number;
   newestOpenedAt: number;
+  scripts: ActiveScript[];
+}
+
+export interface ActiveScript {
+  /** Not set for the connections of no known script. */
+  script?: Script | null;
+  connectionCount: number;
+  downloadRate: number;
+  uploadRate: number;
+  topDestinations: string[];
+  destinationCount: number;
+  newestOpenedAt: number;
+}
+
+/** `ScriptKind` by name; a number when the daemon sends a value this proto does not know. */
+export type ScriptKind = string | number;
+
+export interface ScriptParent {
+  name: string;
+  path: string;
+  script: string;
+  signatureStatus: SignatureStatus;
+  signer: string;
+}
+
+export interface Script {
+  name: string;
+  path: string;
+  runtime: string;
+  kind: ScriptKind;
+}
+
+export interface ScriptRun {
+  script?: Script | null;
+  scriptSignatureStatus: SignatureStatus;
+  scriptSigner: string;
+  programSignatureStatus: SignatureStatus;
+  programSigner: string;
+  parents: ScriptParent[];
 }
 
 export interface ActiveApplicationsResponse {
@@ -68,6 +107,8 @@ export interface TrafficEvent {
   closedAt: number;
   isActive: boolean;
   appId: number;
+  /** Set only on saved records of a runtime whose script is known. */
+  scriptRun?: ScriptRun | null;
 }
 
 export interface CountryStatisticsResponse {

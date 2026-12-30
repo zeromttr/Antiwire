@@ -2,6 +2,7 @@ import clsx from 'clsx';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '#lib/api/daemon.ts';
 import { AppAvatar } from '#lib/components/ui/AppAvatar.tsx';
+import { ConnectionOrigin } from '#lib/components/ui/ConnectionOrigin.tsx';
 import { ScrollFade } from '#lib/components/ui/ScrollFade.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import { formatBlocklistNames } from '#lib/models/blocklists.ts';
@@ -66,7 +67,9 @@ function BlockRow({
       <span className={styles.identity}>
         <span className={styles.target}>{displayText(blockedTarget(log))}</span>
         <span className={styles.origin}>
-          <span className={styles.app}>{displayText(log.applicationName)}</span>
+          <span className={styles.app}>
+            <ConnectionOrigin application={log.applicationName} script={log.scriptRun?.script} />
+          </span>
           {lists && <span className={styles.lists}>{displayText(lists)}</span>}
         </span>
       </span>

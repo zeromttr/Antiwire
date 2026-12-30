@@ -23,6 +23,8 @@ Antiwire is at version `0.1.2` and under active development.
 ## Features
 
 - Live traffic, active connections per application, and connection history.
+- The script behind a connection, such as `test.mjs` run through `bun`, with the processes that
+  started it and who signed them.
 - Firewall rules for domains, IP addresses, CIDR ranges, and countries, and on Windows for
   applications.
 - DNS filtering with encrypted upstreams (DoH, DoT, DoQ), optional community blocklists, and
@@ -116,6 +118,33 @@ system's DNS settings, and what Private Relay carries, Safari browsing for one, 
 
 The daemon needs Administrator or root. Without it, it still runs but cannot enforce rules or
 count traffic. When it falls back to a weaker collector, the app shows a degraded state.
+
+## Scripts
+
+A connection of a program that runs scripts is shown under the script, module, task or package it
+runs. The details of a connection list the processes that led to it, each with its signer on
+Windows and macOS. What `go run`, `nim r`, `crystal run` and, from a single file, `dotnet run`
+build is shown under its source. On Windows, so is what `zig run` builds, and what Cargo and
+`rust-script` build from a single file.
+
+| | Known |
+|---|---|
+| JavaScript | Node.js, Bun, Deno, Electron while an app is developed |
+| Shells | PowerShell, `cmd`, Bash, `sh`, Dash, Zsh, KornShell, fish, `tcsh`, Nushell, BusyBox |
+| Languages | Python, PyPy, Ruby, JRuby, Perl, PHP, Lua, R, Julia, Tcl, Dart, Swift, Haskell, Go, Nim, Zig, Crystal, Erlang, Elixir, Rust scripts |
+| Java and .NET | Java, Kotlin, Groovy and Clojure scripts, C# and F# scripts |
+| Automation | AutoHotkey, AutoIt, Windows Script Host, `mshta`, `regsvr32` scriptlets, `osascript` |
+
+- The name comes from the command line, which whoever starts a program chooses. Take it for a
+  label: a program can name a script that it does not run.
+- Rules apply to the runtime, not to the script. Blocking Bun blocks everything run with it.
+- Antiwire keeps the name and path of a script, and of the programs that led to it. It does not
+  keep the rest of a command line, nor code given on one: that is shown as inline code.
+- On Linux and macOS the command line is read from the running process, so a script that ends
+  right after it connects can be missed. There the connection shows the runtime alone.
+- Some scripts run inside a program whose command line does not name them. An extension of Visual
+  Studio Code is shown as that program, a Jupyter notebook as `ipykernel_launcher`, and a page
+  served by PHP-FPM as PHP-FPM.
 
 ## Changed signers
 

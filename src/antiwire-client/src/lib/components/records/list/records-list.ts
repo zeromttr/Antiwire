@@ -442,8 +442,8 @@ export function shouldRefreshSummaries(reason: string): boolean {
 }
 
 /**
- * Sortable columns, in table order. The Application column only appears for
- * "All applications": with one app selected every row would repeat it. Source
+ * Sortable columns, in table order. The Application column is left out where
+ * every row would repeat it (`RecordsWorkspace.showApplicationColumn`). Source
  * IP, state and country live in the record inspector instead.
  */
 export function recordsColumnDefs(

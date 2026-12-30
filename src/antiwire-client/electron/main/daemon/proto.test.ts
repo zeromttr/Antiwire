@@ -3,8 +3,8 @@ import path from 'node:path';
 import { applicationHistoryToDto } from '../dto/application-history';
 import { DECISIONS, signerChangeToDto } from '../dto/signer-changes';
 import { SETTINGS_FIELDS } from '../dto/settings';
-import { statsToDto } from '../dto/stats';
-import { domainLookupToDto } from '../dto/records';
+import { activeApplicationsToDto, statsToDto } from '../dto/stats';
+import { domainLookupToDto, logToDto } from '../dto/records';
 import type { UnaryRpcs } from './messages';
 import { loadService, type AnyMethod } from './proto';
 
@@ -96,6 +96,63 @@ describe('proto decoding', () => {
         ...signature,
         status: status === 0 ? 'unknown' : statuses[status]!.toLowerCase(),
       })),
+    });
+  });
+
+  it('reads the script of a connection, and every kind the proto has', () => {
+    const kinds = ['file', 'file', 'module', 'task', 'package', 'inline'];
+    const script = { name: 'test.mjs', path: 'C:\\work\\test.mjs', runtime: 'bun' };
+    const signers = { scriptSigner: '', programSigner: 'Example Ltd' };
+    const parent = { name: 'pwsh.exe', path: 'C:\\pwsh.exe', script: 'a.ps1', signer: 'Shell' };
+    const sent = kinds.map((_, kind) => ({
+      scriptRun: {
+        script: { ...script, kind },
+        ...signers,
+        programSignatureStatus: 1,
+        parents: [{ ...parent, signatureStatus: 3 }],
+      },
+    }));
+    const { logs } = roundTrip('GetConnectionLogs', { logs: [...sent, {}] });
+    expect(logs.map((log) => logToDto(log).scriptRun)).toEqual([
+      ...kinds.map((kind) => ({
+        script: { ...script, kind },
+        ...signers,
+        scriptSignatureStatus: 'unknown',
+        programSignatureStatus: 'verified',
+        parents: [{ ...parent, signatureStatus: 'unsigned' }],
+      })),
+      null,
+    ]);
+  });
+
+  it('reads an active application with what each of its scripts does', () => {
+    const traffic = {
+      connectionCount: 3,
+      downloadRate: 1_500,
+      uploadRate: 20,
+      topDestinations: ['a.example'],
+      destinationCount: 2,
+      newestOpenedAt: 1_700_000_000,
+    };
+    const app = { appName: 'Bun', appPath: 'C:\\bun.exe', ...traffic };
+    const script = { name: 'test.mjs', path: 'C:\\work\\test.mjs', runtime: 'bun' };
+    const reply = roundTrip('GetActiveApplications', {
+      applications: [
+        { ...app, scripts: [{ ...traffic, script: { ...script, kind: 1 } }, traffic] },
+      ],
+      available: true,
+    });
+    expect(activeApplicationsToDto(reply)).toEqual({
+      applications: [
+        {
+          ...app,
+          scripts: [
+            { ...traffic, script: { ...script, kind: 'file' } },
+            { ...traffic, script: null },
+          ],
+        },
+      ],
+      available: true,
     });
   });
 

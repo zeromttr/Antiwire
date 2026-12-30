@@ -2,6 +2,7 @@ import { api } from '#lib/api/daemon.ts';
 import {
   ACTIVE_APPS_BACKGROUND_POLL_MS,
   ACTIVE_APPS_POLL_MS,
+  activeRows,
   appendRateHistory,
   sameActiveApps,
   type ActiveAppsPage,
@@ -52,7 +53,7 @@ class ActiveAppsStore extends Reactive {
     return this.#page;
   }
 
-  /** Each listed application's recent throughput, one point per poll, keyed by `activeAppKey`. */
+  /** The recent throughput of each of `activeRows`, one point per poll, keyed by `activeRowKey`. */
   get history(): ReadonlyMap<string, readonly number[]> {
     return this.#history;
   }
@@ -64,7 +65,7 @@ class ActiveAppsStore extends Reactive {
 
   #apply(next: ActiveAppsPage) {
     const at = Date.now();
-    const history = appendRateHistory(this.#history, next.applications);
+    const history = appendRateHistory(this.#history, activeRows(next.applications));
     if (
       this.#page !== null &&
       sameActiveApps(this.#page, next, this.#fetchedAt, at) &&

@@ -15,6 +15,7 @@ import { memo, useEffect, useState, type KeyboardEvent } from 'react';
 import Button from '#lib/components/ui/Button.tsx';
 import Status from '#lib/components/ui/Status.tsx';
 import AppAvatar from '#lib/components/ui/AppAvatar.tsx';
+import ConnectionOrigin from '#lib/components/ui/ConnectionOrigin.tsx';
 import { api } from '#lib/api/daemon.ts';
 import { canMutateFirewallRule } from '#lib/components/firewall/rules/app-toggle.ts';
 import { getLocale } from '#lib/paraglide/runtime.js';
@@ -39,6 +40,7 @@ import {
 import { recordActionLabel } from './list/records-list';
 import RecordDnsRecords from './RecordDnsRecords';
 import RecordDomainLookup from './RecordDomainLookup';
+import RecordScript from './RecordScript';
 import RecordSubdomains from './RecordSubdomains';
 import {
   canTargetRecordRule,
@@ -97,6 +99,7 @@ export const RecordInspector = memo(function RecordInspector({
         : '';
   const blockedBy = tone === 'blocked' ? recordBlockedByText(record) : '';
   const exeName = recordExecutableName(record);
+  const script = record.scriptRun?.script;
   const title = recordDetailTitle(record);
 
   useEffect(() => {
@@ -245,8 +248,10 @@ export const RecordInspector = memo(function RecordInspector({
           </div>
           <div className={styles.app}>
             <AppAvatar name={record.applicationName} path={record.applicationPath} size={20} />
-            <span className={styles.appName}>{displayText(record.applicationName)}</span>
-            {exeName && exeName !== record.applicationName && (
+            <span className={styles.appName}>
+              <ConnectionOrigin application={record.applicationName} script={script} />
+            </span>
+            {!script && exeName && exeName !== record.applicationName && (
               <>
                 <span className={styles.sep} aria-hidden="true">
                   ·
@@ -345,6 +350,7 @@ export const RecordInspector = memo(function RecordInspector({
           </div>
         </dl>
 
+        <RecordScript record={record} />
         <RecordDomainLookup
           domain={record.domain}
           inferred={record.domainInferred}

@@ -47,6 +47,21 @@ function reverseName(address: string): string {
   return `${address.split('.').reverse().join('.')}.in-addr.arpa`;
 }
 
+/** `logs` by what `keyOf` says of each, in the order each key first comes up. */
+function groupLogs(
+  logs: readonly ConnectionLog[],
+  keyOf: (log: ConnectionLog) => string | undefined,
+): ConnectionLog[][] {
+  const groups = new Map<string | undefined, ConnectionLog[]>();
+  for (const log of logs) {
+    const key = keyOf(log);
+    const group = groups.get(key);
+    if (group) group.push(log);
+    else groups.set(key, [log]);
+  }
+  return [...groups.values()];
+}
+
 export function createPreviewBackend(clock = Date.now) {
   const started = clock();
   const fixtures = createFixtures(started);
@@ -173,24 +188,29 @@ export function createPreviewBackend(clock = Date.now) {
         // Live-looking sample: every preview app is connected, rates drift so
         // the list reorders, and one app opened a connection moments ago.
         const seconds = Math.max(0, (clock() - started) / 1000);
-        const byApp = new Map<string, ConnectionLog[]>();
-        for (const row of fixtures.logs) {
-          const rows = byApp.get(row.applicationName) ?? [];
-          rows.push(row);
-          byApp.set(row.applicationName, rows);
-        }
-        const applications = [...byApp.entries()].map(([name, rows], index) => {
+        const live = (rows: ConnectionLog[], index: number) => {
           const wave = 0.55 + 0.45 * Math.sin(seconds / 4 + index * 1.7);
           const destinations = [...new Set(rows.map((row) => row.domain || row.destinationIp))];
           return {
-            appName: name,
-            appPath: rows[0].applicationPath,
             connectionCount: 1 + ((index * 3) % 7),
             downloadRate: Math.round((index + 1) * 180_000 * wave),
             uploadRate: Math.round((index + 1) * 22_000 * wave),
             topDestinations: destinations.slice(0, 3),
             destinationCount: destinations.length,
             newestOpenedAt: Math.floor(clock() / 1000) - (index === 2 ? 20 : 600 + index * 90),
+          };
+        };
+        const byApp = groupLogs(fixtures.logs, (row) => row.applicationName);
+        const applications = byApp.map((rows, index) => {
+          const byScript = groupLogs(rows, (row) => row.scriptRun?.script.name);
+          return {
+            appName: rows[0].applicationName,
+            appPath: rows[0].applicationPath,
+            ...live(rows, index),
+            scripts: (byScript.length > 1 ? byScript : []).map((part, at) => ({
+              script: part[0].scriptRun?.script,
+              ...live(part, index + at),
+            })),
           };
         });
         return { applications, available: true };

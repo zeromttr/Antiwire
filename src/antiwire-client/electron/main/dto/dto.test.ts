@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import type { NotificationEvent, TrafficEvent } from '../daemon/messages';
+import type { NotificationEvent, ScriptRun, TrafficEvent } from '../daemon/messages';
 import { eventId, eventToDto, parseAlertId } from './alerts';
 import { applicationHistoryToDto, signatureStatusName } from './application-history';
 import {
@@ -91,7 +91,51 @@ const event: TrafficEvent = {
   appId: 12,
 };
 
+const script = {
+  name: '=test.mjs',
+  path: 'C:\\work\\=test.mjs',
+  runtime: 'bun',
+  kind: 'SCRIPT_KIND_FILE',
+};
+
+const scriptRun: ScriptRun = {
+  script,
+  scriptSignatureStatus: 'SIGNATURE_STATUS_UNSPECIFIED',
+  scriptSigner: '',
+  programSignatureStatus: 'SIGNATURE_STATUS_VERIFIED',
+  programSigner: 'Oven',
+  parents: [
+    {
+      name: 'pwsh.exe',
+      path: 'C:\\pwsh.exe',
+      script: 'build.ps1',
+      signatureStatus: 'SIGNATURE_STATUS_AD_HOC',
+      signer: '',
+    },
+  ],
+};
+
 describe('connection logs', () => {
+  it('names the script, and forwards nothing else the daemon may add to it', () => {
+    const extra = { commandLine: 'bun test.mjs --token secret' };
+    const parents = scriptRun.parents.map((parent) => ({ ...parent, ...extra }));
+    const sent = { ...scriptRun, ...extra, script: { ...script, ...extra }, parents };
+    expect(logToDto({ ...event, scriptRun: sent }).scriptRun).toEqual({
+      ...scriptRun,
+      script: { ...script, kind: 'file' },
+      scriptSignatureStatus: 'unknown',
+      programSignatureStatus: 'verified',
+      parents: [{ ...scriptRun.parents[0], signatureStatus: 'ad_hoc' }],
+    });
+    expect(logToDto({ ...event, scriptRun: null }).scriptRun).toBeNull();
+    expect(logToDto(event).scriptRun).toBeNull();
+  });
+
+  it('exports the script, with formulas in its name defused', () => {
+    const row = logsToCsv([logToDto({ ...event, scriptRun })]).split('\n')[1];
+    expect(row.endsWith(",false,'=test.mjs,file,C:\\work\\=test.mjs")).toBe(true);
+  });
+
   it('carries the source port and the application', () => {
     expect(logToDto(event).sourcePort).toBe(5000);
     expect(logToDto(event).applicationId).toBe(12);
@@ -130,14 +174,14 @@ describe('connection logs', () => {
     };
     const lines = logsToCsv([log]).split('\n');
     expect(lines[0]).toBe(
-      'application,domain,source_ip,destination_ip,port,protocol,action,bytes_sent,bytes_received,timestamp,country,domain_inferred',
+      'application,domain,source_ip,destination_ip,port,protocol,action,bytes_sent,bytes_received,timestamp,country,domain_inferred,script,script_kind,script_path',
     );
     expect(lines[1]).toBe(
-      '"evil"",1,""x","\'=HYPERLINK(""http://e"")",10.0.0.1,1.1.1.1,443,TCP,allow,1,2,3,US,false',
+      '"evil"",1,""x","\'=HYPERLINK(""http://e"")",10.0.0.1,1.1.1.1,443,TCP,allow,1,2,3,US,false,,,',
     );
   });
 
-  it('exports JSON with the Rust field order and indentation', () => {
+  it('exports JSON with the fields in order, indented', () => {
     const json = logsToJson([logToDto(event)]);
     expect(Object.keys(JSON.parse(json)[0])).toEqual([
       'id',
@@ -158,6 +202,7 @@ describe('connection logs', () => {
       'lastSeen',
       'countryCode',
       'blocklistNames',
+      'scriptRun',
     ]);
     expect(json.startsWith('[\n  {\n    "id": 9,')).toBe(true);
   });

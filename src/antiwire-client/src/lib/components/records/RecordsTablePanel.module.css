@@ -220,6 +220,20 @@
   min-width: 0;
   overflow: visible;
 }
+.app-names {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.app-name {
+  display: flex;
+  min-width: 0;
+}
+/* The application that a script ran through, under the script's name. */
+.app-name.via {
+  color: var(--t3);
+  font-size: 11px;
+}
 .td :global(.tooltip-trigger) {
   display: inline-block;
   flex: 0 1 auto;

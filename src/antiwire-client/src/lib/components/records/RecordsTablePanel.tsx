@@ -14,6 +14,7 @@ import RecordsPanelSkeleton from './list/RecordsPanelSkeleton';
 import type { RecordsSortKey } from '#lib/models/records-sort.ts';
 import { recordDomainLabel } from '#lib/models/record-domain.ts';
 import { recordProtocolColorVar } from '#lib/models/protocol-colors.ts';
+import { connectionOrigin } from '#lib/models/scripts.ts';
 import { recordProtocolLabel } from '#lib/models/well-known-ports.ts';
 import { m } from '#lib/i18n/messages.ts';
 import type { ConnectionLog } from '#lib/types/index.ts';
@@ -54,7 +55,7 @@ interface Props {
   timeWindowEnd?: number;
   /** Totals for the selected scope, shown in the footer. */
   stats: RecordsScopeStats;
-  /** False while one application is selected: the column would repeat it. */
+  /** False while the column would repeat one name on every row. */
   showApplication: boolean;
   colDefs: { key: RecordsSortKey; label: string; just: string }[];
   activeSortKey: RecordsSortKey;
@@ -104,6 +105,8 @@ const SocketRow = memo(function SocketRow({
   const protoColor = recordProtocolColorVar(protoLabel);
   const blocklistTip = recordBlocklistTooltip(row);
   const blocked = st.dot === 'var(--bad)';
+  const script = row.scriptRun?.script;
+  const origin = connectionOrigin(row.applicationName, script);
   // A blocked row differs by shape as well as colour.
   const dot = blocked ? (
     <span className={styles.ban} role="img" aria-label={recordActionLabel(row.action)}>
@@ -137,12 +140,21 @@ const SocketRow = memo(function SocketRow({
       {showApplication && (
         <div className={clsx(styles.td, styles.appCell)}>
           <AppAvatar name={row.applicationName} path={row.applicationPath} size={18} />
-          <Tooltip
-            text={displayText(row.applicationPath || row.applicationName)}
-            label={m.records_tooltip_application_path()}
-          >
-            {displayText(row.applicationName)}
-          </Tooltip>
+          <div className={styles.appNames}>
+            {script && (
+              <Tooltip text={displayText(script.path || origin.name)} label={m.script_title()}>
+                {displayText(origin.name)}
+              </Tooltip>
+            )}
+            <span className={clsx(styles.appName, script && styles.via)}>
+              <Tooltip
+                text={displayText(row.applicationPath || row.applicationName)}
+                label={m.records_tooltip_application_path()}
+              >
+                {displayText(origin.via || origin.name)}
+              </Tooltip>
+            </span>
+          </div>
         </div>
       )}
       <div className={clsx(styles.td, styles.dest)}>

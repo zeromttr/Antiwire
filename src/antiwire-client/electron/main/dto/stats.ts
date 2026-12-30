@@ -1,5 +1,6 @@
 import type { ActiveApplicationsResponse, StatsResponse } from '../daemon/messages';
 import { pick } from './pick';
+import { scriptToDto } from './scripts';
 
 export interface StatsDto {
   bytesSent: number;
@@ -49,20 +50,25 @@ export function statsToDto(s: StatsResponse): StatsDto {
   return dto;
 }
 
+/** What an application, and each script of one, says of its live connections. */
+const ACTIVE_TRAFFIC = [
+  'connectionCount',
+  'downloadRate',
+  'uploadRate',
+  'topDestinations',
+  'destinationCount',
+  'newestOpenedAt',
+] as const;
+
 export function activeApplicationsToDto(r: ActiveApplicationsResponse) {
   return {
-    applications: r.applications.map((a) =>
-      pick(a, [
-        'appName',
-        'appPath',
-        'connectionCount',
-        'downloadRate',
-        'uploadRate',
-        'topDestinations',
-        'destinationCount',
-        'newestOpenedAt',
-      ] as const),
-    ),
+    applications: r.applications.map((a) => ({
+      ...pick(a, ['appName', 'appPath', ...ACTIVE_TRAFFIC] as const),
+      scripts: a.scripts.map((part) => ({
+        ...pick(part, ACTIVE_TRAFFIC),
+        script: scriptToDto(part.script),
+      })),
+    })),
     available: r.available,
   };
 }

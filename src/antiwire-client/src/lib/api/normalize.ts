@@ -1,3 +1,4 @@
+import { normalizeScriptRun } from '#lib/models/scripts.ts';
 import type { RegionStats } from '#lib/utils/region-stats.ts';
 import type {
   AppSummary,
@@ -104,6 +105,7 @@ export function normalizeConnectionLog(
     lastSeen,
     countryCode: String(d.countryCode ?? d.country_code ?? ''),
     blocklistNames: normalizeStringList(d.blocklistNames ?? d.blocklist_names),
+    scriptRun: normalizeScriptRun(d.scriptRun),
   };
 }
 
